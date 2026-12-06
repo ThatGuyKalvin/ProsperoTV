@@ -62,7 +62,7 @@
 | Shell title | `ProsperoTV` |
 | Title ID | `PPSA99003` |
 | Shell category | Media |
-| Current version | `01.000.110` |
+| Current version | `01.000.120` |
 | Release-version source | [`sce_sys/param.json`](sce_sys/param.json) |
 | Writable data | `/data/prosperotv`; the title's own `/download0` when filesystem access is not available |
 
@@ -624,13 +624,13 @@ scheduled or promised; issues asking for one, or for something else, are welcome
 
 ### Collaborators
 
-- **Cold** ([GitHub](https://github.com/JMUtechnologies)), for **Normalize channel volume**, the On Demand poster grids and A–Z bar, search across saved sources, guide timing, helping with testing, the channel-by-channel sound measurements that found 5.1 sound playing too quietly, and the report of channels missing from a category.
+- **Cold** ([GitHub](https://github.com/JMUtechnologies)), for **Normalize channel volume**, the On Demand poster grids and A–Z bar, search across saved sources, guide timing, the Louder and Speaker boost sound presets, the On Demand cancel fix, helping with testing, the channel-by-channel sound measurements that found 5.1 sound playing too quietly, and the report of channels missing from a category.
 
 ### Testers and contributors
 
 Thank you to the people who test ProsperoTV on their own consoles and report what they find:
 
-- **Bastian-R-dotcom** ([GitHub](https://github.com/Bastian-R-dotcom)), for the reports and requests behind Movies and TV shows, the Xtream and M3U fixes, the handling of badly formatted media, the 4K colour report, the film details report and newest-first On Demand.
+- **Bastian-R-dotcom** ([GitHub](https://github.com/Bastian-R-dotcom)), for the reports and requests behind Movies and TV shows, the Xtream and M3U fixes, the handling of badly formatted media, the 4K colour report, the film details report, newest-first On Demand, and removing sources from the Sources tab.
 - **Lighting999**, for the Jordan TV report that led to live playlists of any length.
 - **laurensramandt** ([GitHub](https://github.com/laurensramandt)), for asking for custom user agents.
 - **tvk-source** ([GitHub](https://github.com/tvk-source)), for asking for M3U Plus support.
@@ -639,7 +639,7 @@ Thank you to the people who test ProsperoTV on their own consoles and report wha
 
 And to the people who contribute code:
 
-- **ThatGuyKalvin** ([GitHub](https://github.com/ThatGuyKalvin)), for the playback menu, channel list and controls drawn at the screen's resolution, DTS sound, lip sync timed by when each picture reaches the screen, the sound in the statistics line, pictures 0.4 s sooner at every start and seek, newest-first On Demand, PlayStation button shapes in every hint, keeping whole lists when a provider sends oversized data, seeking within the open video, the HDR colour fix, the Stats line switch, the Continue row of a show, long on-demand lists, the quicker On Demand menu, the TV remote, the film and show counts of a source, the container build for any OS, the USB playlist fix and 10-bit video at unusual widths.
+- **ThatGuyKalvin** ([GitHub](https://github.com/ThatGuyKalvin)), for the playback menu, channel list and controls drawn at the screen's resolution, DTS sound, lip sync timed by when each picture reaches the screen, the sound in the statistics line, pictures 0.4 s sooner at every start and seek, newest-first On Demand, PlayStation button shapes in every hint, keeping whole lists when a provider sends oversized data, seeking within the open video, the HDR colour fix, the Stats line switch, the Continue row of a show, long on-demand lists, the quicker On Demand menu, the TV remote, the film and show counts of a source, the container build for any OS, the USB playlist fix, 10-bit video at unusual widths, on-demand downloads that resume after a dropped connection, and the Sources menu.
 - **Oliv3rmoon** ([GitHub](https://github.com/Oliv3rmoon)), for listing a channel in every category its provider names.
 - **LedyBacer** ([GitHub](https://github.com/LedyBacer)), for the start-up fix for older system software.
 
