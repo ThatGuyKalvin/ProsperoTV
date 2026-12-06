@@ -24,6 +24,21 @@
 
 namespace
 {
+// Runs a row of the focused source's menu on Sources: Triangle, Down, Cross.
+void run_source_menu(ptv::SourcesScreen &screen, hui::ui::Feedback &feedback, int row)
+{
+    hui::InputFrame input;
+    input.pressed = hui::action_bit(hui::Action::north);
+    screen.handle(input, feedback);
+    input = {};
+    input.nav = hui::Direction::down;
+    for (int i = 0; i < row; ++i)
+        screen.handle(input, feedback);
+    input = {};
+    input.pressed = hui::action_bit(hui::Action::confirm);
+    screen.handle(input, feedback);
+}
+
 constexpr char kPlaylist[] =
     "#EXTM3U x-tvg-url=\"https://guide.invalid/guide.xml.gz\" catchup=\"default\" "
     "catchup-days=\"7\"\n"
@@ -520,14 +535,13 @@ TEST_F(GuideTest, OverrideAndMatchingInvalidateOldGuideAndSurviveOfflineRestart)
         ptv::Shared shared(model, fonts, {});
         ptv::SourcesScreen sources(shared);
         hui::ui::Feedback feedback;
-        hui::InputFrame input;
-        input.pressed = hui::action_bit(hui::Action::jump_prev);
-        sources.handle(input, feedback);
+        run_source_menu(sources, feedback, 3); // XMLTV guide
         EXPECT_NE(host::keyboard_title().find("XMLTV URL"), std::string::npos);
         host::set_keyboard_text("https://guide.invalid/custom.xml");
         settle(model);
         ptv::GuideSheet sheet(shared);
         sheet.open(first, feedback);
+        hui::InputFrame input;
         input.pressed = hui::action_bit(hui::Action::menu);
         sheet.handle(input, feedback);
         input = {};
@@ -660,11 +674,9 @@ TEST_F(GuideTest, ControllerTimingUpdatesGuideHomeSearchAndSurvivesOfflineRestar
         ptv::Shared shared(model, fonts, {});
         ptv::SourcesScreen screen(shared);
         hui::ui::Feedback feedback;
-        hui::InputFrame input;
-        input.pressed = hui::action_bit(hui::Action::r3);
-        screen.handle(input, feedback);
+        run_source_menu(screen, feedback, 2); // Guide timing
         ASSERT_TRUE(screen.choosing_timing());
-        input = {};
+        hui::InputFrame input;
         input.nav = hui::Direction::right;
         screen.handle(input, feedback);
         EXPECT_EQ(model.guide_timing(source), (std::pair{30, 0}));

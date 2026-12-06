@@ -8,9 +8,9 @@ the current acceptance status are recorded in [the roadmap status](ROADMAP_REMAI
 ## Sources and categories
 
 Sources keeps multiple playlists, Xtream accounts and Stalker/Ministra MAC
-portals. Cross selects a saved source, Triangle edits it, and the add rows create
-another source. Each source has its own cache. Square cycles daily, weekly and
-manual refresh; a missing cache is downloaded once even in manual mode.
+portals. Cross selects a saved source, Triangle opens its menu (edit, schedule, timing,
+XMLTV, HTTP settings, remove), and the add rows create another source. Each source
+has its own cache. Refresh schedule cycles daily, weekly and manual refresh; a missing cache is downloaded once even in manual mode.
 Options explicitly refreshes the selected list. The guide and on-demand lists
 follow the same source schedule.
 
@@ -156,7 +156,7 @@ used. Physical drive recognition and native interaction remain unverified.
 
 ### Custom XMLTV and channel matching (host implementation; native acceptance pending)
 
-On Sources, L2 edits that source's HTTP(S) XMLTV address. Empty restores the provider's
+On Sources, the menu's XMLTV guide edits that source's HTTP(S) XMLTV address. Empty restores the provider's
 playlist/account guide. In the full guide, Options > Match XMLTV channel edits the selected
 visible live channel's XMLTV `channel` ID; use the ID from the guide, not its display name.
 Empty restores automatic `tvg-id` and unambiguous-name matching. Explicit matches take

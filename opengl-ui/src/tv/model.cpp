@@ -165,11 +165,15 @@ std::string Model::path(const char *name) const
     return data_dir_ + "/" + name;
 }
 
+std::string Model::source_cache_path(std::int64_t id) const
+{
+    return cache_dir_ + "/prosperotv-source-" + std::to_string(id) + ".sqlite3";
+}
+
 std::string Model::cache_path(iptv::SourceKind source) const
 {
     if (selected_source_id_ > 3)
-        return cache_dir_ + "/prosperotv-source-" + std::to_string(selected_source_id_) +
-               ".sqlite3";
+        return source_cache_path(selected_source_id_);
     switch (source)
     {
     case iptv::SourceKind::Custom:
@@ -180,8 +184,7 @@ std::string Model::cache_path(iptv::SourceKind source) const
         return cache_dir_ + "/prosperotv-source-4.sqlite3";
     case iptv::SourceKind::HDHomeRun:
     case iptv::SourceKind::Tvheadend:
-        return cache_dir_ + "/prosperotv-source-" + std::to_string(selected_source_id_) +
-               ".sqlite3";
+        return source_cache_path(selected_source_id_);
     case iptv::SourceKind::BuiltIn:
         break;
     }
@@ -1222,9 +1225,19 @@ void Model::apply_custom_url(const char *url)
 
 void Model::continue_account_form()
 {
-    if (!account_prompt_pending_ || !keyboard_ready_)
+    // The keyboard reports no cancel: a form whose prompt closed unanswered ends here.
+    if (!account_prompt_pending_ && account_step_ != AccountStep::none && !iptv_ime_busy())
+    {
+        account_step_ = AccountStep::none;
+        account_form_ = {};
+        portal_form_ = {};
+        local_form_ = {};
+        http_form_ = {};
         return;
-    account_prompt_pending_ = false;
+    }
+    // Another prompt (a PIN, a search) is open: ask once it closes.
+    if (!account_prompt_pending_ || !keyboard_ready_ || iptv_ime_busy())
+        return;
     switch (account_step_)
     {
     case AccountStep::server:
@@ -1284,6 +1297,9 @@ void Model::continue_account_form()
     case AccountStep::none:
         break;
     }
+    // A dropped request stays pending and is asked again next frame.
+    if (iptv_ime_busy() || account_step_ == AccountStep::none)
+        account_prompt_pending_ = false;
 }
 
 void Model::on_account_server(const char *text, void *self)

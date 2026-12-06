@@ -176,6 +176,45 @@ class AppTest : public ::testing::Test
         ASSERT_EQ(app_->settings_row(), label);
         idle();
     }
+    // Saves a playlist through the phone page and waits for its download; 0 on failure.
+    std::int64_t add_test_playlist(int index)
+    {
+        const std::string body =
+            R"({"operation":"save","id":0,"kind":1,"schedule":2,"url":"https://lists.example.invalid/)" +
+            std::to_string(index) + R"(.m3u","name":"Test playlist"})";
+        std::string response;
+        if (model_->remote_sources(body, response) != 200)
+            return 0;
+        for (int i = 0; i < 400 && model_->refreshing(); ++i)
+        {
+            idle(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return model_->refreshing() || !model_->has_catalog() ? 0 : model_->selected_source_id();
+    }
+    // Runs a row of the focused source's menu: 0 Edit, 1 schedule, 2 timing, 3 XMLTV, 4 HTTP.
+    void source_menu(int row)
+    {
+        press(Action::north);
+        for (int i = 0; i < row; ++i)
+            move(Direction::down, 0);
+        idle();
+        press(Action::confirm);
+    }
+    // Focuses the source's menu and moves to its last row, Remove.
+    void focus_remove()
+    {
+        press(Action::north);
+        for (int i = 0; i < 8; ++i)
+            move(Direction::down, 0);
+        idle();
+    }
+    // Remove, with one Cross.
+    void remove_focused_source()
+    {
+        focus_remove();
+        press(Action::confirm);
+    }
     // A button that goes down and stays down for that many frames.
     void hold(Action action, int frames)
     {
@@ -960,30 +999,30 @@ TEST_F(AppTest, SourceUserAgentPickerCancelsSelectsPresetsAndRetainsCustomEntry)
     press(Action::page_next);
     press(Action::page_next); // Sources: the playlist in use is the first row
     const auto selected = model_->selected_source_id();
-    press(Action::jump_next);
+    source_menu(4); // HTTP settings
     press(Action::page_next); // The chooser owns input until selected or cancelled.
     EXPECT_EQ(app_->tab(), 4);
     press(Action::back);
     EXPECT_EQ(app_->tab(), 4);
     EXPECT_EQ(host::keyboard_requests(), 0);
     EXPECT_TRUE(model_->saved_source(2)->user_agent.empty());
-    press(Action::jump_next);
+    source_menu(4); // HTTP settings
     move(Direction::down);
     move(Direction::down);
     press(Action::confirm);
     EXPECT_EQ(model_->saved_source(2)->user_agent, "IPTVSmartersPro");
     EXPECT_EQ(model_->selected_source_id(), selected);
     EXPECT_EQ(host::keyboard_requests(), 0);
-    press(Action::jump_next);
+    source_menu(4); // HTTP settings
     for (unsigned i = 0; i < 3; ++i)
         move(Direction::down);
     press(Action::confirm);
     EXPECT_EQ(model_->saved_source(2)->user_agent, "VLC/3.0.21 LibVLC/3.0.21");
-    press(Action::jump_next);
+    source_menu(4); // HTTP settings
     move(Direction::down);
     press(Action::confirm);
     EXPECT_TRUE(model_->saved_source(2)->user_agent.empty());
-    press(Action::jump_next);
+    source_menu(4); // HTTP settings
     press(Action::confirm);
     EXPECT_EQ(host::keyboard_title(), "Source user agent (1 of 3)");
     host::cancel_keyboard();
@@ -998,7 +1037,7 @@ TEST_F(AppTest, SourceTimingPanelOwnsControllerAndReturnsToSources)
     press(Action::page_next);
     ASSERT_EQ(app_->tab(), 4);
     const auto source = model_->selected_source_id();
-    press(Action::r3);
+    source_menu(2); // Guide timing
     move(Direction::right);
     EXPECT_EQ(model_->guide_timing(source), (std::pair{30, 0}));
     press(Action::page_next);
@@ -1006,12 +1045,275 @@ TEST_F(AppTest, SourceTimingPanelOwnsControllerAndReturnsToSources)
     press(Action::back);
     EXPECT_EQ(app_->tab(), 4);
     EXPECT_EQ(host::keyboard_requests(), 0);
-    press(Action::r3);
+    source_menu(2); // Guide timing
     press(Action::confirm);
     EXPECT_EQ(model_->guide_timing(source), (std::pair{0, 0}));
     press(Action::back);
     press(Action::page_next);
     EXPECT_EQ(app_->tab(), 5);
+}
+
+TEST_F(AppTest, CrossOnASourceRowUsesIt)
+{
+    const auto first = add_test_playlist(0);
+    const auto second = add_test_playlist(1);
+    ASSERT_GT(first, 4);
+    ASSERT_GT(second, first);
+    ASSERT_EQ(model_->selected_source_id(), second);
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    for (int row = 0; row < 3; ++row)
+        move(Direction::down);
+    press(Action::confirm);
+    EXPECT_EQ(model_->selected_source_id(), first);
+    EXPECT_EQ(app_->tab(), 4);
+}
+
+TEST_F(AppTest, SourceMenuHttpSettingsChoosesAUserAgent)
+{
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    press(Action::north);
+    for (int row = 0; row < 4; ++row)
+        move(Direction::down); // Edit, schedule, timing, XMLTV, then HTTP settings.
+    press(Action::confirm);
+    move(Direction::down);
+    move(Direction::down);
+    press(Action::confirm);
+    EXPECT_EQ(model_->saved_source(2)->user_agent, "IPTVSmartersPro");
+}
+
+TEST_F(AppTest, SourceMenuHttpPresetSavesAfterACancelledXtreamForm)
+{
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    move(Direction::down); // The Xtream slot.
+    source_menu(0);        // Edit: its three-step form.
+    EXPECT_EQ(host::keyboard_title(), "Xtream server (1 of 3)");
+    host::cancel_keyboard(); // The system keyboard reports no answer.
+    idle();
+    move(Direction::up);
+    source_menu(4);
+    move(Direction::down);
+    move(Direction::down);
+    press(Action::confirm);
+    EXPECT_EQ(model_->saved_source(2)->user_agent, "IPTVSmartersPro");
+}
+
+TEST_F(AppTest, SourceMenuHttpPresetSavesAfterCancelledPrompts)
+{
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    source_menu(3); // XMLTV guide
+    EXPECT_NE(host::keyboard_title().find("XMLTV URL"), std::string::npos);
+    host::cancel_keyboard();
+    idle();
+    source_menu(4);
+    press(Action::confirm); // Custom user agent: the HTTP form.
+    EXPECT_EQ(host::keyboard_title(), "Source user agent (1 of 3)");
+    host::cancel_keyboard();
+    idle();
+    source_menu(4);
+    for (int i = 0; i < 3; ++i)
+        move(Direction::down);
+    press(Action::confirm);
+    EXPECT_EQ(model_->saved_source(2)->user_agent, "VLC/3.0.21 LibVLC/3.0.21");
+}
+
+TEST_F(AppTest, TriangleFocusesTheSourceMenuUntilCircleOrLeft)
+{
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    press(Action::north);
+    EXPECT_EQ(host::keyboard_requests(), 0); // The menu, not the edit form.
+    press(Action::page_next); // The menu owns L1/R1 too.
+    EXPECT_EQ(app_->tab(), 4);
+    press(Action::back); // Back to the list only.
+    EXPECT_EQ(app_->tab(), 4);
+    press(Action::north);
+    move(Direction::left);
+    EXPECT_EQ(app_->tab(), 4);
+    press(Action::back); // From the list, Circle leads to Live TV as before.
+    EXPECT_NE(app_->tab(), 4);
+}
+
+TEST_F(AppTest, SourceMenuEditIsTheFirstRow)
+{
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    press(Action::north);
+    press(Action::confirm);
+    EXPECT_EQ(host::keyboard_requests(), 1);
+    EXPECT_EQ(host::keyboard_title(), "Playlist address");
+    host::cancel_keyboard();
+    idle();
+    press(Action::back); // The menu closed for the form: Circle leaves the tab.
+    EXPECT_NE(app_->tab(), 4);
+}
+
+TEST_F(AppTest, SourceMenuRemoveTakesOneCross)
+{
+    ASSERT_EQ(model_->selected_source_id(), 2);
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    remove_focused_source();
+    ASSERT_NE(model_->saved_source(2), nullptr);
+    EXPECT_TRUE(model_->saved_source(2)->url.empty());
+    EXPECT_EQ(model_->selected_source_id(), 1);
+    EXPECT_FALSE(model_->has_catalog());
+    EXPECT_EQ(app_->tab(), 4);
+
+    app_.reset();
+    model_->close();
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    ASSERT_NE(model_->saved_source(2), nullptr);
+    EXPECT_TRUE(model_->saved_source(2)->url.empty());
+    EXPECT_EQ(model_->selected_source_id(), 1);
+    EXPECT_FALSE(model_->has_catalog());
+}
+
+TEST_F(AppTest, SourceShortcutsDoNothingOnSources)
+{
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    const auto before = *model_->saved_source(2);
+    // Square, R3, L2 and R2 once had source actions; the menu has them now.
+    for (const auto action : {Action::west, Action::r3, Action::jump_prev, Action::jump_next})
+        press(action);
+    EXPECT_EQ(model_->saved_source(2)->schedule, before.schedule);
+    EXPECT_EQ(model_->guide_timing(2), (std::pair{0, 0}));
+    EXPECT_EQ(host::keyboard_requests(), 0);
+    press(Action::back); // No panel opened: Circle leads to Live TV.
+    EXPECT_NE(app_->tab(), 4);
+}
+
+TEST_F(AppTest, RowsThatAreNotSourcesKeepTheirCross)
+{
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    // Every source but the empty first slot, then the source check: Add another playlist.
+    for (std::size_t i = 0; i < model_->saved_sources().size(); ++i)
+        move(Direction::down);
+    press(Action::north); // No menu here.
+    EXPECT_EQ(host::keyboard_requests(), 0);
+    press(Action::confirm);
+    EXPECT_EQ(host::keyboard_requests(), 1);
+}
+
+TEST_F(AppTest, SourceMenuRemoveOnlyTheFocusedAddedPlaylist)
+{
+    std::array<std::int64_t, 2> ids{add_test_playlist(0), add_test_playlist(1)};
+    ASSERT_GT(ids[0], 4);
+    ASSERT_GT(ids[1], ids[0]);
+
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    for (int row = 0; row < 3; ++row)
+        move(Direction::down);
+    remove_focused_source();
+    EXPECT_EQ(model_->saved_source(ids[0]), nullptr);
+    EXPECT_EQ(model_->selected_source_id(), ids[1]);
+    EXPECT_TRUE(model_->has_catalog());
+
+    remove_focused_source(); // The active playlist now occupies the same row.
+    EXPECT_EQ(model_->saved_source(ids[1]), nullptr);
+    EXPECT_EQ(model_->selected_source_id(), 1);
+    EXPECT_FALSE(model_->has_catalog());
+    EXPECT_EQ(app_->tab(), 4);
+}
+
+TEST_F(AppTest, SourceMenuRemoveXtreamPortalsAndLocalSources)
+{
+    app_.reset();
+    model_->close();
+    model_.reset();
+    const iptv::XtreamCredentials xtream{"https://xtream.example.invalid", "viewer", "secret"};
+    const auto legacy_xtream = dir_ + "/prosperotv-xtream-v1.txt";
+    ASSERT_EQ(iptv::SaveXtreamCredentials(legacy_xtream, xtream), iptv::XtreamStatus::ok);
+    const auto watched =
+        iptv::ParseExtendedM3u("#EXTM3U\n#EXTINF:-1,Alpha\nhttps://host/a.ts\n", 3);
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir_ + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource sources[] = {
+            {3, 2, "Xtream slot", xtream.server_url, xtream.username, xtream.password, {}},
+            {4, 3, "Portal slot", "https://portal.example.invalid/portal.php", {}, {},
+             "00:1A:79:12:34:56"},
+            {5, 2, "Added Xtream", xtream.server_url, xtream.username, xtream.password, {}},
+            {6, 3, "Added portal", "https://other.example.invalid/portal.php", {}, {},
+             "00:1A:79:12:34:57"},
+            {7, 4, "HDHomeRun", "http://192.168.1.10", {}, {}, {}},
+            {8, 5, "Tvheadend", "http://192.168.1.11:9981", {}, {}, {}}};
+        for (auto &source : sources)
+            ASSERT_TRUE(library.save_source(&source)) << source.name;
+        ASSERT_TRUE(library.observe_channels(3, watched, 100));
+        ASSERT_TRUE(library.record_watch(3, watched[0].id));
+    }
+    for (const char *file : {"prosperotv-source-4.sqlite3", "prosperotv-source-5.sqlite3",
+                             "prosperotv-source-5.sqlite3-journal",
+                             "prosperotv-source-5.sqlite3-wal"})
+        std::ofstream(dir_ + "/" + file) << "cache";
+
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    for (int frame = 0; frame < 400 && model_->refreshing(); ++frame)
+    {
+        model_->poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_FALSE(model_->refreshing());
+    ASSERT_EQ(model_->selected_source_id(), 2);
+    ASSERT_TRUE(model_->has_catalog());
+    model_->view.tab = 4;
+    make_app();
+    ASSERT_EQ(app_->tab(), 4);
+
+    move(Direction::down);
+    remove_focused_source();
+    ASSERT_NE(model_->saved_source(3), nullptr);
+    EXPECT_TRUE(model_->saved_source(3)->url.empty());
+    EXPECT_TRUE(model_->saved_source(3)->password.empty());
+    EXPECT_FALSE(fs::exists(legacy_xtream));
+
+    move(Direction::down);
+    remove_focused_source();
+    ASSERT_NE(model_->saved_source(4), nullptr);
+    EXPECT_TRUE(model_->saved_source(4)->url.empty());
+    EXPECT_TRUE(model_->saved_source(4)->mac.empty());
+
+    move(Direction::down);
+    for (const int id : {5, 6, 7, 8})
+    {
+        remove_focused_source();
+        EXPECT_EQ(model_->saved_source(id), nullptr) << id;
+    }
+    EXPECT_EQ(model_->selected_source_id(), 2);
+    EXPECT_TRUE(model_->has_catalog());
+    // An added source's cache goes with it; an original slot's stays.
+    EXPECT_TRUE(fs::exists(dir_ + "/prosperotv-source-4.sqlite3"));
+    for (const char *suffix : {"", "-journal", "-wal"})
+        EXPECT_FALSE(fs::exists(dir_ + "/prosperotv-source-5.sqlite3" + suffix)) << suffix;
+
+    app_.reset();
+    model_->close();
+    model_.reset();
+    ptv::Library library;
+    ASSERT_TRUE(library.open(dir_ + "/prosperotv-library.sqlite3"));
+    const auto history = library.channel_history(3, watched);
+    ASSERT_EQ(history.size(), 1u);
+    EXPECT_EQ(history[0].first_seen, 0);
+    EXPECT_EQ(history[0].watches, 0);
 }
 
 TEST_F(AppTest, SettingsAreChangedAndReported)
@@ -1250,6 +1552,71 @@ bool traced(const std::string &part)
         if (line.find(part) != std::string::npos)
             return true;
     return false;
+}
+
+TEST_F(AppTest, ParentalLockBlocksSourceRemovalWithOneMessage)
+{
+    for (int i = 0; i < 4; ++i)
+        press(Action::page_next);
+    settings_row("Set or change parent PIN");
+    press(Action::confirm);
+    host::set_keyboard_text("483920");
+    idle();
+    host::set_keyboard_text("483920");
+    idle();
+    ASSERT_TRUE(model_->parental().enabled());
+    ASSERT_FALSE(model_->parental().unlocked());
+    press(Action::page_prev);
+    ASSERT_EQ(app_->tab(), 4);
+
+    g_traced.clear();
+    ptv::diag::set_forced(true);
+    ptv::diag::set_sink([](const char *line) { g_traced.emplace_back(line); });
+    focus_remove();
+    press(Action::confirm);
+    press(Action::confirm);
+    ptv::diag::set_sink(nullptr);
+    ptv::diag::set_forced(false);
+    EXPECT_FALSE(model_->saved_source(2)->url.empty());
+    EXPECT_TRUE(traced("Parent PIN required"));
+    EXPECT_FALSE(traced("could not be removed"));
+}
+
+TEST_F(AppTest, SourceHttpSettingsSayWhyTheyAreRefused)
+{
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    g_traced.clear();
+    ptv::diag::set_forced(true);
+    ptv::diag::set_sink([](const char *line) { g_traced.emplace_back(line); });
+    host::set_network(true, playlist_, 3000);
+    press(Action::menu, 2);
+    ASSERT_TRUE(model_->refreshing());
+    source_menu(4);
+    EXPECT_EQ(app_->tab(), 4);
+    EXPECT_TRUE(traced("An update is running"));
+    press(Action::back);
+    // Edit and XMLTV guide say so too and keep the menu open.
+    for (const int row : {0, 3})
+    {
+        g_traced.clear();
+        source_menu(row);
+        EXPECT_TRUE(traced("An update is running")) << row;
+        EXPECT_EQ(host::keyboard_requests(), 0) << row;
+        press(Action::page_next); // The open menu owns L1/R1.
+        EXPECT_EQ(app_->tab(), 4) << row;
+        press(Action::back);
+    }
+    ASSERT_TRUE(model_->refreshing());
+    ptv::diag::set_sink(nullptr);
+    ptv::diag::set_forced(false);
+    for (int i = 0; i < 1000 && model_->refreshing(); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_FALSE(model_->refreshing());
 }
 
 TEST_F(AppTest, TheStatsLineIsASwitchInSettingsOffByDefault)
