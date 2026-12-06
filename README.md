@@ -82,7 +82,7 @@
   its subcategories.
 - Add and edit playlists and accounts from a phone or a computer with the
   [phone remote](#phone-remote), instead of the on-screen keyboard.
-- In Sources, R2 opens per-source HTTP settings: user agent, referrer and custom
+- In Sources, Triangle then HTTP settings opens per-source settings: user agent, referrer and custom
   request headers. Enter one `Name: value` at a time on TV (empty saves, `-`
   clears all), or paste up to 16 lines / 4 KiB in the paired phone editor.
   Saved custom values stay hidden on the phone; a blank field keeps them.
@@ -147,7 +147,7 @@
 
 ### Guide timing
 
-In Sources, focus a saved source and press **R3** to correct its guide or
+In Sources, focus a saved source, press **Triangle** and choose **Guide timing** to correct its guide or
 catch-up clock, in 30-minute steps up to 12 hours either way. Cross resets
 it to zero.
 
@@ -277,8 +277,8 @@ at 3840×2160. Codec and renderer details are documented in
 | Triangle | Open advanced search and filters |
 | L1 / R1 | Switch between Home, Live TV, On demand, Favorites, Sources, Settings, and About |
 | L2 / R2 | Previous or next page; hold to keep turning |
-| Triangle on a configurable source | Edit the custom M3U URL or Xtream account |
-| Square in Sources | Cycle daily, weekly and manual refresh |
+| Cross on a saved source | Use it, or set it up |
+| Triangle on a saved source | Focus its menu in the right panel: edit, refresh schedule, guide timing, XMLTV, HTTP settings, remove; Circle or Left returns |
 | Touchpad in Live TV / Favorites | Provider categories / favorite folders |
 | R1 inside categories / folders | Channel number pad: enter a number, then Watch |
 | L1 inside categories / folders | Rename, hide/restore, or move channels in the list |

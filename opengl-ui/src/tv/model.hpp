@@ -195,6 +195,10 @@ class Model
         return pin_step_ != PinStep::none;
     }
     bool require_parent();
+    // Whether a source can be changed now; says why not (parental controls, an update, a form).
+    bool source_change_allowed();
+    // The same, and the keyboard is up; says why not.
+    bool source_form_allowed();
     bool playback_allowed() const;
     bool viewing_tick(bool active);
     // Installed even without OSD fonts; 2 asks the native player to stop.
@@ -256,7 +260,7 @@ class Model
         usb_root_ = std::move(root);
     }
     void edit_saved_source(std::int64_t id);
-    void edit_source_http(std::int64_t id);
+    bool edit_source_http(std::int64_t id);
     bool set_source_user_agent(std::int64_t id, const std::string &user_agent);
     bool remove_source(std::int64_t id);
     bool set_schedule(std::int64_t id, RefreshSchedule schedule);
@@ -704,6 +708,7 @@ class Model
 
     std::string path(const char *name) const;
     std::string cache_path(iptv::SourceKind source) const;
+    std::string source_cache_path(std::int64_t id) const;
     std::uint64_t source_id(iptv::SourceKind source) const;
     void load_cache();
     void adopt_catalog();

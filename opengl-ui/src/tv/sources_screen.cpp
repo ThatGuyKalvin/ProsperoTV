@@ -18,6 +18,9 @@ namespace
 {
 constexpr Rect kList{kMargin, 250, 1010, 670};
 constexpr Rect kPanel{1144, 250, kWidth - kMargin - 1144, 640};
+// The source menu: rows anchored to the bottom of the panel.
+constexpr float kMenuRow = 44.0f;
+constexpr std::int64_t kSourceCheckRow = -7;
 // Compatibility strings, not a claim that this app runs either client.
 constexpr const char *kUserAgents[] = {"", "", "IPTVSmartersPro", "VLC/3.0.21 LibVLC/3.0.21"};
 
@@ -39,6 +42,11 @@ std::string account_date(std::int64_t stamp)
 bool needs_setup(const SavedSource *source)
 {
     return source != nullptr && source->url.empty() && source->kind != 0;
+}
+
+bool removable_source(const SavedSource *source)
+{
+    return source != nullptr && source->id > 1 && source->kind != 0 && !source->url.empty();
 }
 
 const char *source_title(const SavedSource &source)
@@ -81,14 +89,53 @@ void SourcesScreen::sync()
             continue;
         ui::ListItem row;
         row.title = source_title(source);
-        row.subtitle = needs_setup(&source) ? tr("Not set up") : tr(schedule_name(source.schedule));
         row.badge = source.id == model.selected_source_id() ? tr("In use") : "";
-        if (source.kind == 2)
+        std::vector<std::string> status;
+        if (needs_setup(&source))
+            status.emplace_back(tr("Not set up"));
+        else
+            status.push_back(tr("Refresh: ") + std::string(tr(schedule_name(source.schedule))));
+        if (source.kind == 2 && !needs_setup(&source))
         {
-            const auto days = account_expiry_notice(source.account, platform::unix_time());
+            const auto &info = source.account;
+            const auto days = account_expiry_notice(info, platform::unix_time());
+            // The source in use keeps its badge; the dot still flags the expiry.
             if (days)
-                row.badge = days < 0 ? tr("Expired") : tr("Expires soon");
+            {
+                if (row.badge.empty())
+                    row.badge = days < 0 ? tr("Expired") : tr("Expires soon");
+                row.swatch = days < 0 ? shared_.theme.danger : shared_.theme.warning;
+            }
+            if (info.checked_unix)
+            {
+                status.push_back(tr("Expires: ") + account_date(info.expires_unix));
+                status.push_back(tr("Connection limit: ") +
+                                 (info.max_connections < 0 ? std::string(tr("Not supplied"))
+                                  : info.max_connections == 0
+                                      ? std::string(tr("No limit reported"))
+                                      : std::to_string(info.max_connections)));
+                status.push_back(tr("Last checked: ") + account_date(info.checked_unix));
+            }
+            else
+                status.emplace_back(tr("Details are checked on the next refresh."));
         }
+        // Room beside the badge and dot; the least important facts, last, are dropped first.
+        const auto &font = shared_.fonts.regular;
+        float room = kList.w - 2 * list_.style.padding - list_.style.focus_shift - 24;
+        if (font.font != nullptr && !row.badge.empty())
+            room -= font.measure(row.badge, list_.style.subtitle_size * 0.9f) + 42;
+        if (row.swatch.a > 0)
+            room -= 34;
+        for (; status.size() > 1; status.pop_back())
+        {
+            std::string line = status[0];
+            for (std::size_t i = 1; i < status.size(); ++i)
+                line += " \xc2\xb7 " + status[i];
+            if (font.font == nullptr || font.measure(line, list_.style.subtitle_size) <= room)
+                break;
+        }
+        for (std::size_t i = 0; i < status.size(); ++i)
+            row.subtitle += (i ? " \xc2\xb7 " : "") + status[i];
         rows.push_back(std::move(row));
         ids_.push_back(source.id);
     }
@@ -98,7 +145,7 @@ void SourcesScreen::sync()
         check.title = tr(model.checking_source() ? "Cancel source check" : "Check active source");
         check.subtitle = model.source_check_status();
         rows.push_back(std::move(check));
-        ids_.push_back(-7);
+        ids_.push_back(kSourceCheckRow);
     }
     ui::ListItem playlist;
     playlist.title = tr("Add another playlist");
@@ -151,9 +198,36 @@ std::int64_t SourcesScreen::focused_id() const
     return focus >= 0 && static_cast<std::size_t>(focus) < ids_.size() ? ids_[focus] : 1;
 }
 
+std::vector<SourcesScreen::Act> SourcesScreen::menu_rows() const
+{
+    const auto id = focused_id();
+    const auto *source = shared_.model.saved_source(id);
+    std::vector<Act> rows;
+    if (id <= 1 || source == nullptr)
+        return rows;
+    // Every saved source but the empty first slot; Remove only when set up.
+    rows = {Act::edit, Act::schedule, Act::timing, Act::guide, Act::http};
+    if (removable_source(source))
+        rows.push_back(Act::remove);
+    return rows;
+}
+
+void SourcesScreen::open_menu(std::int64_t id)
+{
+    menu_source_ = id;
+    action_ = 0;
+}
+
+void SourcesScreen::close_menu()
+{
+    menu_source_ = 0;
+    action_ = 0;
+}
+
 void SourcesScreen::enter()
 {
     http_source_ = timing_source_ = 0;
+    close_menu();
     sync();
     list_.enter();
 }
@@ -175,9 +249,49 @@ void SourcesScreen::sync_timing()
     user_agents_.set_focus(std::clamp(focus, 0, 1), true);
 }
 
+void SourcesScreen::handle_menu(const InputFrame &input, ui::Feedback &feedback)
+{
+    const auto rows = menu_rows();
+    const int count = static_cast<int>(rows.size());
+    if (count == 0)
+    {
+        close_menu();
+        return;
+    }
+    action_ = std::clamp(action_, 0, count - 1);
+    const bool on_remove = rows[static_cast<std::size_t>(action_)] == Act::remove;
+    if (input.is_pressed(Action::back) || input.nav == Direction::left)
+    {
+        close_menu();
+        feedback.play(audio::Cue::back);
+        return;
+    }
+    if (input.nav == Direction::up || input.nav == Direction::down)
+    {
+        const int next = std::clamp(action_ + (input.nav == Direction::up ? -1 : 1), 0, count - 1);
+        if (next != action_)
+            feedback.play(audio::Cue::focus);
+        else if (!input.nav_repeat)
+            feedback.play(audio::Cue::error);
+        action_ = next;
+        return;
+    }
+    if (input.is_pressed(Action::confirm))
+    {
+        if (!on_remove)
+            feedback.play(audio::Cue::select);
+        run(rows[static_cast<std::size_t>(action_)], menu_source_, feedback);
+    }
+}
+
 void SourcesScreen::handle(const InputFrame &input, ui::Feedback &feedback)
 {
     auto &model = shared_.model;
+    if (in_menu())
+    {
+        handle_menu(input, feedback);
+        return;
+    }
     if (timing_source_)
     {
         if (input.is_pressed(Action::back))
@@ -214,80 +328,30 @@ void SourcesScreen::handle(const InputFrame &input, ui::Feedback &feedback)
         }
         else if (user_agents_.handle(input, feedback) == ui::Event::activated)
         {
+            // A refusal says why and stays on the choices.
             const int choice = user_agents_.focus();
-            if (choice == 0)
-            {
-                model.edit_source_http(http_source_);
+            const bool done =
+                choice == 0 ? model.edit_source_http(http_source_)
+                            : choice > 0 && choice < 4 &&
+                                  model.set_source_user_agent(http_source_, kUserAgents[choice]);
+            if (done)
                 http_source_ = 0;
-            }
-            else if (choice > 0 && choice < 4 &&
-                     model.set_source_user_agent(http_source_, kUserAgents[choice]))
-                http_source_ = 0;
+            else
+                feedback.play(audio::Cue::error);
         }
         return;
     }
     const auto id = focused_id();
-    if (input.is_pressed(Action::r3) && id > 0)
+    const auto *source = id > 1 ? model.saved_source(id) : nullptr;
+    if (input.is_pressed(Action::north) && source != nullptr)
     {
-        if (!model.require_parent())
-            return;
-        timing_source_ = id;
-        user_agents_.set_focus(0, true);
-        sync_timing();
-        user_agents_.enter();
-        return;
-    }
-    if (input.is_pressed(Action::jump_next) && id > 1)
-    {
-        if (!model.require_parent() || model.refreshing())
-            return;
-        const auto *source = model.saved_source(id);
-        if (!source || source->kind == 0)
-            return;
-        http_source_ = id;
-        std::vector<ui::ListItem> choices;
-        const char *titles[] = {tr("Custom user agent"), tr("Default user agent"),
-                                "IPTVSmartersPro", "VLC"};
-        for (unsigned i = 0; i < 4; ++i)
-        {
-            ui::ListItem row;
-            row.title = titles[i];
-            row.subtitle = i > 1 ? kUserAgents[i] : i == 1 ? tr("Leave empty for the default") : "";
-            row.disabled = i == 0 && !model.keyboard_ready();
-            if (i && source->user_agent == kUserAgents[i])
-                row.badge = tr("In use");
-            choices.push_back(std::move(row));
-        }
-        user_agents_.set_items(std::move(choices));
-        user_agents_.set_focus(model.keyboard_ready() ? 0 : 1, true);
-        user_agents_.enter();
-        return;
-    }
-    if (input.is_pressed(Action::jump_prev) && id > 0)
-    {
-        model.edit_guide_url(id);
-        return;
-    }
-    if (input.is_pressed(Action::north) && id > 1)
-    {
-        model.edit_saved_source(id);
-        return;
-    }
-    if (input.is_pressed(Action::west) && id > 0)
-    {
-        if (const auto *source = model.saved_source(id))
-        {
-            const auto next =
-                static_cast<RefreshSchedule>((static_cast<int>(source->schedule) + 1) % 3);
-            if (!model.set_schedule(id, next))
-                model.announce(Level::error, tr("The schedule could not be saved"), "", 3);
-            sync();
-        }
+        open_menu(id);
+        feedback.play(audio::Cue::open);
         return;
     }
     if (list_.handle(input, feedback) == ui::Event::activated)
     {
-        if (id == -7)
+        if (id == kSourceCheckRow)
         {
             shared_.preview.clear();
             model.toggle_source_check();
@@ -314,11 +378,127 @@ void SourcesScreen::handle(const InputFrame &input, ui::Feedback &feedback)
     }
 }
 
+// Flows drawn on the screen or in the keyboard close the menu; back from them is the list.
+void SourcesScreen::run(Act act, std::int64_t id, ui::Feedback &feedback)
+{
+    auto &model = shared_.model;
+    switch (act)
+    {
+    case Act::edit:
+        if (!model.source_form_allowed())
+        {
+            feedback.play(audio::Cue::error);
+            return;
+        }
+        close_menu();
+        model.edit_saved_source(id);
+        return;
+    case Act::schedule:
+        if (const auto *source = model.saved_source(id))
+        {
+            const auto next =
+                static_cast<RefreshSchedule>((static_cast<int>(source->schedule) + 1) % 3);
+            if (!model.set_schedule(id, next))
+                model.announce(Level::error, tr("The schedule could not be saved"), "", 3);
+            sync();
+        }
+        return;
+    case Act::timing:
+        if (!model.require_parent())
+            return;
+        close_menu();
+        timing_source_ = id;
+        user_agents_.set_focus(0, true);
+        sync_timing();
+        user_agents_.enter();
+        return;
+    case Act::guide:
+        if (!model.source_form_allowed())
+        {
+            feedback.play(audio::Cue::error);
+            return;
+        }
+        close_menu();
+        model.edit_guide_url(id);
+        return;
+    case Act::http:
+    {
+        const auto *source = model.saved_source(id);
+        if (!source || source->kind == 0)
+            return;
+        if (!model.source_change_allowed())
+        {
+            feedback.play(audio::Cue::error);
+            return;
+        }
+        close_menu();
+        http_source_ = id;
+        std::vector<ui::ListItem> choices;
+        const char *titles[] = {tr("Custom user agent"), tr("Default user agent"),
+                                "IPTVSmartersPro", "VLC"};
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            ui::ListItem row;
+            row.title = titles[i];
+            row.subtitle = i > 1 ? kUserAgents[i] : i == 1 ? tr("Leave empty for the default") : "";
+            row.disabled = i == 0 && !model.keyboard_ready();
+            if (i && source->user_agent == kUserAgents[i])
+                row.badge = tr("In use");
+            choices.push_back(std::move(row));
+        }
+        user_agents_.set_items(std::move(choices));
+        user_agents_.set_focus(model.keyboard_ready() ? 0 : 1, true);
+        user_agents_.enter();
+        return;
+    }
+    case Act::remove:
+        remove(id, feedback);
+        return;
+    }
+}
+
+void SourcesScreen::remove(std::int64_t id, ui::Feedback &feedback)
+{
+    auto &model = shared_.model;
+    const auto *source = model.saved_source(id);
+    if (!removable_source(source))
+        return;
+    // A locked parental control says so once, as the other actions do.
+    if (!model.require_parent())
+        return;
+    const bool updating = model.refreshing(); // remove_source says so itself
+    std::string name = source_title(*source);
+    const int row = list_.focus();
+    const bool removed = model.remove_source(id);
+    if (!removed && updating)
+        return;
+    feedback.play(removed ? audio::Cue::select : audio::Cue::error);
+    model.announce(removed ? Level::ready : Level::error,
+                   tr(removed ? "Source removed" : "The source could not be removed"),
+                   std::move(name), 4.0f);
+    if (!removed)
+        return;
+    close_menu();
+    sync();
+    // The next source takes the row, else the one before it.
+    int focus = std::clamp(row, 0, static_cast<int>(ids_.size()) - 1);
+    if (focus > 0 && ids_[static_cast<std::size_t>(focus)] <= 0 &&
+        ids_[static_cast<std::size_t>(focus - 1)] > 0)
+        --focus;
+    list_.set_focus(focus, true);
+}
+
 void SourcesScreen::update(float dt)
 {
-    if (seen_revision_ != shared_.model.revision())
+    auto &model = shared_.model;
+    if (seen_revision_ != model.revision())
+    {
         sync();
-    shared_.model.view.focused_source = list_.focus();
+    }
+    if (in_menu() && (focused_id() != menu_source_ || menu_rows().empty()))
+        close_menu();
+    model.view.focused_source = list_.focus();
+    list_.set_active(!in_menu());
     list_.style.reduced_motion = shared_.settings.reduced_motion;
     list_.update(dt);
     user_agents_.style.reduced_motion = shared_.settings.reduced_motion;
@@ -364,12 +544,12 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     const float left = kPanel.x + 36, width = kPanel.w - 72;
     const auto id = focused_id();
     const auto *source = model.saved_source(id);
-    const std::string title = id == -7            ? tr("Check active source")
-                              : source != nullptr ? source_title(*source)
-                                                  : tr("Add a source");
+    const std::string title = id == kSourceCheckRow ? tr("Check active source")
+                              : source != nullptr   ? source_title(*source)
+                                                    : tr("Add a source");
     ui::text(draw, fonts.display, fonts.display.font->fit(title, 36, width), left, 315, 36,
              theme.text);
-    if (id == -7)
+    if (id == kSourceCheckRow)
     {
         ui::paragraph(
             draw, fonts.regular,
@@ -402,73 +582,93 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     }
     const std::string address =
         source->url.empty() ? tr("Not set up") : redact_address(source->url);
-    ui::paragraph(draw, fonts.regular, address, left, 375, 24, width, 34, theme.text_muted, 3);
+    ui::paragraph(draw, fonts.regular, address, left, 365, 24, width, 32, theme.text_muted, 2);
     const auto guide_url = model.guide_url_override(id);
     if (!guide_url.empty())
         ui::text(draw, fonts.regular,
                  fonts.regular.font->fit(tr("XMLTV: ") + redact_address(guide_url), 20, width),
-                 left, 488, 20, theme.text_muted);
-    ui::text(draw, fonts.semibold,
-             tr("Refresh: ") + std::string(tr(schedule_name(source->schedule))), left, 510, 26,
-             theme.text);
-    if (source->kind == 2)
-    {
-        const auto &info = source->account;
-        const auto line = [&](const std::string &text, float y)
-        {
-            ui::text(draw, fonts.regular, fonts.regular.font->fit(text, 22, width), left, y, 22,
-                     theme.text_muted);
-        };
-        line(tr("Expires: ") + account_date(info.expires_unix), 563);
-        line(tr("Connection limit: ") + (info.max_connections < 0 ? std::string(tr("Not supplied"))
-                                         : info.max_connections == 0
-                                             ? std::string(tr("No limit reported"))
-                                             : std::to_string(info.max_connections)),
-             607);
-        const int days = account_expiry_notice(info, platform::unix_time());
-        if (days)
-            line(days < 0 ? tr("Account expiry date has passed")
-                          : tr("Account expires within a week"),
-                 651);
-        else if (!info.checked_unix)
-            line(tr("Details are checked on the next refresh."), 651);
-        if (info.checked_unix)
-            line(tr("Last checked: ") + account_date(info.checked_unix), 695);
-    }
-    else
-    {
-        ui::paragraph(draw, fonts.regular,
-                      tr("A saved list opens immediately; a download runs only when due or when "
-                         "requested."),
-                      left, 563, 24, width, 34, theme.text_muted, 4);
-    }
+                 left, 433, 20, theme.text_muted);
+    // Larger text keeps one line of detail so the menu below never overlaps it.
+    const int detail_lines = shared_.settings.larger_text ? 1 : 2;
     if (id == model.selected_source_id())
     {
         const auto &counts = model.counts();
-        float y = 724;
-        const auto count = [&](const std::string &text)
-        {
-            ui::text(draw, fonts.semibold, text, left, y, 26, theme.text);
-            y += 32;
-        };
-        count(group_digits(counts.channels) + tr(" channels"));
+        std::string line = group_digits(counts.channels) + tr(" channels");
         if (counts.movies)
-            count(group_digits(*counts.movies) + tr(" movies"));
+            line += " \xc2\xb7 " + group_digits(*counts.movies) + tr(" movies");
         if (counts.shows)
-            count(group_digits(*counts.shows) + tr(" TV shows"));
-        ui::paragraph(draw, fonts.regular, model.source_detail(), left, y + 10, 22, width, 31,
-                      theme.text_muted, 2);
+            line += " \xc2\xb7 " + group_digits(*counts.shows) + tr(" TV shows");
+        ui::text(draw, fonts.semibold, fonts.semibold.font->fit(line, 24, width), left, 477, 24,
+                 theme.text);
+        ui::paragraph(draw, fonts.regular, model.source_detail(), left, 509, 22, width, 30,
+                      theme.text_muted, detail_lines);
     }
-    else
+    else if (!needs_setup(source))
+        ui::paragraph(draw, fonts.regular,
+                      tr("A saved list opens immediately; a download runs only when due or when "
+                         "requested."),
+                      left, 477, 22, width, 30, theme.text_muted, detail_lines);
+
+    // The source's menu, anchored to the bottom of the panel.
+    const auto rows = menu_rows();
+    if (rows.empty())
+        return;
+    const float top = kPanel.y + kPanel.h - 20.0f - static_cast<float>(rows.size()) * kMenuRow;
+    float heading = left;
+    if (!in_menu())
     {
-        const ui::Hint hints[] = {
-            {ui::Button::cross, needs_setup(source) ? tr("Set up") : tr("Use source")}};
-        ui::HintLayout layout;
-        layout.size = 36.0f;
-        layout.text_size = 26.0f;
-        layout.font = &fonts.semibold;
-        layout.cy = 756.0f;
-        draw_hint_row(draw, fonts, hints, 1, left, width, layout);
+        // Closed, the heading says Triangle opens it.
+        const float glyph = ui::button_width(ui::Button::triangle, 26.0f);
+        ui::draw_button(draw, fonts, ui::GlyphStyle::dark(), ui::Button::triangle, left,
+                        top - 22.0f, 26.0f);
+        heading += glyph + 10.0f;
+    }
+    ui::text(draw, fonts.semibold, tr("Source settings"), heading, top - 14.0f, 20,
+             in_menu() ? theme.text : theme.text_muted);
+    for (std::size_t i = 0; i < rows.size(); ++i)
+    {
+        const Rect row{left - 16.0f, top + static_cast<float>(i) * kMenuRow, width + 32.0f,
+                       kMenuRow - 4.0f};
+        const bool focus = in_menu() && static_cast<int>(i) == action_;
+        if (focus)
+        {
+            draw.rounded_rect(row, 10.0f, theme.surface_high);
+            draw.rounded_rect({row.x + 4.0f, row.y + 9.0f, 4.0f, row.h - 18.0f}, 2.0f,
+                              tone::accent);
+        }
+        const char *label = "";
+        const char *value = "";
+        switch (rows[i])
+        {
+        case Act::edit:
+            label = tr("Edit");
+            break;
+        case Act::schedule:
+            label = tr("Refresh schedule");
+            value = tr(schedule_name(source->schedule));
+            break;
+        case Act::timing:
+            label = tr("Guide timing");
+            break;
+        case Act::guide:
+            label = tr("XMLTV guide");
+            break;
+        case Act::http:
+            label = tr("HTTP settings");
+            break;
+        case Act::remove:
+            label = tr("Remove source");
+            break;
+        }
+        const float baseline = row.cy() + 8.0f;
+        float room = width;
+        if (*value != '\0')
+            room -= ui::text(draw, fonts.regular, value, left + width, baseline, 22,
+                             theme.text_muted, gfx::Align::right) +
+                    16.0f;
+        const auto &face = focus ? fonts.semibold : fonts.regular;
+        ui::text(draw, face, face.font->fit(label, 24, std::max(room, 40.0f)), left, baseline, 24,
+                 focus ? theme.text : theme.text_muted);
     }
 }
 
@@ -493,22 +693,23 @@ int SourcesScreen::hints(ui::Hint *out, int capacity) const
         add({ui::Button::circle, tr("Back")});
         return count;
     }
-    add({ui::Button::cross,
-         focused_id() == -7
-             ? tr(shared_.model.checking_source() ? "Cancel source check" : "Check active source")
-         : focused_id() < 0                                      ? tr("Add")
-         : needs_setup(shared_.model.saved_source(focused_id())) ? tr("Set up")
-                                                                 : tr("Use source")});
-    if (focused_id() > 1)
-        add({ui::Button::triangle, tr("Edit")});
-    if (focused_id() > 0)
+    if (in_menu())
     {
-        add({ui::Button::square, tr("Refresh schedule")});
-        add({ui::Button::l2, tr("XMLTV guide")});
-        add({ui::Button::right_stick, tr("Guide timing")});
+        add({ui::Button::cross, tr("Select")});
+        add({ui::Button::circle, tr("Back")});
+        return count;
     }
-    if (focused_id() > 1)
-        add({ui::Button::r2, tr("HTTP settings")});
+    const auto id = focused_id();
+    const auto *source = shared_.model.saved_source(id);
+    if (id == kSourceCheckRow)
+        add({ui::Button::cross, tr(shared_.model.checking_source() ? "Cancel source check"
+                                                                   : "Check active source")});
+    else if (id < 0)
+        add({ui::Button::cross, tr("Add")});
+    else if (id != shared_.model.selected_source_id())
+        add({ui::Button::cross, needs_setup(source) ? tr("Set up") : tr("Use source")});
+    if (id > 1 && source != nullptr)
+        add({ui::Button::triangle, tr("Source settings")});
     return count;
 }
 } // namespace ptv

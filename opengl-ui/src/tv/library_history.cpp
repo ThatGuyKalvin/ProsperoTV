@@ -103,4 +103,15 @@ bool Library::record_watch(std::int64_t source, std::string_view channel)
     sqlite3_finalize(stmt);
     return ok;
 }
+bool Library::clear_channel_history(std::int64_t source)
+{
+    sqlite3_stmt *stmt = nullptr;
+    const bool ok =
+        db_ && source > 0 &&
+        sqlite3_prepare_v2(db_, "DELETE FROM channel_history WHERE source=?1", -1, &stmt,
+                           nullptr) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 1, source) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    return ok;
+}
 } // namespace ptv

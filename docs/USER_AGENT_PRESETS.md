@@ -1,6 +1,6 @@
 # Source User-Agent presets
 
-In Sources, select a saved source and press R2 (HTTP settings). Choose
+In Sources, select a saved source, press Triangle and choose HTTP settings. Choose
 IPTVSmartersPro, VLC, Default user agent, or Custom user agent. A preset changes
 only that source's User-Agent; its credentials, referrer and extra headers stay
 unchanged. Default clears the override. Custom retains the existing text editor
