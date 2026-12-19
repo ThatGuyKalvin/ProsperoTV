@@ -13,9 +13,11 @@
 #include "tv/remote_input.hpp"
 #include "tv/playback_osd.hpp"
 #include "iptv_input.h"
+#include "iptv_xtream.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -1250,7 +1252,8 @@ TEST_F(AppTest, SourceMenuRemoveXtreamPortalsAndLocalSources)
             {3, 2, "Xtream slot", xtream.server_url, xtream.username, xtream.password, {}},
             {4, 3, "Portal slot", "https://portal.example.invalid/portal.php", {}, {},
              "00:1A:79:12:34:56"},
-            {5, 2, "Added Xtream", xtream.server_url, xtream.username, xtream.password, {}},
+            // The same account twice is refused, so the added one is another account.
+            {5, 2, "Added Xtream", xtream.server_url, "second", xtream.password, {}},
             {6, 3, "Added portal", "https://other.example.invalid/portal.php", {}, {},
              "00:1A:79:12:34:57"},
             {7, 4, "HDHomeRun", "http://192.168.1.10", {}, {}, {}},
@@ -1314,6 +1317,203 @@ TEST_F(AppTest, SourceMenuRemoveXtreamPortalsAndLocalSources)
     ASSERT_EQ(history.size(), 1u);
     EXPECT_EQ(history[0].first_seen, 0);
     EXPECT_EQ(history[0].watches, 0);
+}
+
+TEST_F(AppTest, ServerAddressSheetEditsTheListWithoutReloadingTheChannels)
+{
+    constexpr char kA[] = "http://a.example.invalid";
+    constexpr char kB[] = "http://b.example.invalid:8080";
+    constexpr char kC[] = "http://c.example.invalid";
+    constexpr char kPanel[] = "http://panel.example.invalid:8080";
+    app_.reset();
+    model_->close();
+    model_.reset();
+    const iptv::XtreamCredentials account{kA, "viewer", "secret"};
+    int number = 0;
+    const auto answer = [&](const std::string &url, std::string_view body)
+    {
+        const auto file = dir_ + "/response" + std::to_string(number++);
+        std::ofstream(file) << body;
+        host::set_network_response(url, file);
+    };
+    const auto api = [&](std::string_view action)
+    {
+        std::string url;
+        EXPECT_TRUE(iptv::BuildXtreamApiUrl(account, action, &url));
+        return url;
+    };
+    // The sign-in names another server of the provider: a suggestion only.
+    answer(api(""), R"({"user_info":{"auth":1,"status":"Active"},)"
+                    R"("server_info":{"url":"panel.example.invalid","port":"8080",)"
+                    R"("server_protocol":"http"}})");
+    answer(api("get_live_categories"), R"([{"category_id":1,"category_name":"A"}])");
+    answer(api("get_live_streams"), R"([{"stream_id":7,"name":"Seven","category_id":1}])");
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir_ + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source{3, 2, "Account", kA, account.username, account.password, {}};
+        ASSERT_TRUE(library.save_source(&source));
+        ASSERT_TRUE(library.select_source(3));
+    }
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    for (int i = 0; i < 1000 && (model_->refreshing() || model_->guide_refreshing()); ++i)
+    {
+        model_->poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(model_->selected_source_id(), 3);
+    ASSERT_TRUE(model_->has_catalog());
+    ASSERT_EQ(model_->suggested_host(3), kPanel);
+    const auto channels = model_->channel_count();
+    const auto saved = model_->saved_unix();
+    // Reading the channel list again would miss its cache and download it.
+    fs::remove(dir_ + "/prosperotv-xtream-catalog.sqlite3");
+    // A background sign-in may try an address moved to the top; the lists are never fetched.
+    const auto from = host::requests().size();
+    const auto list_fetches = [&]
+    {
+        const auto requests = host::requests();
+        return std::count_if(requests.begin() + static_cast<long>(from), requests.end(),
+                             [](const auto &request)
+                             { return request.url.find("action=get_") != std::string::npos; });
+    };
+    const auto live = [&]
+    {
+        std::vector<std::string> urls;
+        for (const auto &host : model_->source_hosts(3))
+            if (!(host.flags & ptv::kHostRemoved))
+                urls.push_back(host.url + (host.enabled ? "" : " off"));
+        return urls;
+    };
+    model_->view.tab = 4;
+    int row = 0;
+    for (const auto &source : model_->saved_sources())
+        if (source.kind >= 1 && source.kind <= 5 && source.id < 3)
+            ++row;
+    model_->view.focused_source = row;
+    make_app();
+    ASSERT_EQ(app_->tab(), 4);
+
+    // The playlist's menu has no address row: its second row is still the schedule.
+    move(Direction::up);
+    const auto schedule = model_->saved_source(2)->schedule;
+    source_menu(1);
+    EXPECT_NE(model_->saved_source(2)->schedule, schedule);
+    press(Action::back);
+    move(Direction::down);
+
+    source_menu(1); // Server addresses: kA, Add address, the suggestion, Check all addresses.
+    press(Action::page_next); // The sheet owns L1/R1 and Circle.
+    EXPECT_EQ(app_->tab(), 4);
+    EXPECT_EQ(host::keyboard_requests(), 0);
+    move(Direction::down);
+    host::set_keyboard_text(kB);
+    press(Action::confirm);
+    EXPECT_EQ(host::keyboard_requests(), 1);
+    EXPECT_EQ(host::keyboard_title(), "Server address");
+    EXPECT_EQ(live(), (std::vector<std::string>{kA, kB}));
+    // The same address in another spelling is refused.
+    move(Direction::down); // Add address moved down a row.
+    host::set_keyboard_text("HTTP://A.Example.invalid:80/");
+    press(Action::confirm);
+    EXPECT_EQ(live(), (std::vector<std::string>{kA, kB}));
+    // The suggestion is added only when chosen.
+    EXPECT_EQ(model_->suggested_host(3), kPanel);
+    move(Direction::down);
+    press(Action::confirm);
+    EXPECT_EQ(live(), (std::vector<std::string>{kA, kB, kPanel}));
+    EXPECT_TRUE(model_->suggested_host(3).empty());
+
+    // Edit asks for the address only, never the user name or password.
+    for (int i = 0; i < 6; ++i)
+        move(Direction::up, 0);
+    move(Direction::down); // kB
+    const auto prompts = host::keyboard_requests();
+    host::set_keyboard_text(kC);
+    press(Action::confirm); // its menu: Edit address first
+    press(Action::confirm);
+    idle();
+    EXPECT_EQ(host::keyboard_requests(), prompts + 1);
+    EXPECT_EQ(host::keyboard_title(), "Server address");
+    EXPECT_EQ(live(), (std::vector<std::string>{kA, kC, kPanel}));
+    EXPECT_EQ(model_->saved_source(3)->username, account.username);
+    EXPECT_EQ(model_->saved_source(3)->password, account.password);
+
+    // Move up: kC becomes the primary address.
+    press(Action::confirm);
+    move(Direction::down); // Move up
+    press(Action::confirm);
+    EXPECT_EQ(live(), (std::vector<std::string>{kC, kA, kPanel}));
+    EXPECT_EQ(model_->saved_source(3)->url, kC);
+    EXPECT_EQ(model_->xtream_server(), kC);
+    press(Action::back);
+
+    // Off and on again (kC, now first: Edit, Move down, Turn off).
+    press(Action::confirm);
+    move(Direction::down);
+    move(Direction::down);
+    press(Action::confirm);
+    EXPECT_EQ(live(), (std::vector<std::string>{std::string(kC) + " off", kA, kPanel}));
+    EXPECT_EQ(model_->saved_source(3)->url, kA);
+    press(Action::confirm);
+    EXPECT_EQ(live(), (std::vector<std::string>{kC, kA, kPanel}));
+    press(Action::back);
+
+    // Remove takes a second Cross (kPanel: Edit, Move up, Turn off, Check now, Remove).
+    move(Direction::down);
+    move(Direction::down);
+    press(Action::confirm);
+    for (int i = 0; i < 4; ++i)
+        move(Direction::down);
+    press(Action::confirm);
+    EXPECT_EQ(live().size(), 3u);
+    press(Action::confirm);
+    EXPECT_EQ(live(), (std::vector<std::string>{kC, kA}));
+
+    // Nothing was downloaded or read again; the channels on screen are the same.
+    EXPECT_EQ(list_fetches(), 0);
+    EXPECT_FALSE(model_->refreshing());
+    EXPECT_TRUE(model_->has_catalog());
+    EXPECT_EQ(model_->channel_count(), channels);
+    EXPECT_EQ(model_->saved_unix(), saved);
+    EXPECT_EQ(model_->selected_source_id(), 3);
+
+    // Turning off the last address that is on is refused, and so is removing it.
+    move(Direction::up); // kA
+    press(Action::confirm);
+    move(Direction::down);
+    move(Direction::down); // Turn off
+    press(Action::confirm);
+    press(Action::back);
+    move(Direction::up); // kC: Edit, Move down, Turn off, Check now, Remove
+    press(Action::confirm);
+    move(Direction::down);
+    move(Direction::down);
+    press(Action::confirm);
+    EXPECT_EQ(live(), (std::vector<std::string>{kC, std::string(kA) + " off"}));
+    move(Direction::down);
+    move(Direction::down);
+    press(Action::confirm); // the last address on: no second Cross, just the reason
+    press(Action::confirm);
+    EXPECT_EQ(live(), (std::vector<std::string>{kC, std::string(kA) + " off"}));
+
+    // Check now signs in on that address and shows what it found (a name failure alone is offline).
+    host::set_host_status(kC, 503);
+    move(Direction::up); // Check now
+    press(Action::confirm);
+    for (int i = 0; i < 400 && (model_->source_hosts_check(3).total || model_->probe_busy()); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto hosts = model_->source_hosts(3);
+    ASSERT_FALSE(hosts.empty());
+    EXPECT_EQ(hosts[0].health, ptv::HostHealth::unhealthy);
+    EXPECT_EQ(hosts[0].last_error, "server error 503");
+    press(Action::back);
+    press(Action::back);
+    EXPECT_EQ(app_->tab(), 4); // Circle closes the sheet first.
 }
 
 TEST_F(AppTest, SettingsAreChangedAndReported)

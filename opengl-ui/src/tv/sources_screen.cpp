@@ -10,6 +10,7 @@
 #include "tv/platform.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <ctime>
 
 namespace ptv
@@ -49,6 +50,90 @@ bool removable_source(const SavedSource *source)
     return source != nullptr && source->id > 1 && source->kind != 0 && !source->url.empty();
 }
 
+// "5 min ago" from a time in seconds since 1970.
+std::string ago(std::int64_t stamp, std::int64_t now)
+{
+    const auto seconds = std::max<std::int64_t>(0, now - stamp);
+    char text[96]{};
+    if (seconds < 60)
+        return tr("Just now");
+    if (seconds < 3600)
+        std::snprintf(text, sizeof(text), tr("%d min ago"), static_cast<int>(seconds / 60));
+    else if (seconds < 2 * 86400)
+        std::snprintf(text, sizeof(text), tr("%d h ago"), static_cast<int>(seconds / 3600));
+    else
+        std::snprintf(text, sizeof(text), tr("%d days ago"), static_cast<int>(seconds / 86400));
+    return text;
+}
+
+// An address's last failure, as the failover code words it, in the interface language.
+std::string host_error(const std::string &error)
+{
+    for (const char *pattern : {"server error %d", "not found (%d)", "Refused (%d)",
+                                "connection failed (%d)", "failed (%d)"})
+    {
+        int number = 0;
+        char check[96]{}, text[96]{};
+        if (std::sscanf(error.c_str(), pattern, &number) != 1)
+            continue;
+        std::snprintf(check, sizeof(check), pattern, number);
+        if (error != check)
+            continue;
+        std::snprintf(text, sizeof(text), tr(pattern), number);
+        return text;
+    }
+    return tr(error.c_str());
+}
+
+std::string host_status(const SourceHost &host, std::int64_t now)
+{
+    if (!host.enabled)
+        return tr((host.flags & kHostCredentialsChanged) ? "Off: user name or password changed"
+                                                          : "Off");
+    std::string text;
+    if (host.health == HostHealth::healthy)
+        text = std::string(tr("Working")) +
+               (host.last_ok ? " \xc2\xb7 " + ago(host.last_ok, now) : std::string());
+    else if (host.health == HostHealth::unhealthy)
+        text = std::string(tr("Not answering")) +
+               (host.last_fail ? " \xc2\xb7 " + ago(host.last_fail, now) : std::string());
+    else if (host.last_error.empty())
+        text = tr("Not checked yet");
+    if (!host.last_error.empty())
+        text += (text.empty() ? "" : " \xc2\xb7 ") + host_error(host.last_error);
+    return text;
+}
+
+// A menu's rows from `top` down: label and right-aligned value; -1 focuses none.
+void draw_menu(ui::Canvas &canvas, const ui::Theme &theme, float left, float width, float top,
+               const std::vector<std::pair<std::string, std::string>> &rows, int focused)
+{
+    auto &draw = canvas.list;
+    const auto &fonts = canvas.fonts;
+    for (std::size_t i = 0; i < rows.size(); ++i)
+    {
+        const Rect row{left - 16.0f, top + static_cast<float>(i) * kMenuRow, width + 32.0f,
+                       kMenuRow - 4.0f};
+        const bool focus = static_cast<int>(i) == focused;
+        if (focus)
+        {
+            draw.rounded_rect(row, 10.0f, theme.surface_high);
+            draw.rounded_rect({row.x + 4.0f, row.y + 9.0f, 4.0f, row.h - 18.0f}, 2.0f,
+                              tone::accent);
+        }
+        const auto &[label, value] = rows[i];
+        const float baseline = row.cy() + 8.0f;
+        float room = width;
+        if (!value.empty())
+            room -= ui::text(draw, fonts.regular, value, left + width, baseline, 22,
+                             theme.text_muted, gfx::Align::right) +
+                    16.0f;
+        const auto &face = focus ? fonts.semibold : fonts.regular;
+        ui::text(draw, face, face.font->fit(label, 24, std::max(room, 40.0f)), left, baseline, 24,
+                 focus ? theme.text : theme.text_muted);
+    }
+}
+
 const char *source_title(const SavedSource &source)
 {
     static constexpr const char *defaults[] = {"No source", "Custom playlist",
@@ -71,6 +156,8 @@ SourcesScreen::SourcesScreen(Shared &shared) : shared_(shared)
     list_.set_bounds(kList);
     user_agents_.style = list_.style;
     user_agents_.set_bounds(kList);
+    addresses_.style = list_.style;
+    addresses_.set_bounds(kList);
     sync();
     list_.set_focus(
         std::clamp(shared.model.view.focused_source, 0, static_cast<int>(ids_.size()) - 1), true);
@@ -118,6 +205,26 @@ void SourcesScreen::sync()
             }
             else
                 status.emplace_back(tr("Details are checked on the next refresh."));
+            // Healthy while any address answers; second, so it outlasts the account facts.
+            std::size_t on = 0, down = 0;
+            std::string first;
+            for (const auto &host : model.source_hosts(source.id))
+                if (host.enabled && !(host.flags & kHostRemoved))
+                {
+                    if (first.empty())
+                        first = host.url;
+                    ++on;
+                    down += host.health == HostHealth::unhealthy;
+                }
+            const auto active = model.active_source_host(source.id);
+            if (on && down == on)
+            {
+                status.insert(status.begin() + 1, tr("No address answering"));
+                if (row.swatch.a <= 0)
+                    row.swatch = shared_.theme.danger;
+            }
+            else if (!active.empty() && active != first)
+                status.insert(status.begin() + 1, tr("Using a backup address"));
         }
         // Room beside the badge and dot; the least important facts, last, are dropped first.
         const auto &font = shared_.fonts.regular;
@@ -190,6 +297,22 @@ void SourcesScreen::sync()
     list_.set_items(std::move(rows));
     list_.set_focus(std::clamp(focus, 0, static_cast<int>(ids_.size()) - 1), true);
     seen_revision_ = model.revision();
+    seen_hosts_ = host_signature();
+}
+
+std::string SourcesScreen::host_signature() const
+{
+    const auto &model = shared_.model;
+    std::string text;
+    for (const auto &source : model.saved_sources())
+        if (source.kind == 2)
+        {
+            text += model.active_source_host(source.id) + '|';
+            for (const auto &host : model.source_hosts(source.id))
+                text += static_cast<char>('0' + static_cast<int>(host.health));
+            text += ';';
+        }
+    return text;
 }
 
 std::int64_t SourcesScreen::focused_id() const
@@ -207,6 +330,9 @@ std::vector<SourcesScreen::Act> SourcesScreen::menu_rows() const
         return rows;
     // Every saved source but the empty first slot; Remove only when set up.
     rows = {Act::edit, Act::schedule, Act::timing, Act::guide, Act::http};
+    // Several server addresses: Xtream accounts that are set up.
+    if (source->kind == 2 && !source->url.empty())
+        rows.insert(rows.begin() + 1, Act::addresses);
     if (removable_source(source))
         rows.push_back(Act::remove);
     return rows;
@@ -226,7 +352,8 @@ void SourcesScreen::close_menu()
 
 void SourcesScreen::enter()
 {
-    http_source_ = timing_source_ = 0;
+    http_source_ = timing_source_ = hosts_source_ = 0;
+    host_menu_ = confirm_remove_ = false;
     close_menu();
     sync();
     list_.enter();
@@ -290,6 +417,11 @@ void SourcesScreen::handle(const InputFrame &input, ui::Feedback &feedback)
     if (in_menu())
     {
         handle_menu(input, feedback);
+        return;
+    }
+    if (in_addresses())
+    {
+        handle_addresses(input, feedback);
         return;
     }
     if (timing_source_)
@@ -393,6 +525,9 @@ void SourcesScreen::run(Act act, std::int64_t id, ui::Feedback &feedback)
         close_menu();
         model.edit_saved_source(id);
         return;
+    case Act::addresses:
+        open_addresses(id);
+        return;
     case Act::schedule:
         if (const auto *source = model.saved_source(id))
         {
@@ -488,12 +623,343 @@ void SourcesScreen::remove(std::int64_t id, ui::Feedback &feedback)
     list_.set_focus(focus, true);
 }
 
+// ---- server addresses ----
+
+void SourcesScreen::open_addresses(std::int64_t id)
+{
+    if (!shared_.model.require_parent())
+        return;
+    close_menu();
+    hosts_source_ = id;
+    host_menu_ = confirm_remove_ = false;
+    host_action_ = 0;
+    addresses_.set_focus(0, true);
+    sync_hosts();
+    addresses_.enter();
+}
+
+void SourcesScreen::sync_hosts()
+{
+    const auto &model = shared_.model;
+    const int focus = addresses_.focus();
+    hosts_.clear();
+    for (const auto &host : model.source_hosts(hosts_source_))
+        if (!(host.flags & kHostRemoved))
+            hosts_.push_back(host);
+    suggestion_ = model.suggested_host(hosts_source_);
+    const auto active = model.active_source_host(hosts_source_);
+    const auto now = static_cast<std::int64_t>(platform::unix_time());
+    std::vector<ui::ListItem> rows;
+    for (const auto &host : hosts_)
+    {
+        ui::ListItem row;
+        row.title = redact_address(host.url);
+        row.subtitle = host_status(host, now);
+        row.badge = host.url == active ? tr("In use") : "";
+        if (host.enabled && host.health != HostHealth::unknown)
+            row.swatch = host.health == HostHealth::healthy ? shared_.theme.success
+                                                            : shared_.theme.danger;
+        rows.push_back(std::move(row));
+    }
+    ui::ListItem add;
+    add.title = tr("Add address");
+    add.subtitle = tr("Uses the account's user name and password");
+    add.disabled = !model.keyboard_ready();
+    rows.push_back(std::move(add));
+    if (!suggestion_.empty())
+    {
+        ui::ListItem hint;
+        hint.title = redact_address(suggestion_);
+        hint.subtitle = tr("Suggested by the provider");
+        rows.push_back(std::move(hint));
+    }
+    ui::ListItem check;
+    check.title = tr("Check all addresses");
+    const auto progress = model.source_hosts_check(hosts_source_);
+    if (progress.total && progress.running)
+    {
+        char text[96]{};
+        std::snprintf(text, sizeof(text), tr("Checking %d of %d"),
+                      static_cast<int>(progress.done + 1), static_cast<int>(progress.total));
+        check.subtitle = text;
+    }
+    else
+        check.subtitle =
+            tr(progress.total ? "Waiting for other downloads" : "Signs in once on each address");
+    rows.push_back(std::move(check));
+    // Same rows: update in place, since set_items snaps the scroll and cuts a move short.
+    if (rows.size() == addresses_.items().size())
+        for (std::size_t i = 0; i < rows.size(); ++i)
+            addresses_.item(static_cast<int>(i)) = std::move(rows[i]);
+    else
+    {
+        addresses_.set_items(std::move(rows));
+        addresses_.set_focus(
+            std::clamp(focus, 0, static_cast<int>(addresses_.items().size()) - 1), true);
+    }
+    if (!focused_host())
+        host_menu_ = confirm_remove_ = false;
+    host_clock_ = 0.0f;
+}
+
+const SourceHost *SourcesScreen::focused_host() const
+{
+    const int focus = addresses_.focus();
+    return focus >= 0 && static_cast<std::size_t>(focus) < hosts_.size()
+               ? &hosts_[static_cast<std::size_t>(focus)]
+               : nullptr;
+}
+
+std::vector<SourcesScreen::HostAct> SourcesScreen::host_rows() const
+{
+    const auto *host = focused_host();
+    if (!host)
+        return {};
+    const auto index = static_cast<std::size_t>(host - hosts_.data());
+    std::vector<HostAct> rows{HostAct::edit};
+    if (index > 0)
+        rows.push_back(HostAct::up);
+    if (index + 1 < hosts_.size())
+        rows.push_back(HostAct::down);
+    rows.push_back(HostAct::toggle);
+    // An address that is off is never sent the account.
+    if (host->enabled)
+        rows.push_back(HostAct::check);
+    rows.push_back(HostAct::remove);
+    return rows;
+}
+
+void SourcesScreen::handle_addresses(const InputFrame &input, ui::Feedback &feedback)
+{
+    auto &model = shared_.model;
+    if (host_menu_)
+    {
+        handle_host_menu(input, feedback);
+        return;
+    }
+    if (input.is_pressed(Action::back))
+    {
+        hosts_source_ = 0;
+        feedback.play(audio::Cue::back);
+        return;
+    }
+    // Triangle opens an address's menu, as it opens a source's.
+    if (input.is_pressed(Action::north) && focused_host())
+    {
+        host_menu_ = true;
+        host_action_ = 0;
+        confirm_remove_ = false;
+        feedback.play(audio::Cue::open);
+        return;
+    }
+    if (addresses_.handle(input, feedback) != ui::Event::activated)
+        return;
+    const auto focus = static_cast<std::size_t>(addresses_.focus());
+    if (focused_host())
+    {
+        host_menu_ = true;
+        host_action_ = 0;
+        confirm_remove_ = false;
+        return;
+    }
+    bool done = false;
+    if (focus == hosts_.size())
+        done = model.prompt_source_host(hosts_source_, {});
+    else if (!suggestion_.empty() && focus == hosts_.size() + 1)
+        done = model.add_source_host(hosts_source_, suggestion_);
+    else
+        done = model.check_source_hosts(hosts_source_);
+    if (!done)
+        feedback.play(audio::Cue::error);
+    sync_hosts();
+}
+
+void SourcesScreen::handle_host_menu(const InputFrame &input, ui::Feedback &feedback)
+{
+    const auto rows = host_rows();
+    const int count = static_cast<int>(rows.size());
+    if (count == 0)
+    {
+        host_menu_ = confirm_remove_ = false;
+        return;
+    }
+    host_action_ = std::clamp(host_action_, 0, count - 1);
+    if (input.is_pressed(Action::back) || input.nav == Direction::left)
+    {
+        host_menu_ = confirm_remove_ = false;
+        feedback.play(audio::Cue::back);
+        return;
+    }
+    if (input.nav == Direction::up || input.nav == Direction::down)
+    {
+        const int next =
+            std::clamp(host_action_ + (input.nav == Direction::up ? -1 : 1), 0, count - 1);
+        if (next != host_action_)
+            feedback.play(audio::Cue::focus);
+        else if (!input.nav_repeat)
+            feedback.play(audio::Cue::error);
+        host_action_ = next;
+        confirm_remove_ = false;
+        return;
+    }
+    if (input.is_pressed(Action::confirm))
+        run_host(rows[static_cast<std::size_t>(host_action_)], feedback);
+}
+
+void SourcesScreen::run_host(HostAct act, ui::Feedback &feedback)
+{
+    auto &model = shared_.model;
+    const auto *host = focused_host();
+    if (!host)
+        return;
+    const std::string url = host->url;
+    const int index = addresses_.focus();
+    bool done = false;
+    switch (act)
+    {
+    case HostAct::edit:
+        // The address only: the account's user name and password stay as they are.
+        done = model.prompt_source_host(hosts_source_, url);
+        if (done)
+            host_menu_ = false;
+        break;
+    case HostAct::up:
+    case HostAct::down:
+        done = model.move_source_host(hosts_source_, url, act == HostAct::up ? -1 : 1);
+        if (done)
+            addresses_.set_focus(index + (act == HostAct::up ? -1 : 1), false);
+        break;
+    case HostAct::toggle:
+        done = model.set_source_host_enabled(hosts_source_, url, !host->enabled);
+        break;
+    case HostAct::check:
+        done = model.check_source_hosts(hosts_source_, url);
+        break;
+    case HostAct::remove:
+    {
+        // The second Cross removes; the last address turned on is refused with the reason.
+        const bool last = host->enabled &&
+                          std::count_if(hosts_.begin(), hosts_.end(), [](const SourceHost &other)
+                                        { return other.enabled; }) == 1;
+        if (!confirm_remove_ && !last)
+        {
+            confirm_remove_ = true;
+            feedback.play(audio::Cue::focus);
+            return;
+        }
+        confirm_remove_ = false;
+        done = model.remove_source_host(hosts_source_, url);
+        if (done)
+            host_menu_ = false;
+        break;
+    }
+    }
+    feedback.play(done ? audio::Cue::select : audio::Cue::error);
+    sync_hosts();
+    // The menu stays on the same action where it still applies.
+    const auto rows = host_rows();
+    const auto at = std::find(rows.begin(), rows.end(), act);
+    if (at != rows.end())
+        host_action_ = static_cast<int>(at - rows.begin());
+}
+
+void SourcesScreen::draw_addresses(ui::Canvas &canvas) const
+{
+    const auto &model = shared_.model;
+    const auto &theme = shared_.theme;
+    auto &draw = canvas.list;
+    const auto &fonts = canvas.fonts;
+    ui::text(draw, fonts.display, tr("Server addresses"), kMargin, 224, 60, theme.text);
+    addresses_.draw(canvas);
+    const auto focus = addresses_.row_rect(addresses_.focus());
+    draw.push_clip(kList);
+    draw.rounded_rect({focus.x + 7, focus.y + 14, 5, focus.h - 28}, 2, tone::accent);
+    draw.pop_clip();
+    draw_glass(canvas, theme, kPanel, 26);
+    const float left = kPanel.x + 36, width = kPanel.w - 72;
+    const auto *host = focused_host();
+    const auto row = static_cast<std::size_t>(addresses_.focus());
+    if (!host)
+    {
+        const char *text =
+            !suggestion_.empty() && row == hosts_.size() + 1
+                ? "The provider names this server when signing in. Add it to try it when the "
+                  "others do not answer."
+                : "The account tries these addresses from the top and moves to the next one "
+                  "when an address does not answer. Every address uses the account's user name "
+                  "and password.";
+        ui::paragraph(draw, fonts.regular, tr(text), left, 330, 26, width, 38, theme.text_muted,
+                      10);
+        return;
+    }
+    const auto title = redact_address(host->url);
+    ui::text(draw, fonts.display, fonts.display.font->fit(title, 32, width), left, 315, 32,
+             theme.text);
+    std::string status = host_status(*host, static_cast<std::int64_t>(platform::unix_time()));
+    if (host->url == model.active_source_host(hosts_source_))
+        status = std::string(tr("In use")) + " \xc2\xb7 " + status;
+    ui::paragraph(draw, fonts.regular, status, left, 365, 24, width, 32, theme.text_muted, 3);
+    const auto rows = host_rows();
+    const float top = kPanel.y + kPanel.h - 20.0f - static_cast<float>(rows.size()) * kMenuRow;
+    ui::text(draw, fonts.semibold, tr("Address settings"), left, top - 14.0f, 20,
+             host_menu_ ? theme.text : theme.text_muted);
+    std::vector<std::pair<std::string, std::string>> labels;
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        switch (rows[i])
+        {
+        case HostAct::edit:
+            labels.emplace_back(tr("Edit address"), "");
+            break;
+        case HostAct::up:
+            labels.emplace_back(tr("Move up"), "");
+            break;
+        case HostAct::down:
+            labels.emplace_back(tr("Move down"), "");
+            break;
+        case HostAct::toggle:
+            labels.emplace_back(tr(host->enabled ? "Turn off" : "Turn on"), "");
+            break;
+        case HostAct::check:
+            labels.emplace_back(tr("Check now"), "");
+            break;
+        case HostAct::remove:
+            labels.emplace_back(
+                tr(confirm_remove_ && host_menu_ && static_cast<int>(i) == host_action_
+                       ? "Press Cross again to remove"
+                       : "Remove address"),
+                "");
+            break;
+        }
+    draw_menu(canvas, theme, left, width, top, labels, host_menu_ ? host_action_ : -1);
+}
+
 void SourcesScreen::update(float dt)
 {
     auto &model = shared_.model;
+    host_clock_ += dt;
     if (seen_revision_ != model.revision())
     {
         sync();
+        if (in_addresses())
+            sync_hosts();
+    }
+    // Health and the address in use change without a revision: looked at twice a second.
+    else if (host_clock_ >= 0.5f)
+    {
+        if (in_addresses())
+            sync_hosts();
+        else if (host_signature() != seen_hosts_)
+            sync();
+        host_clock_ = 0.0f;
+    }
+    if (in_addresses())
+    {
+        const auto *source = model.saved_source(hosts_source_);
+        if (!source || source->kind != 2 || source->url.empty())
+        {
+            hosts_source_ = 0;
+            host_menu_ = confirm_remove_ = false;
+        }
     }
     if (in_menu() && (focused_id() != menu_source_ || menu_rows().empty()))
         close_menu();
@@ -503,6 +969,9 @@ void SourcesScreen::update(float dt)
     list_.update(dt);
     user_agents_.style.reduced_motion = shared_.settings.reduced_motion;
     user_agents_.update(dt);
+    addresses_.set_active(!host_menu_);
+    addresses_.style.reduced_motion = shared_.settings.reduced_motion;
+    addresses_.update(dt);
 }
 
 void SourcesScreen::draw(ui::Canvas &canvas) const
@@ -511,6 +980,11 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     const auto &theme = shared_.theme;
     auto &draw = canvas.list;
     const auto &fonts = canvas.fonts;
+    if (hosts_source_)
+    {
+        draw_addresses(canvas);
+        return;
+    }
     if (http_source_ || timing_source_)
     {
         ui::text(draw, fonts.display, tr(timing_source_ ? "Guide timing" : "HTTP settings"),
@@ -582,14 +1056,36 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     }
     const std::string address =
         source->url.empty() ? tr("Not set up") : redact_address(source->url);
-    ui::paragraph(draw, fonts.regular, address, left, 365, 24, width, 32, theme.text_muted, 2);
+    // An account with several addresses: how many answer, under its primary address.
+    const auto hosts = model.source_hosts(id);
+    std::size_t live = 0, working = 0;
+    for (const auto &host : hosts)
+        if (!(host.flags & kHostRemoved))
+        {
+            ++live;
+            working += host.enabled && host.health == HostHealth::healthy;
+        }
+    ui::paragraph(draw, fonts.regular, address, left, 365, 24, width, 32, theme.text_muted,
+                  live > 1 ? 1 : 2);
+    if (source->kind == 2 && live > 1)
+    {
+        char text[160]{};
+        std::snprintf(text, sizeof(text), tr("%d of %d addresses working"),
+                      static_cast<int>(working), static_cast<int>(live));
+        std::string line = text;
+        const auto active = model.active_source_host(id);
+        if (!active.empty() && active != source->url)
+            line += std::string(" \xc2\xb7 ") + tr("Using a backup address");
+        ui::text(draw, fonts.regular, fonts.regular.font->fit(line, 20, width), left, 399, 20,
+                 theme.text_muted);
+    }
     const auto guide_url = model.guide_url_override(id);
     if (!guide_url.empty())
         ui::text(draw, fonts.regular,
                  fonts.regular.font->fit(tr("XMLTV: ") + redact_address(guide_url), 20, width),
                  left, 433, 20, theme.text_muted);
     // Larger text keeps one line of detail so the menu below never overlaps it.
-    const int detail_lines = shared_.settings.larger_text ? 1 : 2;
+    const int detail_lines = shared_.settings.larger_text || menu_rows().size() > 6 ? 1 : 2;
     if (id == model.selected_source_id())
     {
         const auto &counts = model.counts();
@@ -625,51 +1121,33 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     }
     ui::text(draw, fonts.semibold, tr("Source settings"), heading, top - 14.0f, 20,
              in_menu() ? theme.text : theme.text_muted);
-    for (std::size_t i = 0; i < rows.size(); ++i)
-    {
-        const Rect row{left - 16.0f, top + static_cast<float>(i) * kMenuRow, width + 32.0f,
-                       kMenuRow - 4.0f};
-        const bool focus = in_menu() && static_cast<int>(i) == action_;
-        if (focus)
-        {
-            draw.rounded_rect(row, 10.0f, theme.surface_high);
-            draw.rounded_rect({row.x + 4.0f, row.y + 9.0f, 4.0f, row.h - 18.0f}, 2.0f,
-                              tone::accent);
-        }
-        const char *label = "";
-        const char *value = "";
-        switch (rows[i])
+    std::vector<std::pair<std::string, std::string>> labels;
+    for (const auto act : rows)
+        switch (act)
         {
         case Act::edit:
-            label = tr("Edit");
+            labels.emplace_back(tr("Edit"), "");
+            break;
+        case Act::addresses:
+            labels.emplace_back(tr("Server addresses"), "");
             break;
         case Act::schedule:
-            label = tr("Refresh schedule");
-            value = tr(schedule_name(source->schedule));
+            labels.emplace_back(tr("Refresh schedule"), tr(schedule_name(source->schedule)));
             break;
         case Act::timing:
-            label = tr("Guide timing");
+            labels.emplace_back(tr("Guide timing"), "");
             break;
         case Act::guide:
-            label = tr("XMLTV guide");
+            labels.emplace_back(tr("XMLTV guide"), "");
             break;
         case Act::http:
-            label = tr("HTTP settings");
+            labels.emplace_back(tr("HTTP settings"), "");
             break;
         case Act::remove:
-            label = tr("Remove source");
+            labels.emplace_back(tr("Remove source"), "");
             break;
         }
-        const float baseline = row.cy() + 8.0f;
-        float room = width;
-        if (*value != '\0')
-            room -= ui::text(draw, fonts.regular, value, left + width, baseline, 22,
-                             theme.text_muted, gfx::Align::right) +
-                    16.0f;
-        const auto &face = focus ? fonts.semibold : fonts.regular;
-        ui::text(draw, face, face.font->fit(label, 24, std::max(room, 40.0f)), left, baseline, 24,
-                 focus ? theme.text : theme.text_muted);
-    }
+    draw_menu(canvas, theme, left, width, top, labels, in_menu() ? action_ : -1);
 }
 
 int SourcesScreen::hints(ui::Hint *out, int capacity) const
@@ -690,6 +1168,18 @@ int SourcesScreen::hints(ui::Hint *out, int capacity) const
     if (http_source_)
     {
         add({ui::Button::cross, tr("Edit")});
+        add({ui::Button::circle, tr("Back")});
+        return count;
+    }
+    if (hosts_source_)
+    {
+        const auto focus = static_cast<std::size_t>(addresses_.focus());
+        if (host_menu_ || focused_host())
+            add({ui::Button::cross, tr("Select")});
+        else if (focus + 1 == addresses_.items().size())
+            add({ui::Button::cross, tr("Check now")});
+        else
+            add({ui::Button::cross, tr("Add")});
         add({ui::Button::circle, tr("Back")});
         return count;
     }

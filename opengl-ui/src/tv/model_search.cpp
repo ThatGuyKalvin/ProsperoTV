@@ -125,7 +125,7 @@ void Model::refresh_counts()
         std::uint64_t source = 0;
         if (iptv::InspectCatalog(vod_.cache_file(kind), &report, &source) !=
                 iptv::StoreStatus::ok ||
-            report.catalog_version < 5 || source != iptv::XtreamSourceId(xtream_))
+            report.catalog_version < 5 || source != source_id(active_source_))
             return std::nullopt;
         return static_cast<unsigned>(report.records);
     };
@@ -167,23 +167,10 @@ std::string Model::search_status() const
 
 namespace
 {
+// The stored identity, never one derived from the address.
 std::uint64_t saved_fingerprint(const SavedSource &source)
 {
-    switch (source.kind)
-    {
-    case 1:
-        return iptv::CustomSourceId(source.url);
-    case 2:
-        return iptv::XtreamSourceId({source.url, source.username, source.password});
-    case 3:
-        return portal_source_id(
-            {source.url, source.mac, source.user_agent, source.referrer, source.extra_headers});
-    case 4:
-    case 5:
-        return local_tv_source_id(source);
-    default:
-        return 0;
-    }
+    return source.kind >= 1 && source.kind <= 5 ? source.fingerprint : 0;
 }
 } // namespace
 

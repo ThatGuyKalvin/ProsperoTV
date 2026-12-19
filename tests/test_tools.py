@@ -46,6 +46,7 @@ struct Runner {
 };
 bool ShouldReconnectLive(bool live, bool presented, FeedResult) { return live && presented; }
 bool WaitForRefresh(Runner *, unsigned) { return true; }
+bool reconnecting = false;
 int complete(Runner *runner, bool reconnect_live) {
     unsigned attempt = 0;
     auto fed = FeedResult::ok;

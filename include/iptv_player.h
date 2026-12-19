@@ -85,6 +85,10 @@ extern "C"
     } iptv_player_media_state_t;
     /* Start position is set between foreground sessions; snapshots persist after stop. */
     void iptv_player_set_start_position(uint64_t position_us);
+    /* Source addresses, in use first: a started stream that cannot reconnect moves on. */
+    void iptv_player_set_origin_aliases(const char *const *bases, unsigned count);
+    /* The URL the last playback moved to on another address; returns 0 when it did not. */
+    unsigned iptv_player_hop_url(char *out, unsigned capacity);
     void iptv_player_set_initial_controls(int paused, unsigned speed_percent, int delay_ms);
     void iptv_player_media_state(iptv_player_media_state_t *state);
     int iptv_player_seek_media(uint64_t position_us);

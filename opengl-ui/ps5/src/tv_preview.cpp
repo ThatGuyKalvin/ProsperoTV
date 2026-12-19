@@ -313,7 +313,8 @@ struct Decoder
     }
 };
 
-void watch(std::string url, const PlayRequest &request, const iptv::http::RequestControl &control,
+void watch(std::string url, const PlayRequest &request, const std::string &credential_origin,
+           const iptv::http::RequestControl &control,
            void (*picture)(void *, const iptv_native_picture_t *), void *context,
            PreviewAudio *audio, ProbeResult *probe)
 {
@@ -323,7 +324,7 @@ void watch(std::string url, const PlayRequest &request, const iptv::http::Reques
     iptv::http::RequestHeaders headers{request.user_agent.c_str(), request.referrer.c_str()};
     headers.extra_headers = request.extra_headers.c_str();
     headers.authorization = request.authorization.c_str();
-    const std::string origin = request.credential_origin.empty() ? url : request.credential_origin;
+    const std::string origin = credential_origin.empty() ? url : credential_origin;
     headers.credential_origin = origin.c_str();
     bool first = true, have_sequence = false;
     std::uint64_t next_sequence = 0;
@@ -442,12 +443,16 @@ void preview(const PlayRequest &request, const iptv::http::RequestControl &contr
     }
     diag::event("preview start");
     bool first_probe = true;
-    for (const auto &url : urls)
+    for (std::size_t i = 0; i < urls.size(); ++i)
     {
         if (cancelled(control))
             break;
         ProbeResult result;
-        watch(url, request, control, picture, context, audio, probe ? &result : nullptr);
+        // Each candidate's credentials follow the address it is on.
+        const auto &origin =
+            request.portal_command.empty() ? request.origin_for(i) : request.credential_origin;
+        watch(urls[i], request, origin, control, picture, context, audio,
+              probe ? &result : nullptr);
         if (probe)
         {
             *probe = combine_probe(*probe, result, first_probe);

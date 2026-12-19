@@ -403,7 +403,21 @@ bool import_shared_library(const std::string &directory, const SharedLibrary &li
             continue;
         auto source = item.source;
         source.id = 0;
-        ok = destination.save_source(&source) && destination.set_guide_url(source.id, item.guide);
+        // An Xtream identity travels so shared channel IDs match; one already in use here does not.
+        const auto adopt =
+            source.kind == 2 && std::none_of(existing.begin(), existing.end(),
+                                             [&](const SavedSource &other)
+                                             { return other.fingerprint == source.fingerprint; })
+                ? source.fingerprint
+                : 0;
+        std::int64_t same_account = 0;
+        // The library also refuses an account saved under another address: skipped too.
+        if (!destination.save_source(&source, adopt, &same_account) && same_account != 0)
+            continue;
+        // A rejected address list leaves the primary alone.
+        if (source.id != 0 && item.source.hosts.size() > 1)
+            (void)destination.save_hosts(source.id, item.source.hosts);
+        ok = source.id != 0 && destination.set_guide_url(source.id, item.guide);
         for (const auto &[channel, guide] : item.mapping)
             ok = ok && destination.set_guide_mapping(source.id, channel, guide);
         existing.push_back(std::move(source));

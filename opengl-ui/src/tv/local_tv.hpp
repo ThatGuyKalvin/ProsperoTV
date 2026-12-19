@@ -13,7 +13,9 @@ std::uint64_t local_tv_source_id(const SavedSource &source);
 std::string local_tv_authorization(const SavedSource &source);
 bool parse_hdhomerun(std::string_view json, std::uint64_t source, iptv::Catalog *catalog,
                      iptv::ParseReport *report);
+// source_id 0 uses the address-derived fingerprint.
 iptv::http::FetchResult load_local_tv(const SavedSource &source, iptv::Catalog *catalog,
                                       iptv::ParseReport *report,
-                                      const iptv::http::RequestControl *control);
+                                      const iptv::http::RequestControl *control,
+                                      std::uint64_t source_id = 0);
 } // namespace ptv

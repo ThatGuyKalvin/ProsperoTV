@@ -54,16 +54,20 @@ std::uint32_t added_time(std::string_view text)
         text = text.substr(0, dot);
     return integer(text);
 }
+// Through the source's addresses; the status is kept for the log.
 bool fetch(const std::string &url, std::string *reply, const iptv::http::RequestControl *control,
-           const iptv::http::RequestHeaders *headers)
+           const iptv::http::RequestHeaders *headers, HostRoutes *routes = nullptr,
+           std::int64_t row = 0, iptv::http::FetchResult *result = nullptr)
 {
     constexpr std::size_t limit = 16u * 1024u * 1024u;
     auto buffer = std::make_unique<char[]>(limit + 1);
-    const auto result =
-        platform::fetch(url.c_str(), buffer.get(), limit + 1, limit, control, headers);
-    if (result.status != iptv::http::Status::ok)
+    const auto answer =
+        fetch_via_hosts(routes, row, url, buffer.get(), limit + 1, limit, control, headers);
+    if (result)
+        *result = answer;
+    if (answer.status != iptv::http::Status::ok)
         return false;
-    reply->assign(buffer.get(), result.bytes);
+    reply->assign(buffer.get(), answer.bytes);
     return true;
 }
 bool detail_field(const std::string &key, JsonReader *value, VodDetails &details,
@@ -364,7 +368,8 @@ struct Parser
 bool load_vod(const iptv::XtreamCredentials &account, VodKind kind, std::string_view series,
               iptv::Catalog *catalog, const iptv::http::RequestControl *control, std::string *error,
               VodMetadata *metadata, const iptv::http::RequestHeaders *headers, bool *truncated,
-              std::size_t limit)
+              std::size_t limit, std::uint64_t source_id, HostRoutes *routes,
+              std::int64_t source_row)
 {
     if (metadata)
         metadata->clear();
@@ -379,7 +384,7 @@ bool load_vod(const iptv::XtreamCredentials &account, VodKind kind, std::string_
         *error = "Set up an Xtream account in Sources.";
         return false;
     }
-    catalog->source_id = iptv::XtreamSourceId(account);
+    catalog->source_id = source_id ? source_id : iptv::XtreamSourceId(account);
     Parser parser{account, kind, *catalog, {}, {}};
     parser.metadata = metadata;
     if (limit)
@@ -393,7 +398,7 @@ bool load_vod(const iptv::XtreamCredentials &account, VodKind kind, std::string_
     if (kind == VodKind::episodes)
     {
         if (iptv::BuildXtreamSeriesUrl(account, series, &url) &&
-            fetch(url, &reply, control, headers))
+            fetch(url, &reply, control, headers, routes, source_row, &list_result))
         {
             JsonReader reader(reply);
             bool found = false;
@@ -439,7 +444,7 @@ bool load_vod(const iptv::XtreamCredentials &account, VodKind kind, std::string_
             account, kind == VodKind::movies ? "get_vod_categories" : "get_series_categories",
             &url);
         step = "the categories";
-        categories_ok = fetch(url, &reply, control, headers) &&
+        categories_ok = fetch(url, &reply, control, headers, routes, source_row, &list_result) &&
                         iptv::ParseXtreamCategories(reply, &categories) == iptv::XtreamStatus::ok;
         if (categories_ok)
         {
@@ -469,8 +474,8 @@ bool load_vod(const iptv::XtreamCredentials &account, VodKind kind, std::string_
                                            });
                 },
                 &state};
-            const auto response = platform::fetch_list(url.c_str(), sink, iptv::http::kMaxListBytes,
-                                                       control, headers);
+            const auto response = fetch_list_via_hosts(routes, source_row, url, sink,
+                                                       iptv::http::kMaxListBytes, control, headers);
             list_result = response;
             ok = response.status == iptv::http::Status::ok && splitter.complete() &&
                  splitter.found();
@@ -574,19 +579,26 @@ VodLibrary::~VodLibrary()
         thread_ = nullptr;
     }
 }
+std::uint64_t VodLibrary::source_id() const
+{
+    return fingerprint_ ? fingerprint_ : iptv::XtreamSourceId(account_);
+}
 void VodLibrary::configure(iptv::XtreamCredentials account, std::string cache,
                            RefreshSchedule schedule, std::string user_agent, std::string referrer,
-                           std::string extra_headers)
+                           std::string extra_headers, std::uint64_t fingerprint,
+                           std::int64_t source_row)
 {
     schedule_ = schedule;
     if (!playlist_ && account.server_url == account_.server_url &&
         account.username == account_.username && account.password == account_.password &&
-        cache == cache_ && user_agent == user_agent_ && referrer == referrer_ &&
-        extra_headers == extra_headers_)
+        fingerprint == fingerprint_ && source_row == source_row_ && cache == cache_ &&
+        user_agent == user_agent_ && referrer == referrer_ && extra_headers == extra_headers_)
         return;
     stop();
     playlist_ = nullptr;
     account_ = std::move(account);
+    fingerprint_ = fingerprint;
+    source_row_ = source_row;
     user_agent_ = std::move(user_agent);
     referrer_ = std::move(referrer);
     extra_headers_ = std::move(extra_headers);
@@ -597,6 +609,8 @@ void VodLibrary::configure(iptv::XtreamCredentials account, std::string cache,
     summary_ = {};
     parked_ = {};
     light_ = false;
+    stale_ = false;
+    catalog_saved_ = 0;
     detail_id_.clear();
     east_asian_ = korean_ = false;
     loaded_ = false;
@@ -614,7 +628,9 @@ void VodLibrary::configure_like(const VodLibrary &source, bool reload)
         key_.clear(); // Another browser may have refreshed the shared disk cache.
     }
     configure(source.account_, source.cache_, source.schedule_, source.user_agent_,
-              source.referrer_, source.extra_headers_);
+              source.referrer_, source.extra_headers_, source.fingerprint_, source.source_row_);
+    routes_ = source.routes_;
+    catalog_saved_ = source.catalog_saved_;
     if (source.playlist_)
         configure_playlist(source.playlist_);
 }
@@ -641,6 +657,7 @@ void VodLibrary::configure_playlist(const iptv::Catalog *playlist)
     stop();
     playlist_ = playlist;
     account_ = {};
+    fingerprint_ = 0;
     key_.clear();
     catalog_.Clear();
     metadata_.clear();
@@ -658,6 +675,39 @@ void VodLibrary::playlist_updated()
     const auto series = series_;
     key_.clear();
     select(kind, series);
+}
+void VodLibrary::invalidate(VodKind kind)
+{
+    if (playlist_)
+        return;
+    const auto key = std::to_string(static_cast<int>(kind)) + ":";
+    if (parked_.key == key)
+        parked_ = {};
+    if (key_ == key && !light_)
+        stale_ = true;
+}
+void VodLibrary::release()
+{
+    if (playlist_)
+        return;
+    parked_ = {};
+    if (busy())
+    {
+        // A read or download in flight keeps its list; it is reread when next chosen.
+        stale_ = !light_;
+        return;
+    }
+    key_.clear();
+    light_ = stale_ = loaded_ = false;
+    catalog_.Clear();
+    metadata_.clear();
+    summary_ = {};
+    saved_ = 0;
+    truncated_ = false;
+    detail_id_.clear();
+    detail_provider_id_.clear();
+    east_asian_ = korean_ = false;
+    ++revision_;
 }
 
 // Providers commonly name episodes "Show S01E02"; unidentified episodes remain
@@ -775,7 +825,7 @@ void VodLibrary::select(VodKind kind, std::string series, bool force)
         ++revision_;
         return;
     }
-    if (key == key_ && !light_)
+    if (key == key_ && !light_ && !stale_)
     {
         if (loading())
         {
@@ -791,7 +841,7 @@ void VodLibrary::select(VodKind kind, std::string series, bool force)
         stop();
         // Park the list being left in case it is wanted next.
         Parked leaving;
-        if (loaded_ && !light_ && kind_ != VodKind::episodes)
+        if (loaded_ && !light_ && !stale_ && kind_ != VodKind::episodes)
         {
             leaving.key = key_;
             leaving.kind = kind_;
@@ -804,7 +854,7 @@ void VodLibrary::select(VodKind kind, std::string series, bool force)
         kind_ = kind;
         series_ = std::move(series);
         key_ = key;
-        light_ = false;
+        light_ = stale_ = false;
         catalog_.Clear();
         metadata_.clear();
         summary_ = {};
@@ -855,7 +905,8 @@ void VodLibrary::select(VodKind kind, std::string series, bool force)
 // Once a list is in place (or found missing): whether it is refreshed now, and what to say.
 void VodLibrary::settle_status(bool force)
 {
-    if (force || !loaded_ || refresh_due(schedule_, saved_, platform::unix_time()))
+    if (force || !loaded_ || refresh_due(schedule_, saved_, platform::unix_time()) ||
+        saved_ < catalog_saved_)
         requested_ = true;
     const bool empty = light_ ? summary_.titles == 0 : catalog_.empty();
     status_ = requested_
@@ -882,7 +933,7 @@ void VodLibrary::select_counts(VodKind kind, bool force)
     else
     {
         // A list held in full gives its summary before it goes; otherwise the cache does.
-        const bool held = key == key_ && loaded_ && !loading();
+        const bool held = key == key_ && loaded_ && !stale_ && !loading();
         if (held)
             summary_ = vod_summary(catalog_, saved_);
         stop();
@@ -890,6 +941,7 @@ void VodLibrary::select_counts(VodKind kind, bool force)
         series_.clear();
         key_ = key;
         light_ = true;
+        stale_ = false;
         catalog_.Clear();
         metadata_.clear();
         parked_ = {};
@@ -907,7 +959,7 @@ void VodLibrary::select_counts(VodKind kind, bool force)
             ++revision_;
             return;
         }
-        loaded_ = summary_.valid && summary_.source_id == iptv::XtreamSourceId(account_);
+        loaded_ = summary_.valid && summary_.source_id == source_id();
         if (!loaded_)
             summary_ = {};
         saved_ = loaded_ ? summary_.saved_unix : 0;
@@ -927,6 +979,8 @@ void VodLibrary::poll(bool can_download)
         {
             if (ok_)
             {
+                if (saved_ok_ && detail_id_.empty())
+                    ++list_saves_;
                 if (light_)
                 {
                     // The counts alone are kept; the list is in the cache.
@@ -1087,7 +1141,7 @@ void VodLibrary::start_load()
     load_from_disk_ = true;
     abandon_load_ = false;
     load_path_ = file();
-    load_source_id_ = iptv::XtreamSourceId(account_);
+    load_source_id_ = source_id();
     ok_ = saved_ok_ = false;
     stop_.store(false);
     done_.store(false);
@@ -1201,7 +1255,8 @@ void *VodLibrary::work(void *self)
                 }
             }
             VodDetails detail = v.details(v.detail_id_);
-            if (fetch(url, &reply, &control, &headers))
+            // A playlist's film is on a server of no saved source: straight through.
+            if (fetch(url, &reply, &control, &headers, v.routes_, v.playlist_ ? 0 : v.source_row_))
             {
                 JsonReader reader(reply);
                 bool found = false;
@@ -1241,7 +1296,8 @@ void *VodLibrary::work(void *self)
         else
         {
             v.ok_ = load_vod(v.account_, v.kind_, v.series_, &v.pending_, &control, &v.error_,
-                             &v.pending_metadata_, &headers, &v.pending_truncated_);
+                             &v.pending_metadata_, &headers, &v.pending_truncated_, 0,
+                             v.fingerprint_, v.routes_, v.source_row_);
             if (v.ok_)
             {
                 std::size_t bytes = 0;

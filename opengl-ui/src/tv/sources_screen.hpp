@@ -36,15 +36,25 @@ class SourcesScreen
     {
         return menu_source_ != 0;
     }
+    bool in_addresses() const
+    {
+        return hosts_source_ != 0;
+    }
+    // A panel or menu that owns the controller, Circle and L1/R1 included.
+    bool owns_input() const
+    {
+        return choosing_user_agent() || choosing_timing() || in_menu() || in_addresses();
+    }
     bool at_top() const
     {
-        return !choosing_user_agent() && !choosing_timing() && !in_menu() && list_.focus() <= 0;
+        return !owns_input() && list_.focus() <= 0;
     }
 
   private:
     enum class Act : std::uint8_t
     {
         edit,
+        addresses,
         schedule,
         timing,
         guide,
@@ -62,6 +72,28 @@ class SourcesScreen
     void run(Act act, std::int64_t id, ui::Feedback &feedback);
     void remove(std::int64_t id, ui::Feedback &feedback);
 
+    // The address sheet: one row per address, then Add, the provider's suggestion, Check.
+    enum class HostAct : std::uint8_t
+    {
+        edit,
+        up,
+        down,
+        toggle,
+        check,
+        remove
+    };
+    void open_addresses(std::int64_t id);
+    void sync_hosts();
+    // The focused address, or null on the rows after them.
+    const SourceHost *focused_host() const;
+    std::vector<HostAct> host_rows() const;
+    void handle_addresses(const InputFrame &input, ui::Feedback &feedback);
+    void handle_host_menu(const InputFrame &input, ui::Feedback &feedback);
+    void run_host(HostAct act, ui::Feedback &feedback);
+    void draw_addresses(ui::Canvas &canvas) const;
+    // What the sources list says about each account's addresses, to notice a change.
+    std::string host_signature() const;
+
     Shared &shared_;
     ui::ListView list_;
     ui::ListView user_agents_;
@@ -72,6 +104,17 @@ class SourcesScreen
     unsigned seen_revision_ = 0;
     std::vector<std::int64_t> ids_;
     std::vector<std::string> usb_files_;
+    ui::ListView addresses_;
+    std::int64_t hosts_source_ = 0;
+    // The sheet's live addresses as shown, and the provider's suggestion.
+    std::vector<SourceHost> hosts_;
+    std::string suggestion_;
+    // The focused address's menu: open, its focused row, Remove waiting for a second Cross.
+    bool host_menu_ = false;
+    int host_action_ = 0;
+    bool confirm_remove_ = false;
+    float host_clock_ = 0.0f;
+    std::string seen_hosts_;
 };
 
 } // namespace ptv

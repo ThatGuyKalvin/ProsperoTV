@@ -53,6 +53,8 @@ struct XtreamAuth
     std::int64_t max_connections = -1; // -1: unknown, 0: provider reports unlimited.
     std::string status;
     std::string message;
+    // The server the reply names (server_info), as protocol://host:port; empty when none.
+    std::string server_hint;
 };
 
 struct XtreamCategory

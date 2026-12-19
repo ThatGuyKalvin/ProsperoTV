@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/local_tv.hpp"
 #include "tv/platform.hpp"
+#include "tv/source_identity.hpp"
 #include "iptv_json.h"
 #include "iptv_source_state.h"
 
@@ -28,8 +29,7 @@ bool local_tv_address(std::string_view input, std::string *address)
 
 std::uint64_t local_tv_source_id(const SavedSource &source)
 {
-    return iptv::CustomSourceId("local-tv:" + std::to_string(source.kind) + ":" + source.url + ":" +
-                                source.username);
+    return local_tv_fingerprint(source.kind, source.url, source.username);
 }
 
 std::string local_tv_authorization(const SavedSource &source)
@@ -125,8 +125,11 @@ bool parse_hdhomerun(std::string_view json, std::uint64_t source, iptv::Catalog 
 
 iptv::http::FetchResult load_local_tv(const SavedSource &source, iptv::Catalog *catalog,
                                       iptv::ParseReport *report,
-                                      const iptv::http::RequestControl *control)
+                                      const iptv::http::RequestControl *control,
+                                      std::uint64_t source_id)
 {
+    if (!source_id)
+        source_id = local_tv_source_id(source);
     iptv::http::RequestHeaders headers{source.user_agent.c_str(), source.referrer.c_str()};
     headers.extra_headers = source.extra_headers.c_str();
     headers.credential_origin = source.url.c_str();
@@ -138,7 +141,7 @@ iptv::http::FetchResult load_local_tv(const SavedSource &source, iptv::Catalog *
         auto result = platform::fetch((source.url + "/lineup.json").c_str(), body.data(),
                                       body.size(), body.max_bytes, control, &headers);
         if (result.status == iptv::http::Status::ok &&
-            !parse_hdhomerun({body.data(), result.bytes}, local_tv_source_id(source), catalog,
+            !parse_hdhomerun({body.data(), result.bytes}, source_id, catalog,
                              report))
             result.status = iptv::http::Status::read_failed;
         return result;
@@ -146,7 +149,7 @@ iptv::http::FetchResult load_local_tv(const SavedSource &source, iptv::Catalog *
     const auto authorization = local_tv_authorization(source);
     headers.authorization = authorization.c_str();
     headers.credential_origin = source.url.c_str();
-    iptv::M3uParser parser(catalog, local_tv_source_id(source), {}, report);
+    iptv::M3uParser parser(catalog, source_id, {}, report);
     const iptv::http::ListSink sink{
         [](void *context, const char *data, std::size_t size)
         { return static_cast<iptv::M3uParser *>(context)->Feed({data, size}); }, &parser};

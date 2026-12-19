@@ -5,6 +5,7 @@
 #include "tv/model.hpp"
 #include "host_platform.hpp"
 #include "iptv_store.h"
+#include "iptv_xtream.h"
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
@@ -231,5 +232,52 @@ TEST_F(RecordingTest, ChangedInactiveSourceCannotRecordItsOldCachedAccount)
     EXPECT_TRUE(model.programme_notice().empty());
     EXPECT_TRUE(fs::is_empty(dir + "/usb0"));
     model.close();
+}
+TEST_F(RecordingTest, AnAccountsNewAddressStillRecordsButANewPasswordDoesNot)
+{
+    const iptv::XtreamCredentials account{"https://old.example.invalid", "viewer", "secret"};
+    const auto catalog = iptv::ParseExtendedM3u(
+        "#EXTM3U\n#EXTINF:-1,Channel\nhttps://old.example.invalid/live/viewer/secret/1.ts\n",
+        iptv::XtreamSourceId(account));
+    ASSERT_EQ(iptv::SaveCatalog(dir + "/prosperotv-source-6.sqlite3", catalog),
+              iptv::StoreStatus::ok);
+    const auto schedule = [&](const char *password)
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source{6, 2, "Account", account.server_url, account.username,
+                                account.password, {}, ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&source));
+        source.url = "https://new.example.invalid";
+        source.password = password;
+        ASSERT_TRUE(library.save_source(&source));
+        ptv::ProgrammeJobs jobs;
+        ASSERT_TRUE(jobs.open(dir + "/prosperotv-programmes.sqlite3"));
+        ptv::ProgrammeJob job;
+        job.source = 6;
+        job.channel = catalog[0].id;
+        job.title = "Programme";
+        job.start = 1000;
+        job.end = 1100;
+        job.recording = true;
+        job.drive = dir + "/usb0";
+        ASSERT_TRUE(jobs.save(job));
+    };
+    const auto result = [&]
+    {
+        ptv::Model model(dir);
+        EXPECT_TRUE(model.open());
+        model.poll_programme_jobs();
+        const auto jobs = model.programme_jobs();
+        model.close();
+        return jobs.empty() ? std::string() : jobs.back().result;
+    };
+    schedule(account.password.c_str());
+    // Past the source check; only the host has no USB drive under /mnt.
+    EXPECT_EQ(result(), "The selected USB drive is unavailable");
+    fs::remove(dir + "/prosperotv-programmes.sqlite3");
+    fs::remove(dir + "/prosperotv-library.sqlite3");
+    schedule("changed");
+    EXPECT_EQ(result(), "The source changed since this programme was scheduled");
 }
 } // namespace

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/share_bundle.hpp"
 #include "tv/share_tls.hpp"
+#include "tv/source_identity.hpp"
 #include "tv/platform.hpp"
 #include "iptv_user_state.h"
 #include "iptv_xtream.h"
@@ -170,6 +171,39 @@ TEST(Sharing, WrongPinSendsNoPayloadAndCancelEndsPendingReceiver)
     receiver.cancel();
     EXPECT_EQ(receiver.status().phase, ptv::SharePhase::cancelled);
 }
+TEST(Sharing, ImportSkipsAnAccountWhoseAddressWasEditedHere)
+{
+    char pattern[] = "/tmp/ptv-share-XXXXXX";
+    const std::string root = mkdtemp(pattern);
+    struct Cleanup
+    {
+        std::string path;
+        ~Cleanup()
+        {
+            std::filesystem::remove_all(path);
+        }
+    } cleanup{root};
+    const auto database = root + "/prosperotv-library.sqlite3";
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(database));
+        ptv::SavedSource reserved{4, 3, "Portal", {}, {}, {}, {}, ptv::RefreshSchedule::daily};
+        ASSERT_TRUE(library.save_source(&reserved));
+        auto account = sample().sources[0].source;
+        account.id = 0;
+        ASSERT_TRUE(library.save_source(&account));
+        account.url = "https://moved.example.invalid";
+        ASSERT_TRUE(library.save_source(&account));
+    }
+    std::string error;
+    ASSERT_TRUE(ptv::import_shared_library(root, sample(), error)) << error;
+    ptv::Library library;
+    ASSERT_TRUE(library.open(database));
+    const auto sources = library.sources();
+    ASSERT_EQ(sources.size(), 2u);
+    EXPECT_EQ(sources[1].url, "https://moved.example.invalid");
+    EXPECT_TRUE(library.folder_channels("Family").contains("channel-id"));
+}
 TEST(Sharing, ImportRemapsIdsMergesFavoritesAndPreservesDestinationProfile)
 {
     char pattern[] = "/tmp/ptv-share-XXXXXX";
@@ -276,5 +310,75 @@ TEST(Sharing, ImportRollsBackNewSourcesWhenFavoritesCannotBeMerged)
     original >> contents;
     EXPECT_EQ(contents, "invalid-existing-favorites");
     EXPECT_FALSE(std::filesystem::exists(root + "/prosperotv-restore-journal.sqlite3"));
+}
+TEST(Sharing, AnAccountWithAnEditedAddressTravelsWithItsIdentity)
+{
+    char pattern[] = "/tmp/ptv-share-identity-XXXXXX";
+    const std::string root = mkdtemp(pattern);
+    struct Cleanup
+    {
+        std::string path;
+        ~Cleanup()
+        {
+            std::filesystem::remove_all(path);
+        }
+    } cleanup{root};
+    // A plain library still writes the first format.
+    auto plain = sample();
+    std::string bytes;
+    ASSERT_TRUE(ptv::encode_shared_library(plain, bytes));
+    EXPECT_TRUE(bytes.starts_with("PTVSHARE1"));
+    plain.sources[0].source.fingerprint = ptv::legacy_fingerprint(plain.sources[0].source);
+    const auto host = [](std::string url, bool enabled = true)
+    {
+        ptv::SourceHost out;
+        out.url = std::move(url);
+        out.enabled = enabled;
+        return out;
+    };
+    plain.sources[0].source.hosts = {host(plain.sources[0].source.url)};
+    ASSERT_TRUE(ptv::encode_shared_library(plain, bytes));
+    EXPECT_TRUE(bytes.starts_with("PTVSHARE1"));
+
+    // An edited address and a backup need the second, which keeps both.
+    auto edited = sample();
+    auto &account = edited.sources[0].source;
+    const auto identity = ptv::legacy_fingerprint(account);
+    account.url = "https://moved.example.invalid";
+    account.fingerprint = identity;
+    account.hosts = {host(account.url), host("https://backup.example.invalid", false)};
+    ASSERT_TRUE(ptv::encode_shared_library(edited, bytes));
+    EXPECT_TRUE(bytes.starts_with("PTVSHARE2"));
+    ptv::SharedLibrary decoded;
+    ASSERT_TRUE(ptv::decode_shared_library(bytes, decoded));
+    ASSERT_EQ(decoded.sources.size(), 1u);
+    EXPECT_EQ(decoded.sources[0].source.fingerprint, identity);
+    ASSERT_EQ(decoded.sources[0].source.hosts.size(), 2u);
+    EXPECT_EQ(decoded.sources[0].source.hosts[1].url, "https://backup.example.invalid");
+    EXPECT_FALSE(decoded.sources[0].source.hosts[1].enabled);
+    for (std::size_t i = 0; i < bytes.size(); ++i)
+        EXPECT_FALSE(ptv::decode_shared_library(std::string_view(bytes).substr(0, i), decoded));
+
+    const auto database = root + "/prosperotv-library.sqlite3";
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(database));
+        ptv::SavedSource reserved{4, 3, "Portal", {}, {}, {}, {}, ptv::RefreshSchedule::daily};
+        ASSERT_TRUE(library.save_source(&reserved));
+    }
+    ASSERT_TRUE(ptv::decode_shared_library(bytes, decoded));
+    std::string error;
+    ASSERT_TRUE(ptv::import_shared_library(root, decoded, error)) << error;
+    // The same account again, even as the first format, is skipped.
+    ASSERT_TRUE(ptv::import_shared_library(root, sample(), error)) << error;
+    ptv::Library library;
+    ASSERT_TRUE(library.open(database));
+    const auto sources = library.sources();
+    ASSERT_EQ(sources.size(), 2u);
+    EXPECT_EQ(sources[1].url, "https://moved.example.invalid");
+    EXPECT_EQ(sources[1].fingerprint, identity); // shared channel IDs match here too
+    ASSERT_EQ(sources[1].hosts.size(), 2u);
+    EXPECT_EQ(sources[1].hosts[1].url, "https://backup.example.invalid");
+    EXPECT_FALSE(sources[1].hosts[1].enabled);
 }
 } // namespace

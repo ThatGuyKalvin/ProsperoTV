@@ -5,6 +5,7 @@
 #include "host_platform.hpp"
 
 #include "iptv_ime.h"
+#include "iptv_origin.h"
 #include "iptv_source_state.h"
 #include "tv/platform.hpp"
 
@@ -42,6 +43,8 @@ struct Network
     std::string playlist_path;
     std::unordered_map<std::string, std::string> responses;
     std::vector<host::RequestRecord> requests;
+    std::vector<std::pair<std::string, int>> down, statuses;
+    std::vector<std::pair<std::string, std::string>> mirrors;
     unsigned delay_ms = 0;
     std::size_t piece_bytes = iptv::http::kListPieceBytes;
     std::atomic<bool> cancelled{false};
@@ -67,6 +70,14 @@ Update g_update;
 // so a test moves this one forward from it.
 std::atomic<std::uint64_t> g_unix_time{0};
 std::atomic<std::uint64_t> g_monotonic_us{0};
+std::atomic<std::uint64_t> g_body_stall_us{0};
+
+// A slow reply: the clock moves on once its first bytes are in.
+void stall_body()
+{
+    if (const auto stall = g_body_stall_us.load())
+        g_monotonic_us.store(ptv::platform::monotonic_us() + stall);
+}
 
 void record_request(const char *url, const iptv::http::RequestHeaders *headers)
 {
@@ -76,6 +87,38 @@ void record_request(const char *url, const iptv::http::RequestHeaders *headers)
                                   headers && headers->user_agent ? headers->user_agent : "",
                                   headers && headers->referrer ? headers->referrer : "",
                                   headers && headers->extra_headers ? headers->extra_headers : ""});
+}
+
+// What the stand-in answers a URL with: a file, or a failure of its address. Holds the lock.
+struct Answer
+{
+    std::string path;
+    int native_error = 0, http_status = 0;
+};
+Answer answer_for(const char *url)
+{
+    Answer answer{g_network.playlist_path};
+    const std::string target = url ? url : "";
+    for (const auto &[base, native] : g_network.down)
+        if (iptv::UrlOnBase(target, base) != std::string::npos)
+            answer.native_error = native;
+    for (const auto &[base, status] : g_network.statuses)
+        if (iptv::UrlOnBase(target, base) != std::string::npos)
+            answer.http_status = status;
+    if (g_network.responses.contains(target))
+        answer.path = g_network.responses.at(target);
+    else
+        for (const auto &[from, to] : g_network.mirrors)
+        {
+            std::string original;
+            if (iptv::RebaseUrl(target, to, from, &original) &&
+                g_network.responses.contains(original))
+            {
+                answer.path = g_network.responses.at(original);
+                break;
+            }
+        }
+    return answer;
 }
 
 void request(const char *title, iptv_ime_result_fn callback, void *user_data)
@@ -129,6 +172,28 @@ void set_network(bool reachable, const std::string &playlist_path, unsigned dela
     g_network.delay_ms = delay_ms;
 }
 
+void set_host_down(const std::string &base, bool down, int native_error)
+{
+    const std::lock_guard<std::mutex> lock(g_network.mutex);
+    std::erase_if(g_network.down, [&](const auto &rule) { return rule.first == base; });
+    if (down)
+        g_network.down.emplace_back(base, native_error);
+}
+
+void set_host_status(const std::string &base, int http_status)
+{
+    const std::lock_guard<std::mutex> lock(g_network.mutex);
+    std::erase_if(g_network.statuses, [&](const auto &rule) { return rule.first == base; });
+    if (http_status != 0)
+        g_network.statuses.emplace_back(base, http_status);
+}
+
+void mirror_responses(const std::string &from, const std::string &to)
+{
+    const std::lock_guard<std::mutex> lock(g_network.mutex);
+    g_network.mirrors.emplace_back(from, to);
+}
+
 void set_network_piece(std::size_t bytes)
 {
     const std::lock_guard<std::mutex> lock(g_network.mutex);
@@ -165,6 +230,11 @@ void set_unix_time(std::uint64_t seconds)
 void set_monotonic_us(std::uint64_t microseconds)
 {
     g_monotonic_us.store(microseconds);
+}
+
+void set_body_stall_us(std::uint64_t microseconds)
+{
+    g_body_stall_us.store(microseconds);
 }
 
 void offer_update(const ptv::platform::UpdateOffer &offer)
@@ -204,6 +274,9 @@ void reset()
         const std::lock_guard<std::mutex> lock(g_network.mutex);
         g_network.responses.clear();
         g_network.requests.clear();
+        g_network.down.clear();
+        g_network.statuses.clear();
+        g_network.mirrors.clear();
     }
     set_network_piece(0);
     g_network.fetches.store(0);
@@ -211,6 +284,7 @@ void reset()
     g_network.cancelled.store(false);
     g_unix_time.store(0);
     g_monotonic_us.store(0);
+    g_body_stall_us.store(0);
 }
 
 } // namespace host
@@ -399,12 +473,12 @@ iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacit
     bool reachable = false;
     std::string playlist_path;
     unsigned delay_ms = 0;
+    Answer answer;
     {
         const std::lock_guard<std::mutex> lock(g_network.mutex);
         reachable = g_network.reachable;
-        playlist_path = g_network.playlist_path;
-        if (url && g_network.responses.contains(url))
-            playlist_path = g_network.responses.at(url);
+        answer = answer_for(url);
+        playlist_path = answer.path;
         delay_ms = g_network.delay_ms;
     }
     if (capacity != 0)
@@ -418,6 +492,10 @@ iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacit
     }
     if (!reachable)
         return {iptv::http::Status::request_failed, 0, 0, -1};
+    if (answer.native_error != 0)
+        return {iptv::http::Status::request_failed, 0, 0, answer.native_error};
+    if (answer.http_status != 0)
+        return {iptv::http::Status::http_status_error, 0, answer.http_status, 0};
     std::FILE *file = std::fopen(playlist_path.c_str(), "rb");
     if (file == nullptr)
         return {iptv::http::Status::http_status_error, 0, 404, 0};
@@ -427,6 +505,13 @@ iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacit
     std::fclose(file);
     if (capacity != 0)
         buffer[bytes] = '\0';
+    if (bytes != 0 && g_body_stall_us.load() != 0)
+    {
+        stall_body();
+        if (g_network.cancelled.load() || (control != nullptr && control->cancelled != nullptr &&
+                                           control->cancelled(control->context)))
+            return {iptv::http::Status::cancelled, bytes, 200, 0};
+    }
     if (more)
         return {iptv::http::Status::response_too_large, bytes, 200, 0};
     return {iptv::http::Status::ok, bytes, 200, 0};
@@ -442,12 +527,12 @@ iptv::http::FetchResult fetch_list(const char *url, const iptv::http::ListSink &
     std::string playlist_path;
     unsigned delay_ms = 0;
     std::size_t piece_bytes = 0;
+    Answer answer;
     {
         const std::lock_guard<std::mutex> lock(g_network.mutex);
         reachable = g_network.reachable;
-        playlist_path = g_network.playlist_path;
-        if (url && g_network.responses.contains(url))
-            playlist_path = g_network.responses.at(url);
+        answer = answer_for(url);
+        playlist_path = answer.path;
         delay_ms = g_network.delay_ms;
         piece_bytes = g_network.piece_bytes;
     }
@@ -464,6 +549,10 @@ iptv::http::FetchResult fetch_list(const char *url, const iptv::http::ListSink &
     }
     if (!reachable)
         return {iptv::http::Status::request_failed, 0, 0, -1};
+    if (answer.native_error != 0)
+        return {iptv::http::Status::request_failed, 0, 0, answer.native_error};
+    if (answer.http_status != 0)
+        return {iptv::http::Status::http_status_error, 0, answer.http_status, 0};
     std::FILE *file = std::fopen(playlist_path.c_str(), "rb");
     if (file == nullptr)
         return {iptv::http::Status::http_status_error, 0, 404, 0};
@@ -493,6 +582,8 @@ iptv::http::FetchResult fetch_list(const char *url, const iptv::http::ListSink &
             status = iptv::http::Status::stopped;
             break;
         }
+        if (bytes == read)
+            stall_body();
     }
     std::fclose(file);
     return {status, bytes, 200, 0};

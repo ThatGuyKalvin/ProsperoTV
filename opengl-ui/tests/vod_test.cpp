@@ -121,6 +121,54 @@ class VodTest : public ::testing::Test
         }
         return false;
     }
+    // The live refresh answers with one channel.
+    void live_answers()
+    {
+        response("", R"({"user_info":{"auth":1}})");
+        response("get_live_categories", "[]");
+        response("get_live_streams", R"([{"stream_id":1,"name":"Live"}])");
+    }
+    // Saved times are whole seconds: what follows is saved in a later one.
+    static void next_second()
+    {
+        const auto now = std::time(nullptr);
+        while (std::time(nullptr) == now)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    bool settle_refetch(ptv::Model &model)
+    {
+        for (int i = 0; i < 2000; ++i)
+        {
+            model.poll();
+            if (!model.refreshing() && !model.refetching_on_demand() && !model.vod().busy() &&
+                !model.vod().requested() && !model.search_loading())
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return false;
+    }
+    // The Xtream actions asked for since request `from`, in order.
+    static std::vector<std::string> actions_since(std::size_t from)
+    {
+        std::vector<std::string> actions;
+        const auto requests = host::requests();
+        for (std::size_t i = from; i < requests.size(); ++i)
+        {
+            const auto at = requests[i].url.find("action=");
+            if (at == std::string::npos)
+                continue;
+            auto action = requests[i].url.substr(at + 7);
+            action.resize(std::min(action.size(), action.find('&')));
+            actions.push_back(std::move(action));
+        }
+        return actions;
+    }
+    static long count_of(const std::vector<std::string> &actions, std::string_view action)
+    {
+        return std::count(actions.begin(), actions.end(), action);
+    }
+    static constexpr char kThreeMovies[] =
+        R"([{"stream_id":10,"name":"Alpha movie","container_extension":"mkv","category_id":3},{"stream_id":11,"name":"Beta movie","container_extension":"mp4","category_id":2},{"stream_id":12,"name":"Gamma movie","container_extension":"mp4","category_id":2}])";
     const iptv::XtreamCredentials account{"https://provider.invalid/sub", "user@home", "p&ss"};
     std::string dir;
     int number = 0;
@@ -2455,5 +2503,283 @@ TEST_F(VodTest, SearchChecksInactiveParentalRulesBeforeCappingAndReadsVodWithout
     model.end_search();
     EXPECT_TRUE(model.search_results("Shared").empty());
     EXPECT_FALSE(model.activate_search_result(results[0]));
+    model.close();
+}
+
+TEST_F(VodTest, AnAddressEditKeepsWhatTheAccountSavedAndANewPasswordDoesNot)
+{
+    const auto identity = iptv::XtreamSourceId(account);
+    auto live = iptv::ParseExtendedM3u(
+        "#EXTM3U\n"
+        "#EXTINF:-1 group-title=\"Open\",Channel one\nhttps://stream.example.invalid/1.ts\n"
+        "#EXTINF:-1 group-title=\"Open\",Channel two\nhttps://stream.example.invalid/2.ts\n"
+        "#EXTINF:-1 group-title=\"Locked\",Channel three\nhttps://stream.example.invalid/3.ts\n",
+        identity);
+    ASSERT_EQ(iptv::SaveCatalog(dir + "/prosperotv-xtream-catalog.sqlite3", live),
+              iptv::StoreStatus::ok);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_EQ(model.channel_count(), 3u);
+    const std::string one(model.channel(0).id), two(model.channel(1).id),
+        three(model.channel(2).id);
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(settle(model));
+    ASSERT_TRUE(model.play_vod(0));
+    ptv::PlayRequest request;
+    ASSERT_TRUE(model.take_play_request(&request));
+    const auto movie = request.channel_id;
+    EXPECT_FALSE(model.finish_vod(request, 12000000, 100000000, false));
+    EXPECT_EQ(model.toggle_favorite(0), ptv::Model::Starred::added);
+    ASSERT_TRUE(model.rename_channel(one, "Renamed"));
+    ASSERT_TRUE(model.hide_channel(two, true));
+    ASSERT_EQ(model.position_of(three), 0); // by name
+    ASSERT_TRUE(model.move_channel(three, 1));
+    ASSERT_EQ(model.position_of(three), 1);
+    const auto answer = [&](const char *text)
+    {
+        model.poll();
+        model.poll();
+        host::set_keyboard_text(text);
+        model.poll();
+    };
+    model.parental_action(ptv::Model::ParentalAction::set_pin);
+    answer("836295");
+    answer("836295");
+    ASSERT_TRUE(model.parental().enabled());
+    model.parental_action(ptv::Model::ParentalAction::unlock);
+    answer("836295");
+    ASSERT_TRUE(model.parental().unlocked());
+    ASSERT_TRUE(model.set_category_rule("Locked", 1));
+
+    // Only the address changes: nothing is downloaded again and nothing is lost.
+    const auto before = host::requests().size();
+    model.edit_saved_source(3);
+    answer("https://moved.example.invalid/sub");
+    answer(account.username.c_str());
+    answer(account.password.c_str());
+    ASSERT_TRUE(settle(model));
+    ASSERT_EQ(model.saved_source(3)->url, "https://moved.example.invalid/sub");
+    EXPECT_EQ(model.saved_source(3)->fingerprint, identity);
+    ASSERT_TRUE(model.has_catalog());
+    ASSERT_EQ(model.channel_count(), 3u);
+    EXPECT_EQ(model.channel(0).id, one);
+    EXPECT_EQ(model.channel(0).name, "Renamed");
+    EXPECT_TRUE(model.is_favorite(model.channel(0)));
+    EXPECT_EQ(model.hidden_channels(), std::vector<unsigned>{1u});
+    EXPECT_EQ(model.position_of(three), 1);
+    EXPECT_EQ(model.category_rule("Locked"), 1);
+    settle_counts(model);
+    EXPECT_TRUE(model.counts().movies.has_value()); // counted from the saved list
+    auto rows = model.home_items();
+    ASSERT_EQ(rows[0].size(), 1u);
+    EXPECT_EQ(rows[0][0].position_us, 12000000u);
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(settle(model));
+    ASSERT_FALSE(model.vod().catalog().empty());
+    EXPECT_EQ(model.vod().catalog()[0].id, movie);
+    EXPECT_EQ(model.vod().catalog().source_id, identity);
+    EXPECT_TRUE(actions_since(before).empty());
+    const auto requests = host::requests();
+    // Only the guide, which had never been saved, is asked for again.
+    EXPECT_TRUE(std::all_of(requests.begin() + static_cast<std::ptrdiff_t>(before), requests.end(),
+                            [](const auto &r) { return r.url.find("/xmltv.php") != r.url.npos; }));
+    model.parental_action(ptv::Model::ParentalAction::lock);
+    EXPECT_FALSE(model.parental().unlocked());
+    EXPECT_FALSE(model.play(2)); // the PIN lock still holds
+    EXPECT_TRUE(model.play(0));
+    EXPECT_TRUE(model.take_play_request(&request));
+
+    // A new password is another account: a new identity, and the old one's data stays behind.
+    model.parental_action(ptv::Model::ParentalAction::unlock);
+    answer("836295");
+    host::set_network(false, "");
+    model.edit_saved_source(3);
+    answer("https://moved.example.invalid/sub");
+    answer(account.username.c_str());
+    answer("changed");
+    ASSERT_TRUE(settle(model));
+    const auto renewed =
+        iptv::XtreamSourceId({"https://moved.example.invalid/sub", account.username, "changed"});
+    EXPECT_EQ(model.saved_source(3)->fingerprint, renewed);
+    EXPECT_FALSE(model.has_catalog());
+    EXPECT_TRUE(model.home_items()[0].empty());
+    EXPECT_EQ(model.category_rule("Locked"), 1); // PIN rules carry over
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(settle(model));
+    EXPECT_TRUE(model.vod().catalog().empty());
+    model.close();
+}
+
+TEST_F(VodTest, SearchStillFindsAnInactiveAccountAfterItsAddressChanged)
+{
+    const iptv::XtreamCredentials other{"https://old.example.invalid", "viewer", "secret"};
+    const auto fingerprint = iptv::XtreamSourceId(other);
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source{6,  2, "Other account", other.server_url, other.username,
+                                other.password, {}, ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&source));
+        source.url = "https://new.example.invalid";
+        ASSERT_TRUE(library.save_source(&source));
+        ASSERT_EQ(source.fingerprint, fingerprint);
+    }
+    iptv::Catalog catalog;
+    catalog.source_id = fingerprint;
+    iptv::Channel item;
+    item.id = "kept";
+    item.source_id = fingerprint;
+    item.name = "Shared kept movie";
+    item.group_title = "Films";
+    item.media_kind = iptv::MediaKind::movie;
+    item.url = "https://old.example.invalid/movie/viewer/secret/1.mp4";
+    catalog.Add(item);
+    ASSERT_EQ(iptv::SaveCatalog(dir + "/prosperotv-source-6.sqlite3.vod-0-" +
+                                    std::to_string(iptv::CustomSourceId("")) + ".sqlite3",
+                                catalog),
+              iptv::StoreStatus::ok);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.begin_search();
+    model.set_query("Shared");
+    for (int i = 0; i < 600 && model.search_loading(); ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_FALSE(model.search_loading());
+    const auto results = model.search_results("Shared");
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].source_id, fingerprint);
+    ASSERT_TRUE(model.activate_search_result(results[0]));
+    EXPECT_EQ(model.selected_source_id(), 6);
+    model.close();
+}
+
+TEST_F(VodTest, ManualRefreshFetchesSavedOnDemandListsAgainAndSkipsUnopenedOnes)
+{
+    live_answers();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(settle(model));
+    ASSERT_EQ(model.vod().catalog().size(), 2u);
+    next_second();
+    response("get_vod_streams", kThreeMovies);
+    const auto from = host::requests().size();
+    model.refresh();
+    ASSERT_TRUE(settle_refetch(model));
+    auto actions = actions_since(from);
+    EXPECT_EQ(count_of(actions, "get_vod_streams"), 1);
+    // Shows were never opened: nothing saved, nothing fetched.
+    EXPECT_EQ(count_of(actions, "get_series"), 0);
+    EXPECT_EQ(count_of(actions, "get_series_categories"), 0);
+    // The browse copy was let go for the download and comes back from the new cache.
+    EXPECT_TRUE(model.vod().catalog().empty());
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(settle(model));
+    EXPECT_EQ(model.vod().catalog().size(), 3u);
+    actions = actions_since(from);
+    EXPECT_EQ(count_of(actions, "get_vod_streams"), 1);
+    model.close();
+}
+
+TEST_F(VodTest, OverviewUpdateRereadsTheHeldAndParkedBrowseLists)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const hui::ui::Fonts fonts{};
+    ptv::Shared shared(model, fonts, {});
+    ptv::VodScreen screen(shared);
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(settle(model));
+    model.vod().select(ptv::VodKind::series); // movies parked, shows held
+    ASSERT_TRUE(settle(model));
+    ASSERT_EQ(model.vod().catalog().size(), 1u);
+    response("get_vod_streams", kThreeMovies);
+    response("get_series", R"([{"series_id":20,"name":"A show"},{"series_id":21,"name":"B show"}])");
+    model.view.vod_kind = -1;
+    screen.enter();
+    settle_counts(model);
+    screen.refresh();
+    settle_counts(model);
+    ASSERT_EQ(model.vod_count(ptv::VodKind::movies), 3u);
+    const auto from = host::requests().size();
+    model.view.vod_kind = static_cast<int>(ptv::VodKind::series);
+    screen.enter();
+    ASSERT_TRUE(settle(model));
+    EXPECT_EQ(model.vod().catalog().size(), 2u);
+    model.view.vod_kind = static_cast<int>(ptv::VodKind::movies);
+    screen.enter();
+    ASSERT_TRUE(settle(model));
+    EXPECT_EQ(model.vod().catalog().size(), 3u);
+    // Both came from the cache the overview saved.
+    EXPECT_TRUE(actions_since(from).empty());
+    model.close();
+}
+
+TEST_F(VodTest, RestartAfterAnInterruptedRefetchStillFetchesTheList)
+{
+    live_answers();
+    {
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        model.vod().select(ptv::VodKind::movies);
+        ASSERT_TRUE(settle(model));
+        next_second();
+        response("get_vod_streams", kThreeMovies);
+        model.refresh();
+        for (int i = 0; i < 1000 && model.refreshing(); ++i)
+        {
+            model.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        ASSERT_FALSE(model.refreshing());
+        EXPECT_TRUE(model.refetching_on_demand());
+        model.close();
+    }
+    const auto from = host::requests().size();
+    ptv::Model again(dir);
+    ASSERT_TRUE(again.open());
+    ASSERT_FALSE(again.refreshing());
+    again.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(settle(again));
+    EXPECT_EQ(again.vod().catalog().size(), 3u);
+    EXPECT_EQ(count_of(actions_since(from), "get_vod_streams"), 1);
+    again.close();
+}
+
+TEST_F(VodTest, OpeningOnDemandPreemptsTheRefetchWhichResumesAfterIt)
+{
+    live_answers();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(settle(model));
+    next_second();
+    response("get_vod_streams", kThreeMovies);
+    host::set_network(true, "", 150);
+    const auto from = host::requests().size();
+    model.refresh();
+    for (int i = 0; i < 2000 && count_of(actions_since(from), "get_vod_categories") == 0; ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_EQ(count_of(actions_since(from), "get_vod_categories"), 1);
+    // The person opens a show while the background list is on its way.
+    model.vod().select(ptv::VodKind::episodes, "20");
+    ASSERT_TRUE(settle_refetch(model));
+    EXPECT_EQ(model.vod().catalog().size(), 3u);
+    const auto actions = actions_since(from);
+    const auto episodes = std::find(actions.begin(), actions.end(), "get_series_info");
+    ASSERT_NE(episodes, actions.end());
+    // The list came after the show, not before it.
+    EXPECT_EQ(std::find(actions.begin(), episodes, "get_vod_streams"), episodes);
+    EXPECT_NE(std::find(episodes, actions.end(), "get_vod_streams"), actions.end());
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(settle(model));
+    EXPECT_EQ(model.vod().catalog().size(), 3u);
+    EXPECT_EQ(count_of(actions_since(from), "get_vod_streams"), 1);
     model.close();
 }

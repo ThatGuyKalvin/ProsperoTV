@@ -30,6 +30,7 @@ their earlier "pending" statements describe those earlier revisions.
 | Interface languages | Follow the console language for menus | Implemented for English, Spanish, French, German, Italian, Portuguese and Dutch; 154 UI sanitizer tests, German/French rendered walkthroughs and PS5 build pass; native language query, five screens and healthy teardown pass |
 | Backup/restore | Export sources/favorites/settings to USB and restore them safely | Implemented; rollback/recovery sanitizer checks and native sandbox-drive workflow pass; physical drive was not visible to the normal app, so physical USB acceptance is deferred |
 | Failure reports | Export a useful redacted diagnostic report to USB in a normal build | Implemented; redaction/sanitizer checks and native sandbox-drive export pass; physical USB acceptance deferred |
+| Server addresses | Several addresses per Xtream account with failover, health and an address sheet in the source menu | Implemented; host suite and PS5 build pass; console failover and sheet walkthrough pending |
 
 Completion also requires host checks, a PS5 build, bounded testing on an idle
 192.168.4.30 or 192.168.4.40, an updated deliverable, and a pull request. Console

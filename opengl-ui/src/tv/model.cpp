@@ -4,6 +4,7 @@
 
 #include "tv/i18n.hpp"
 #include "tv/model.hpp"
+#include "iptv_origin.h"
 #include "tv/usb_playlist.hpp"
 #include "tv/category_path.hpp"
 
@@ -158,6 +159,13 @@ Model::Model(std::string data_dir, std::string cache_dir)
     if (cache_dir_.empty())
         cache_dir_ = data_dir_;
     health_.fill(SourceHealth::empty);
+    for (auto *library : {&vod_, &home_series_, &search_movies_, &search_shows_})
+        library->set_routes(&routes_);
+}
+
+Model::~Model()
+{
+    stop_probe();
 }
 
 std::string Model::path(const char *name) const
@@ -193,6 +201,10 @@ std::string Model::cache_path(iptv::SourceKind source) const
 
 std::uint64_t Model::source_id(iptv::SourceKind source) const
 {
+    // The stored identity; the formula only serves when the library could not open.
+    if (const auto *saved = saved_source(selected_source_id_);
+        saved && saved->kind == static_cast<int>(source) && saved->fingerprint)
+        return saved->fingerprint;
     switch (source)
     {
     case iptv::SourceKind::Custom:
@@ -381,6 +393,7 @@ void Model::close()
     end_search();
     vod_.stop();
     stop_guide();
+    stop_probe();
     stop_requested_.store(true, std::memory_order_release);
     if (keyboard_ready_)
     {
@@ -405,6 +418,7 @@ void Model::close()
     pending_index_.clear();
     account_step_ = AccountStep::none;
     account_prompt_pending_ = false;
+    flush_host_health(true);
 }
 
 bool Model::close_for_storage()
@@ -432,17 +446,33 @@ void Model::poll()
     poll_pin();
     continue_account_form();
     consume_refresh();
+    poll_probe();
+    flush_host_health(false);
     if ((home_waiting_ || vod_.requested() || search_pending()) && !refreshing())
         stop_guide();
     poll_home_playback();
     poll_discovery();
-    vod_.poll(!home_waiting_ && !refreshing() && !guide_thread_ && !search_busy());
-    search_movies_.poll(!home_waiting_ && (searching_ || vod_overview_) && !refreshing() &&
-                        !guide_thread_ && !vod_.busy() && !vod_.requested() &&
-                        !search_shows_.busy());
-    search_shows_.poll(!home_waiting_ && (searching_ || vod_overview_) && !refreshing() &&
-                       !guide_thread_ && !vod_.busy() && !vod_.requested() &&
-                       !search_movies_.busy() && !search_movies_.requested());
+    poll_refetch();
+    vod_.poll(!home_waiting_ && !refreshing() && !probe_busy() && !guide_thread_ && !search_busy());
+    const bool refetch_movies = vod_refetching_ == static_cast<int>(VodKind::movies);
+    const bool refetch_shows = vod_refetching_ == static_cast<int>(VodKind::series);
+    search_movies_.poll(!home_waiting_ && (searching_ || vod_overview_ || refetch_movies) &&
+                        !refreshing() && !probe_busy() && !guide_thread_ && !vod_.busy() &&
+                        !vod_.requested() && !search_shows_.busy());
+    search_shows_.poll(!home_waiting_ && (searching_ || vod_overview_ || refetch_shows) &&
+                       !refreshing() && !probe_busy() && !guide_thread_ && !vod_.busy() &&
+                       !vod_.requested() && !search_movies_.busy() && !search_movies_.requested());
+    // A list saved by search, the overview or the refetch makes the browse copy old.
+    if (search_movies_.list_saves() != movies_saves_)
+    {
+        movies_saves_ = search_movies_.list_saves();
+        vod_.invalidate(VodKind::movies);
+    }
+    if (search_shows_.list_saves() != shows_saves_)
+    {
+        shows_saves_ = search_shows_.list_saves();
+        vod_.invalidate(VodKind::series);
+    }
     // A finished On Demand download may have changed the saved lists' sizes.
     const bool vod_busy = vod_.busy() || search_busy();
     if (vod_was_busy_ && !vod_busy)
@@ -459,6 +489,64 @@ void Model::poll()
         if (refresh_needed())
             refresh();
     }
+}
+
+// After a live refresh the saved on-demand lists are older than it: fetch them again.
+void Model::refetch_on_demand()
+{
+    vod_refetch_.clear();
+    if (refresh_source_ != active_source_ || active_source_ != iptv::SourceKind::Xtream ||
+        !vod_.available() || saved_unix_ == 0)
+        return;
+    // Only lists opened before have a cache; the others wait until they are opened.
+    for (const auto kind : {VodKind::movies, VodKind::series})
+        if (std::FILE *file = std::fopen(vod_.cache_file(kind).c_str(), "rb"))
+        {
+            std::fclose(file);
+            vod_refetch_.push_back(kind);
+        }
+    if (vod_refetch_.empty())
+        return;
+    // Heap room for the download: a browse list not on screen is reread when next opened.
+    const bool on_screen = view.tab == ViewState::on_demand_tab && view.vod_kind >= 0;
+    if (on_screen)
+        for (const auto kind : vod_refetch_)
+            vod_.invalidate(kind);
+    else
+        vod_.release();
+    diag::event("on-demand refetch queued: %zu lists", vod_refetch_.size());
+}
+
+// Runs the refetch queue in light mode, one list at a time, behind anything asked for.
+void Model::poll_refetch()
+{
+    if (vod_refetching_ >= 0)
+    {
+        auto &library =
+            vod_refetching_ == static_cast<int>(VodKind::movies) ? search_movies_ : search_shows_;
+        if (searching_ || vod_overview_ || (!library.busy() && !library.requested()))
+            vod_refetching_ = -1; // finished, stopped, or taken over by the overview or search
+        else if (home_waiting_ || vod_.requested() || home_series_.requested())
+        {
+            library.stop();
+            vod_refetch_.insert(vod_refetch_.begin(), static_cast<VodKind>(vod_refetching_));
+            vod_refetching_ = -1;
+            return;
+        }
+        else
+            return;
+    }
+    if (vod_refetch_.empty() || searching_ || vod_overview_ || home_waiting_ || refreshing() ||
+        probe_busy() || guide_thread_ || checking_source() || vod_.busy() || vod_.requested() ||
+        home_series_.busy() || home_series_.requested() || search_busy())
+        return;
+    const auto kind = vod_refetch_.front();
+    vod_refetch_.erase(vod_refetch_.begin());
+    auto &library = kind == VodKind::movies ? search_movies_ : search_shows_;
+    // Not forced: a list already newer than the live one is left alone.
+    library.configure_like(vod_, true);
+    library.select_counts(kind);
+    vod_refetching_ = static_cast<int>(kind);
 }
 
 // ---- the catalog ------------------------------------------------------------
@@ -506,6 +594,7 @@ void Model::adopt_catalog()
     favorite_order_ = library_.channel_order(source_id(active_source_), true);
     if (!channel_names_.empty())
         index_.build(catalog_, channel_names_);
+    vod_.set_catalog_saved(saved_unix_);
     vod_.playlist_updated();
     search_movies_.playlist_updated();
     search_shows_.playlist_updated();
@@ -951,6 +1040,7 @@ std::optional<PlayRequest> Model::probe_request(std::string_view channel_id) con
         request.portal = portal_;
         request.portal_command = channel.portal_command;
     }
+    apply_routes(request);
     return request.urls.empty() && request.portal_command.empty() ? std::nullopt
                                                                   : std::optional{request};
 }
@@ -1049,6 +1139,7 @@ bool Model::take_play_request(PlayRequest *request)
     *request = std::move(play_request_);
     play_request_ = {};
     play_requested_ = false;
+    apply_routes(*request);
     return true;
 }
 
@@ -1372,6 +1463,7 @@ void Model::apply_account_password(const char *password)
 
 void Model::refresh()
 {
+    stop_probe();
     cancel_source_check("Check stopped for source refresh");
     cancel_home_play();
     set_vod_overview(false);
@@ -1446,6 +1538,164 @@ void Model::refresh()
     }
 }
 
+// ---- server address probes ----
+
+// Writes changed address health at most once a second; nothing in steady state.
+void Model::flush_host_health(bool now)
+{
+    const auto clock = platform::monotonic_us();
+    if (!now && clock < next_health_flush_us_ && next_health_flush_us_ - clock <= 1000000u)
+        return;
+    next_health_flush_us_ = clock + 1000000u;
+    if (!library_.ready() || !routes_.has_dirty())
+        return;
+    for (const auto &[row, host] : routes_.take_dirty())
+        (void)library_.save_host_health(row, host);
+}
+
+// One sign-in at a time, only while nothing else downloads; anything asked for stops it.
+void Model::poll_probe()
+{
+    if (probe_thread_ && probe_done_.load(std::memory_order_acquire))
+        stop_probe();
+    const bool wanted = probe_held(refresh_queued_ || home_waiting_ || vod_.requested() ||
+                                       home_series_.requested() || search_pending() ||
+                                       !vod_refetch_.empty() || checking_source(),
+                                   recording(), check_blocked_);
+    if (probe_thread_)
+    {
+        if (wanted)
+            stop_probe();
+        return;
+    }
+    if (wanted || refreshing() || guide_thread_ || vod_.busy() || home_series_.busy() ||
+        search_busy() || vod_refetching_ >= 0 || !library_.ready())
+        return;
+    const auto probe = routes_.next_probe(platform::unix_time());
+    if (!probe)
+        return;
+    const auto *source = saved_source(probe->row);
+    std::string url;
+    if (!source || source->kind != 2 ||
+        !iptv::BuildXtreamApiUrl({source->url, source->username, source->password}, "", &url) ||
+        !iptv::RebaseUrl(url, source->url, probe->url, &probe_url_))
+    {
+        routes_.probe_finished(*probe, HostRoutes::ProbeResult::refused, platform::unix_time(),
+                               "Sign-in refused");
+        return;
+    }
+    probe_others_.clear();
+    for (const auto &other : routes_.order(probe->row))
+        if (std::string moved;
+            other != probe->url && iptv::RebaseUrl(url, source->url, other, &moved))
+            probe_others_.emplace_back(std::move(moved), other);
+    probe_ = *probe;
+    probe_http_ = *source;
+    probe_http_.url = probe->url;
+    probe_result_ = HostRoutes::ProbeResult::cancelled;
+    probe_error_.clear();
+    probe_stop_.store(false, std::memory_order_relaxed);
+    probe_done_.store(false, std::memory_order_relaxed);
+    probe_thread_ = platform::thread_start(&Model::probe_entry, this, 512u * 1024u, "iptv-catalog");
+    if (!probe_thread_)
+        routes_.probe_finished(probe_, HostRoutes::ProbeResult::cancelled, platform::unix_time(),
+                               {});
+}
+
+void Model::stop_probe()
+{
+    if (!probe_thread_)
+        return;
+    probe_stop_.store(true, std::memory_order_release);
+    while (!probe_done_.load(std::memory_order_acquire))
+    {
+        platform::network_cancel();
+        platform::sleep_ms(5);
+    }
+    if (platform::thread_join(probe_thread_) != 0)
+        (void)platform::thread_detach(probe_thread_);
+    probe_thread_ = nullptr;
+    routes_.probe_finished(probe_, probe_result_, platform::unix_time(), std::move(probe_error_));
+    probe_error_.clear();
+    probe_stop_.store(false, std::memory_order_relaxed);
+    probe_done_.store(false, std::memory_order_relaxed);
+}
+
+void *Model::probe_entry(void *self)
+{
+    static_cast<Model *>(self)->run_probe();
+    return nullptr;
+}
+
+// Runs on the worker: touches only probe_ members until probe_done_ is set.
+void Model::run_probe()
+{
+    using Result = HostRoutes::ProbeResult;
+    probe_result_ = Result::cancelled;
+    if (platform::network_init() == iptv::http::Status::ok)
+    {
+        const iptv::http::RequestControl control{
+            [](void *self)
+            { return static_cast<Model *>(self)->probe_stop_.load(std::memory_order_acquire); },
+            this};
+        iptv::http::RequestHeaders headers{probe_http_.user_agent.c_str(),
+                                           probe_http_.referrer.c_str()};
+        headers.extra_headers = probe_http_.extra_headers.c_str();
+        headers.credential_origin = probe_http_.url.c_str();
+        constexpr std::size_t limit = 64u * 1024u;
+        auto buffer = std::make_unique<char[]>(limit + 1);
+        const auto result =
+            platform::fetch(probe_url_.c_str(), buffer.get(), limit + 1, limit, &control, &headers);
+        const std::string_view body(buffer.get(), std::min(result.bytes, limit));
+        const bool shape = signin_shape(body);
+        switch (classify(result, Endpoint::signin, false, shape))
+        {
+        case Verdict::next:
+        case Verdict::broke:
+            probe_result_ = Result::failed;
+            probe_error_ = failure_text(result, shape);
+            // Unreachable the way every other address is too: the console is offline.
+            if (offline_failure(result))
+            {
+                probe_result_ = Result::offline;
+                for (const auto &[other, origin] : probe_others_)
+                {
+                    headers.credential_origin = origin.c_str();
+                    const auto answer = platform::fetch(other.c_str(), buffer.get(), limit + 1,
+                                                        limit, &control, &headers);
+                    if (!offline_failure(answer))
+                    {
+                        probe_result_ = Result::failed;
+                        break;
+                    }
+                }
+            }
+            break;
+        case Verdict::answered:
+            if (result.status == iptv::http::Status::http_status_error)
+            {
+                probe_result_ = Result::refused;
+                probe_error_ = failure_text(result);
+            }
+            else
+            {
+                iptv::XtreamAuth auth;
+                const auto status = iptv::ParseXtreamAuth(body, &auth);
+                probe_result_ = status == iptv::XtreamStatus::authentication_failed
+                                    ? Result::refused
+                                    : Result::ok;
+            }
+            break;
+        default:
+            break;
+        }
+        if (probe_stop_.load(std::memory_order_acquire))
+            probe_result_ = Result::cancelled;
+        platform::network_shutdown();
+    }
+    probe_done_.store(true, std::memory_order_release);
+}
+
 void *Model::refresh_entry(void *self)
 {
     static_cast<Model *>(self)->run_refresh();
@@ -1471,6 +1721,7 @@ void Model::run_refresh()
     pending_account_info_ = {};
     pending_account_stage_.clear();
     pending_account_message_.clear();
+    pending_server_hint_.clear();
     const bool usb = refresh_source_ == iptv::SourceKind::Custom && usb_playlist_path(refresh_url_);
     pending_network_ = usb ? iptv::http::Status::ok : platform::network_init();
 
@@ -1491,14 +1742,16 @@ void Model::run_refresh()
             refresh_source_ == iptv::SourceKind::Tvheadend)
         {
             pending_fetch_ =
-                load_local_tv(refresh_local_, &pending_catalog_, &pending_report_, &control);
+                load_local_tv(refresh_local_, &pending_catalog_, &pending_report_, &control,
+                              refresh_source_id_);
             refresh_count_.store(static_cast<unsigned>(pending_catalog_.size()),
                                  std::memory_order_relaxed);
         }
         else if (refresh_source_ == iptv::SourceKind::Portal)
         {
             PortalClient client(refresh_portal_, &control);
-            const bool ok = client.load(&pending_catalog_, &pending_report_, &refresh_count_);
+            const bool ok = client.load(&pending_catalog_, &pending_report_, &refresh_count_,
+                                        refresh_source_id_);
             pending_fetch_.status =
                 ok ? iptv::http::Status::ok : iptv::http::Status::request_failed;
             pending_account_message_ = client.error();
@@ -1519,8 +1772,9 @@ void Model::run_refresh()
                     pending_account_ = iptv::XtreamStatus::invalid_argument;
                     return false;
                 }
-                pending_fetch_ = platform::fetch(endpoint.c_str(), response.data(), response.size(),
-                                                 response.max_bytes, &control, &headers);
+                pending_fetch_ =
+                    fetch_via_hosts(&routes_, refresh_saved_source_id_, endpoint, response.data(),
+                                    response.size(), response.max_bytes, &control, &headers);
                 return pending_fetch_.status == iptv::http::Status::ok && !stopping();
             };
             pending_account_stage_ = "authentication";
@@ -1535,6 +1789,7 @@ void Model::run_refresh()
                                              static_cast<std::int64_t>(platform::unix_time())};
                 if (pending_account_ != iptv::XtreamStatus::ok)
                     pending_account_message_ = auth.message;
+                pending_server_hint_ = auth.server_hint;
             }
             else
             {
@@ -1579,8 +1834,9 @@ void Model::run_refresh()
                             return read && !to->parser->full();
                         },
                         &receiver};
-                    pending_fetch_ = platform::fetch_list(
-                        endpoint.c_str(), sink, iptv::kMaxXtreamResponseBytes, &control, &headers);
+                    pending_fetch_ =
+                        fetch_list_via_hosts(&routes_, refresh_saved_source_id_, endpoint, sink,
+                                             iptv::kMaxXtreamResponseBytes, &control, &headers);
                     // Stopped by the parser: what it says is the answer.
                     if (pending_fetch_.status == iptv::http::Status::stopped)
                         pending_fetch_.status = iptv::http::Status::ok;
@@ -1707,15 +1963,15 @@ void Model::consume_refresh()
     const auto *refreshed = saved_source(refresh_saved_source_id_);
     const bool account_info_ready = account && pending_account_info_.checked_unix && refreshed &&
                                     refreshed->kind == 2 &&
-                                    refreshed->url == refresh_account_.server_url &&
-                                    refreshed->username == refresh_account_.username &&
-                                    refreshed->password == refresh_account_.password;
+                                    refreshed->fingerprint == refresh_source_id_;
+    if (account && !pending_server_hint_.empty() && refreshed)
+        server_hints_[refresh_saved_source_id_] = std::move(pending_server_hint_);
     if (account_info_ready)
     {
         const bool saved =
             library_.save_account_info(refresh_saved_source_id_, pending_account_info_);
         if (saved)
-            sources_ = library_.sources();
+            reload_sources();
         else
             for (auto &source : sources_)
                 if (source.id == refresh_saved_source_id_)
@@ -1798,6 +2054,8 @@ void Model::consume_refresh()
     pending_catalog_ = {};
     pending_index_.clear();
     refresh_count_.store(0, std::memory_order_relaxed);
+    if (success && account)
+        refetch_on_demand();
     if (refresh_queued_)
     {
         refresh_queued_ = false;
