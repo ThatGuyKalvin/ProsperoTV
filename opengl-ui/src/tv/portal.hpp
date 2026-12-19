@@ -35,8 +35,9 @@ class PortalClient
     PortalClient(PortalCredentials credentials, const iptv::http::RequestControl *control,
                  Fetch fetch = {});
     bool sign_in();
+    // source_id 0 uses the address-derived fingerprint.
     bool load(iptv::Catalog *catalog, iptv::ParseReport *report,
-              std::atomic<unsigned> *progress = nullptr);
+              std::atomic<unsigned> *progress = nullptr, std::uint64_t source_id = 0);
     bool resolve(std::string_view command, std::string *url);
     const std::string &error() const
     {

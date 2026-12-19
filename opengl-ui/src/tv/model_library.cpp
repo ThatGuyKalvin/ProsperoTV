@@ -9,6 +9,10 @@
 #include "tv/platform.hpp"
 #include "tv/settings.hpp"
 #include "tv/local_tv.hpp"
+#include "tv/diag.hpp"
+#include "tv/source_identity.hpp"
+#include "iptv_origin.h"
+#include "iptv_xtream.h"
 #include "iptv_ime.h"
 
 #include <algorithm>
@@ -62,7 +66,7 @@ void Model::load_library()
         notify(Level::warning, tr("Library settings could not be opened"));
         return;
     }
-    sources_ = library_.sources();
+    reload_sources();
     // Import without altering any original credentials or catalog files.
     SavedSource originals[] = {original_source(1), original_source(2), original_source(3),
                                original_source(4)};
@@ -80,7 +84,7 @@ void Model::load_library()
         SavedSource none = originals[0];
         (void)library_.save_source(&none);
     }
-    sources_ = library_.sources();
+    reload_sources();
     const auto saved = library_.selected_source();
     if (saved != 0 && saved_source(saved) != nullptr && saved_source(saved)->kind <= 5)
         selected_source_id_ = saved;
@@ -106,6 +110,291 @@ void Model::load_library()
     warn_account_expiry();
 }
 
+// The library's rows, and their addresses in the failover table.
+void Model::reload_sources()
+{
+    sources_ = library_.sources();
+    sync_routes();
+}
+
+void Model::sync_routes()
+{
+    std::vector<std::int64_t> rows;
+    for (const auto &source : sources_)
+        if (source.kind == 2 && !source.hosts.empty())
+        {
+            routes_.configure(source.id, source.hosts);
+            rows.push_back(source.id);
+        }
+    routes_.keep_only(rows);
+    std::erase_if(server_hints_, [&](const auto &hint)
+                  { return std::find(rows.begin(), rows.end(), hint.first) == rows.end(); });
+}
+
+std::vector<SourceHost> Model::source_hosts(std::int64_t id) const
+{
+    if (routes_.routed(id))
+        return routes_.hosts(id);
+    const auto *source = saved_source(id);
+    return source ? source->hosts : std::vector<SourceHost>{};
+}
+
+bool Model::check_source_hosts(std::int64_t id, std::string_view url)
+{
+    return routes_.check(id, url);
+}
+
+std::string Model::suggested_host(std::int64_t id) const
+{
+    const auto hint = server_hints_.find(id);
+    if (hint == server_hints_.end())
+        return {};
+    for (const auto &host : source_hosts(id))
+        if (same_address(2, host.url, hint->second))
+            return {};
+    return hint->second;
+}
+
+namespace
+{
+constexpr std::size_t kMaxHosts = 16;
+
+std::vector<SourceHost>::iterator find_host(std::vector<SourceHost> &hosts, std::string_view url)
+{
+    return std::find_if(hosts.begin(), hosts.end(),
+                        [&](const SourceHost &host) { return host.url == url; });
+}
+
+std::size_t enabled_hosts(const std::vector<SourceHost> &hosts)
+{
+    return static_cast<std::size_t>(std::count_if(
+        hosts.begin(), hosts.end(), [](const SourceHost &host) { return host.enabled; }));
+}
+} // namespace
+
+bool Model::editable_hosts(std::int64_t id, std::vector<SourceHost> *live,
+                           std::vector<SourceHost> *removed)
+{
+    const auto *source = saved_source(id);
+    if (!source || source->kind != 2 || source->url.empty() || !require_parent())
+        return false;
+    live->clear();
+    removed->clear();
+    for (const auto &host : source_hosts(id))
+        ((host.flags & kHostRemoved) ? removed : live)->push_back(host);
+    return true;
+}
+
+bool Model::save_hosts(std::int64_t id, const std::vector<SourceHost> &hosts)
+{
+    if (!library_.save_hosts(id, hosts))
+    {
+        notify(Level::error, tr("The addresses could not be saved"));
+        return false;
+    }
+    reload_sources();
+    // The next refresh and the slot-3 file start from the new primary; nothing is reloaded.
+    if (const auto *source = saved_source(id); source && source->kind == 2)
+    {
+        if (id == selected_source_id_)
+            xtream_.server_url = source->url;
+        if (id == 3)
+            (void)iptv::SaveXtreamCredentials(path("prosperotv-xtream-v1.txt"),
+                                              {source->url, source->username, source->password});
+    }
+    ++revision_;
+    return true;
+}
+
+bool Model::add_source_host(std::int64_t id, std::string_view url)
+{
+    return replace_source_host(id, {}, url);
+}
+
+// An empty `url` adds `next` at the end; otherwise `next` takes that address's place.
+bool Model::replace_source_host(std::int64_t id, std::string_view url, std::string_view next)
+{
+    std::vector<SourceHost> live, removed;
+    if (!editable_hosts(id, &live, &removed))
+        return false;
+    std::string normalized;
+    if (!iptv::NormalizeXtreamServerUrl(next, &normalized))
+    {
+        notify(Level::error, tr("That server address cannot be used"),
+               tr("It must start with http:// or https://."));
+        return false;
+    }
+    const auto at = url.empty() ? live.end() : find_host(live, url);
+    if (!url.empty() && at == live.end())
+        return false;
+    for (auto host = live.begin(); host != live.end(); ++host)
+        if (host != at && same_address(2, host->url, normalized))
+        {
+            notify(Level::warning, tr("This address is already in the list"));
+            return false;
+        }
+    if (at == live.end() && live.size() >= kMaxHosts)
+    {
+        notify(Level::warning, tr("A source keeps up to 16 addresses"));
+        return false;
+    }
+    // A removed copy of the new address gives way; the replaced one stays as a hidden alias.
+    std::erase_if(removed, [&](const SourceHost &host)
+                  { return same_address(2, host.url, normalized); });
+    if (at == live.end())
+    {
+        SourceHost host;
+        host.url = normalized;
+        live.push_back(std::move(host));
+    }
+    else if (!same_address(2, at->url, normalized))
+    {
+        SourceHost old = *at;
+        old.flags |= kHostRemoved;
+        old.enabled = false;
+        SourceHost host;
+        host.url = normalized;
+        host.enabled = at->enabled;
+        host.flags = at->flags & kHostCredentialsChanged;
+        *at = std::move(host);
+        removed.push_back(std::move(old));
+    }
+    else
+        return true;
+    live.insert(live.end(), removed.begin(), removed.end());
+    return save_hosts(id, live);
+}
+
+bool Model::move_source_host(std::int64_t id, std::string_view url, int step)
+{
+    std::vector<SourceHost> live, removed;
+    if (!editable_hosts(id, &live, &removed))
+        return false;
+    const auto at = find_host(live, url);
+    if (at == live.end())
+        return false;
+    const auto from = at - live.begin();
+    const auto to = from + step;
+    if (step == 0 || to < 0 || to >= static_cast<std::ptrdiff_t>(live.size()))
+        return false;
+    std::swap(live[static_cast<std::size_t>(from)], live[static_cast<std::size_t>(to)]);
+    live.insert(live.end(), removed.begin(), removed.end());
+    return save_hosts(id, live);
+}
+
+bool Model::set_source_host_enabled(std::int64_t id, std::string_view url, bool enabled)
+{
+    std::vector<SourceHost> live, removed;
+    if (!editable_hosts(id, &live, &removed))
+        return false;
+    const auto at = find_host(live, url);
+    if (at == live.end())
+        return false;
+    if (!enabled && at->enabled && enabled_hosts(live) == 1)
+    {
+        notify(Level::warning, tr("Keep at least one address turned on"),
+               tr("Turn on or add another address first."));
+        return false;
+    }
+    at->enabled = enabled;
+    // Turning it back on is the person's answer to the sign-in change.
+    if (enabled)
+        at->flags &= ~kHostCredentialsChanged;
+    live.insert(live.end(), removed.begin(), removed.end());
+    return save_hosts(id, live);
+}
+
+bool Model::remove_source_host(std::int64_t id, std::string_view url)
+{
+    std::vector<SourceHost> live, removed;
+    if (!editable_hosts(id, &live, &removed))
+        return false;
+    const auto at = find_host(live, url);
+    if (at == live.end())
+        return false;
+    if (at->enabled && enabled_hosts(live) == 1)
+    {
+        notify(Level::warning, tr("Keep at least one address turned on"),
+               tr("Turn on or add another address first."));
+        return false;
+    }
+    // Kept hidden, newest last, so saved channel addresses on it still move to one in use.
+    SourceHost gone = *at;
+    gone.flags |= kHostRemoved;
+    gone.enabled = false;
+    live.erase(at);
+    live.insert(live.end(), removed.begin(), removed.end());
+    live.push_back(std::move(gone));
+    return save_hosts(id, live);
+}
+
+bool Model::prompt_source_host(std::int64_t id, std::string url)
+{
+    const auto *source = saved_source(id);
+    if (!source || source->kind != 2 || !require_parent())
+        return false;
+    if (!keyboard_ready_)
+    {
+        notify(Level::warning, tr("The keyboard is not available"),
+               tr("Close ProsperoTV and open it again."));
+        return false;
+    }
+    if (iptv_ime_busy() || account_step_ != AccountStep::none)
+    {
+        notify(Level::warning, tr("Finish the open form first"));
+        return false;
+    }
+    host_edit_source_ = id;
+    host_edit_url_ = std::move(url);
+    iptv_ime_request_prompt(host_edit_url_.c_str(), tr("Server address"),
+                            "http(s)://provider.example:port", IPTV_IME_BUFFER_CHARACTERS,
+                            &Model::on_source_host, this);
+    return true;
+}
+
+void Model::on_source_host(const char *text, void *self)
+{
+    if (!self || !text)
+        return;
+    auto &model = *static_cast<Model *>(self);
+    (void)model.replace_source_host(model.host_edit_source_, model.host_edit_url_, text);
+}
+
+// Stored URLs name the address of their day: they are moved to the one in use.
+void Model::apply_routes(PlayRequest &request) const
+{
+    const SavedSource *row = nullptr;
+    for (const auto &source : sources_)
+        if (source.kind == 2 && source.fingerprint == request.source_id && request.source_id)
+            row = &source;
+    if (!row || !routes_.routed(row->id))
+        return;
+    const auto candidates = expand_candidates(routes_.aliases(row->id), routes_.order(row->id),
+                                              request.urls, request.credential_origin);
+    if (candidates.bases.empty())
+        return;
+    request.source_row = row->id;
+    request.urls = candidates.urls;
+    request.candidate_origins = candidates.origins;
+    request.host_bases = candidates.bases;
+    diag::event("play candidates: %zu over %zu server addresses", request.urls.size(),
+                request.host_bases.size());
+}
+
+void Model::report_playback_host(const PlayRequest &request, unsigned selected,
+                                 std::string_view hop_url)
+{
+    if (request.source_row == 0 || selected == 0 || selected > request.urls.size())
+        return;
+    const std::string_view url = hop_url.empty() ? request.urls[selected - 1] : hop_url;
+    for (const auto &host : routes_.order(request.source_row))
+        if (iptv::UrlOnBase(url, host) != std::string::npos)
+        {
+            routes_.report_ok(request.source_row, host, platform::unix_time(), true);
+            return;
+        }
+}
+
 const SavedSource *Model::saved_source(std::int64_t id) const
 {
     for (const auto &source : sources_)
@@ -116,10 +405,13 @@ const SavedSource *Model::saved_source(std::int64_t id) const
 
 void Model::select_source_record(const SavedSource &source)
 {
+    stop_probe();
     cancel_source_check("Check stopped for source change");
     clear_home_playback();
     set_vod_overview(false);
     end_search();
+    vod_refetch_.clear();
+    vod_refetching_ = -1;
     const bool changed = selected_source_id_ != source.id;
     selected_source_id_ = source.id;
     active_source_ = static_cast<iptv::SourceKind>(source.kind);
@@ -135,7 +427,8 @@ void Model::select_source_record(const SavedSource &source)
         local_source_ = source;
     vod_.configure(source.kind == 2 ? xtream_ : iptv::XtreamCredentials{},
                    cache_path(active_source_), schedule_, source.user_agent, source.referrer,
-                   source.extra_headers);
+                   source.extra_headers, source.kind == 2 ? source_id(active_source_) : 0,
+                   source.id);
     if (source.kind == 1)
         vod_.configure_playlist(&catalog_);
     refresh_counts();
@@ -512,16 +805,27 @@ bool Model::commit_source(SavedSource source, bool activate)
 {
     if (!require_parent())
         return false;
-    if (!library_.save_source(&source))
+    std::int64_t duplicate = 0;
+    if (!library_.save_source(&source, 0, &duplicate))
     {
-        notify(Level::error, tr("The source could not be saved"));
+        std::string body;
+        if (const auto *other = duplicate ? saved_source(duplicate) : nullptr)
+        {
+            char text[512];
+            std::snprintf(text, sizeof(text), tr("This account is already saved as %s."),
+                          other->name.c_str());
+            body = text;
+        }
+        notify(Level::error, tr("The source could not be saved"), std::move(body));
         return false;
     }
-    sources_ = library_.sources();
+    reload_sources();
     // Editing the selected source must discard the old source's in-memory catalog.
     if (source.id == selected_source_id_)
     {
-        select_source_record(source);
+        // The stored record, never the caller's copy, carries the address and identity.
+        const auto *stored = saved_source(source.id);
+        select_source_record(stored ? SavedSource(*stored) : source);
         load_cache();
     }
     if (activate || source.id == selected_source_id_)
@@ -604,7 +908,7 @@ bool Model::remove_source(std::int64_t id)
         for (const char *suffix : {"", "-journal", "-wal", "-shm"})
             (void)std::remove((cache + suffix).c_str());
     }
-    sources_ = library_.sources();
+    reload_sources();
     if (selected_source_id_ == id)
     {
         switch (active_source_)
@@ -643,14 +947,16 @@ bool Model::set_schedule(std::int64_t id, RefreshSchedule schedule)
     next.schedule = schedule;
     if (!library_.save_source(&next))
         return false;
-    sources_ = library_.sources();
+    reload_sources();
     if (id == selected_source_id_)
     {
         schedule_ = schedule;
         vod_.configure(active_source_ == iptv::SourceKind::Xtream ? xtream_
                                                                   : iptv::XtreamCredentials{},
                        cache_path(active_source_), schedule_, next.user_agent, next.referrer,
-                       next.extra_headers);
+                       next.extra_headers,
+                       active_source_ == iptv::SourceKind::Xtream ? source_id(active_source_) : 0,
+                       id);
         if (active_source_ == iptv::SourceKind::Custom)
             vod_.configure_playlist(&catalog_);
     }

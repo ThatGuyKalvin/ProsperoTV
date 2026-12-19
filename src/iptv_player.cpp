@@ -99,7 +99,10 @@ __asm__(".weak ZSTD_trace_decompress_begin\n"
 #include "iptv_timeshift.h"
 #include "iptv_webm.h"
 #include "iptv_media.h"
+#include "iptv_origin.h"
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include <atomic>
 #include <cstdarg>
@@ -168,6 +171,21 @@ iptv_player_media_state_t gMediaState{};
 std::atomic<std::int64_t> gMediaSeekRequest{-1};
 std::atomic<bool> gMediaSeekReopen{false};
 std::atomic<std::uint64_t> gMediaStartPosition{0};
+// The source's addresses (in use first) and the URL this playback started from.
+std::vector<std::string> gOriginAliases;
+std::string gPlaybackOriginalUrl;
+std::mutex gPlaybackHopMutex;
+std::string gPlaybackHopUrl; // the URL the last hop moved to; empty when none
+void NoteHop(const std::string &url)
+{
+    const std::lock_guard<std::mutex> lock(gPlaybackHopMutex);
+    gPlaybackHopUrl = url;
+}
+// `from` on the next address; false when the source has one or `from` is on none.
+bool NextAlias(std::string_view from, std::string *url, std::string *origin)
+{
+    return iptv::NextOriginAlias(from, gOriginAliases.data(), gOriginAliases.size(), url, origin);
+}
 constexpr bool kInlineMediaSeek = true;
 constexpr bool kInlineHlsSeek = true;
 constexpr std::uint64_t kSeekRefillUs = 500000;
@@ -2843,6 +2861,11 @@ int RunContainer(const char *url, StreamRunner *runner, const iptv::http::Reques
         std::uint64_t opening_usec = 0, sample_bytes = 0;
         std::uint64_t window_started_usec = 0, window_bytes = 0, window_reads = 0,
                       window_network_usec = 0;
+        // The top-level file of a direct stream may move to another server address.
+        bool may_hop = false;
+        std::string hop_from, hop_origin;
+        iptv::http::Status last_status = iptv::http::Status::ok;
+        int last_http = 0, last_native = 0;
         ~File()
         {
             iptv::http::CloseStream(&request);
@@ -2864,8 +2887,10 @@ int RunContainer(const char *url, StreamRunner *runner, const iptv::http::Reques
         {
             headers.byte_offset = position || end >= 0 ? position : -1;
             const std::uint64_t started = MonotonicUsec();
-            const bool opened = iptv::http::OpenStream(url.c_str(), "*/*", &request, &headers) ==
-                                iptv::http::Status::ok;
+            last_status = iptv::http::OpenStream(url.c_str(), "*/*", &request, &headers);
+            last_http = request.http_status;
+            last_native = request.native_error;
+            const bool opened = last_status == iptv::http::Status::ok;
             opening_usec += MonotonicUsec() - started;
             trace(opened ? "request opened" : "request FAILED", position, started);
             if (!opened)
@@ -2913,6 +2938,19 @@ int RunContainer(const char *url, StreamRunner *runner, const iptv::http::Reques
                 {
                     ++resumes;
                     return true;
+                }
+                // Unreachable after playback started: the pre-redirect URL on the next address.
+                std::string next, origin;
+                if (may_hop && iptv::ConnectionFailure(last_status, last_http, last_native) &&
+                    NextAlias(hop_from.empty() ? gPlaybackOriginalUrl : hop_from, &next, &origin))
+                {
+                    hop_from = next;
+                    NoteHop(next);
+                    hop_origin = std::move(origin);
+                    url = std::move(next);
+                    headers.credential_origin = hop_origin.c_str();
+                    if (tv_diag_enabled())
+                        tv_diag_line("[player] file resume moves to the next server address");
                 }
             }
         }
@@ -2987,6 +3025,7 @@ int RunContainer(const char *url, StreamRunner *runner, const iptv::http::Reques
         }
     } file{url, runner, headers ? *headers : iptv::http::RequestHeaders{}};
     file.manifest = manifest;
+    file.may_hop = manifest == nullptr && gOriginAliases.size() > 1;
     if (!file.headers.credential_origin)
         file.headers.credential_origin = url;
     iptv::MediaInput input{&file, [](void *self, std::uint8_t *buffer, int bytes)
@@ -3137,6 +3176,10 @@ int RunDirect(const char *url, StreamRunner *runner, std::uint8_t *read_buffer, 
     gDirectDiagnostics.started_usec = MonotonicUsec();
     unsigned attempt = 0;
     bool discontinuity_on_open = false;
+    // After playback started, a server that cannot be reached gives way to the next address.
+    bool reconnecting = false;
+    std::string hop_url, hop_origin;
+    iptv::http::RequestHeaders hop_headers{};
 #if IPTV_PROBE
     bool download_probe_done = false;
 #endif
@@ -3151,6 +3194,21 @@ int RunDirect(const char *url, StreamRunner *runner, std::uint8_t *read_buffer, 
             // The viewer left while the channel was still being asked for.
             if (runner->PlaybackStopRequested())
                 return 1;
+            std::string next_url, next_origin;
+            if (reconnecting &&
+                iptv::ConnectionFailure(status, request.http_status, request.native_error) &&
+                NextAlias(url, &next_url, &next_origin))
+            {
+                hop_url = std::move(next_url);
+                NoteHop(hop_url);
+                hop_origin = std::move(next_origin);
+                hop_headers = headers ? *headers : iptv::http::RequestHeaders{};
+                hop_headers.credential_origin = hop_origin.c_str();
+                url = hop_url.c_str();
+                headers = &hop_headers;
+                if (tv_diag_enabled())
+                    tv_diag_line("[player] live reconnect moves to the next server address");
+            }
             if (++attempt == 3u)
             {
                 SetRequestFailure("Channel request failed", status, request.http_status,
@@ -3304,6 +3362,7 @@ int RunDirect(const char *url, StreamRunner *runner, std::uint8_t *read_buffer, 
             ++gDirectDiagnostics.reconnects;
             SetLastPlaybackError(nullptr);
             discontinuity_on_open = true;
+            reconnecting = true;
             attempt = 0;
             continue;
         }
@@ -3328,6 +3387,7 @@ int RunDirect(const char *url, StreamRunner *runner, std::uint8_t *read_buffer, 
                 break;
             if (!WaitForRefresh(runner, 500u))
                 return 1;
+            reconnecting = true;
             attempt = 0;
             continue;
         }
@@ -3380,6 +3440,8 @@ static int RunPlayerOnce(const char *url, const char *channel_name, const char *
         SetLastPlaybackError("The channel has no stream URL.");
         return -1;
     }
+    gPlaybackOriginalUrl = url;
+    NoteHop({});
 
     char message[192]{};
     std::snprintf(message, sizeof(message), "IPTV: opening %.150s",
@@ -3576,6 +3638,22 @@ static int RunPlayer(const char *url, const char *channel_name, const char *user
         gMediaRestoreAudio.store(gMediaSavedAudio);
         gInitialPaused = media.paused != 0;
     }
+}
+
+unsigned iptv_player_hop_url(char *out, unsigned capacity)
+{
+    const std::lock_guard<std::mutex> lock(gPlaybackHopMutex);
+    if (out && capacity)
+        std::snprintf(out, capacity, "%s", gPlaybackHopUrl.c_str());
+    return static_cast<unsigned>(gPlaybackHopUrl.size());
+}
+
+void iptv_player_set_origin_aliases(const char *const *bases, unsigned count)
+{
+    gOriginAliases.clear();
+    for (unsigned i = 0; bases && i < count; ++i)
+        if (bases[i] && *bases[i])
+            gOriginAliases.emplace_back(bases[i]);
 }
 
 void iptv_player_set_start_position(uint64_t position_us)

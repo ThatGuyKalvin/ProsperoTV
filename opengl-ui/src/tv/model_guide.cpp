@@ -114,7 +114,8 @@ void Model::poll_guide()
                 ++revision_; // Refresh Home and guide labels once per minute.
         }
     }
-    if (!refreshing() && !guide_thread_ && has_catalog() && now >= next_guide_check_)
+    if (!refreshing() && !probe_busy() && !guide_thread_ && has_catalog() &&
+        now >= next_guide_check_)
     {
         next_guide_check_ = now + 3600;
         if (refresh_due(schedule_, guide_.saved_unix, now))
@@ -124,8 +125,8 @@ void Model::poll_guide()
 
 void Model::refresh_guide()
 {
-    if (home_waiting_ || refreshing() || vod_.busy() || vod_.requested() || search_busy() ||
-        search_pending() || guide_thread_ || !has_catalog())
+    if (home_waiting_ || refreshing() || probe_busy() || vod_.busy() || vod_.requested() ||
+        search_busy() || search_pending() || guide_thread_ || !has_catalog())
         return;
     guide_urls_ = catalog_.guide_urls;
     if (active_source_ == iptv::SourceKind::Xtream)
@@ -145,6 +146,7 @@ void Model::refresh_guide()
         return;
     }
     guide_file_ = guide_path();
+    guide_row_ = active_source_ == iptv::SourceKind::Xtream ? selected_source_id_ : 0;
     guide_http_ =
         saved_source(selected_source_id_) ? *saved_source(selected_source_id_) : SavedSource{};
     guide_expected_source_ = guide_source_id();
@@ -198,7 +200,7 @@ void Model::run_guide()
                     : guide_origin_.c_str();
             const auto scoped =
                 iptv::http::HeadersForUrl(canonical.c_str(), canonical.c_str(), headers);
-            const auto response = platform::fetch_list(canonical.c_str(), sink,
+            const auto response = fetch_list_via_hosts(&routes_, guide_row_, canonical, sink,
                                                        512u * 1024u * 1024u, &control, &scoped);
             if (response.status != iptv::http::Status::ok || !reader.finish() ||
                 guide_stop_.load(std::memory_order_acquire))

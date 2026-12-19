@@ -89,6 +89,10 @@
   Channel user agents/referrers and built-in authentication take precedence.
   Custom headers stay on the source's HTTP origin and are removed on redirects
   to another origin. USB playlists use each initial stream URL as their origin.
+- In Sources, Triangle then Server addresses lists an Xtream account's addresses
+  with their health. Add, edit, reorder, turn off or check an address without
+  re-entering the sign-in; when the address in use stops answering, the next one
+  that is on takes over. A sign-in refusal never switches address.
 
 ### Browsing
 
@@ -278,7 +282,7 @@ at 3840×2160. Codec and renderer details are documented in
 | L1 / R1 | Switch between Home, Live TV, On demand, Favorites, Sources, Settings, and About |
 | L2 / R2 | Previous or next page; hold to keep turning |
 | Cross on a saved source | Use it, or set it up |
-| Triangle on a saved source | Focus its menu in the right panel: edit, refresh schedule, guide timing, XMLTV, HTTP settings, remove; Circle or Left returns |
+| Triangle on a saved source | Focus its menu in the right panel: edit, server addresses (Xtream), refresh schedule, guide timing, XMLTV, HTTP settings, remove; Circle or Left returns |
 | Touchpad in Live TV / Favorites | Provider categories / favorite folders |
 | R1 inside categories / folders | Channel number pad: enter a number, then Watch |
 | L1 inside categories / folders | Rename, hide/restore, or move channels in the list |

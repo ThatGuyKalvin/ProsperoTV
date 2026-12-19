@@ -504,6 +504,7 @@ void App::show_tab(int index, bool glide)
 
 void App::tab_changed()
 {
+    static_assert(kVod == ViewState::on_demand_tab);
     if (tabs_.active() != kVod)
         shared_.model.set_vod_overview(false);
     shared_.model.view.tab = tabs_.active();
@@ -699,8 +700,7 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
 {
     Model &model = shared_.model;
     // These own the controller, Options, L1/R1 and Circle included.
-    if (tabs_.active() == kSources &&
-        (sources_.choosing_user_agent() || sources_.choosing_timing() || sources_.in_menu()))
+    if (tabs_.active() == kSources && sources_.owns_input())
     {
         sources_.handle(input, feedback);
         return;
@@ -1657,8 +1657,7 @@ void App::draw_hints(ui::Canvas &canvas) const
     }
     const bool own_hints =
         tabs_focused_ ||
-        (tabs_.active() == kSources && (sources_.choosing_user_agent() ||
-                                        sources_.choosing_timing() || sources_.in_menu()));
+        (tabs_.active() == kSources && sources_.owns_input());
     if (!own_hints && tabs_.active() < kSettings && tabs_.active() != kVod)
         hints[count++] = {ui::Button::options, tr("Update")};
     if (!own_hints && tabs_.active() != kLive && tabs_.active() != kVod &&

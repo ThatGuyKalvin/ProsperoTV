@@ -400,10 +400,27 @@ XtreamStatus ParseXtreamAuth(std::string_view json, XtreamAuth *auth)
             *out = value;
         return true;
     };
+    std::string server_host, server_port, server_https_port, server_protocol;
     const bool valid = ReadObject(
         &reader,
         [&](const std::string &key, JsonReader *value)
         {
+            if (key == "server_info" && value->Peek() == '{')
+                return ReadObject(value,
+                                  [&](const std::string &field, JsonReader *entry)
+                                  {
+                                      if (entry->Peek() == '{' || entry->Peek() == '[')
+                                          return entry->SkipValue();
+                                      if (field == "url")
+                                          return entry->StringOrScalar(&server_host, 255u);
+                                      if (field == "port")
+                                          return entry->StringOrScalar(&server_port, 16u);
+                                      if (field == "https_port")
+                                          return entry->StringOrScalar(&server_https_port, 16u);
+                                      if (field == "server_protocol")
+                                          return entry->StringOrScalar(&server_protocol, 16u);
+                                      return entry->SkipValue();
+                                  });
             if (key != "user_info")
                 return value->SkipValue();
             found_user = true;
@@ -426,6 +443,22 @@ XtreamStatus ParseXtreamAuth(std::string_view json, XtreamAuth *auth)
         });
     if (!valid || !reader.Finished() || !found_user)
         return XtreamStatus::malformed_json;
+    // A hint only: a plain host name and a numeric port, never added on its own.
+    const bool https = EqualsCi(server_protocol, "https");
+    const std::string &port = https ? server_https_port : server_port;
+    const bool plain_host =
+        !server_host.empty() && server_host.find_first_of("/:@?# \t") == std::string::npos;
+    const bool plain_port = !port.empty() && port.size() <= 5 &&
+                            port.find_first_not_of("0123456789") == std::string::npos;
+    if (plain_host && (port.empty() || plain_port))
+    {
+        std::string hint = (https ? "https://" : "http://") + server_host;
+        if (!port.empty())
+            hint += ":" + port;
+        std::string normalized;
+        if (NormalizeXtreamServerUrl(hint, &normalized))
+            auth->server_hint = std::move(normalized);
+    }
     auth->authenticated = authenticated == "1" || EqualsCi(authenticated, "true");
     if (!auth->authenticated)
         return XtreamStatus::authentication_failed;

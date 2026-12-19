@@ -75,6 +75,15 @@ struct PlayRequest
     std::string series_id;
     PortalCredentials portal;
     std::string portal_command;
+    // Multi-address source: its row, per-candidate credential origins, addresses in order.
+    std::int64_t source_row = 0;
+    std::vector<std::string> candidate_origins, host_bases;
+    const std::string &origin_for(std::size_t candidate) const
+    {
+        return candidate < candidate_origins.size() && !candidate_origins[candidate].empty()
+                   ? candidate_origins[candidate]
+                   : credential_origin;
+    }
 };
 
 // The lists a catalog is browsed by.
@@ -134,6 +143,7 @@ struct PlaybackFailure
 // plays and reopened where it was.
 struct ViewState
 {
+    static constexpr int on_demand_tab = 2; // App's On Demand tab
     int tab = 0;
     Group live_group = Group::all;
     std::string focused_channel; // its id
@@ -157,6 +167,7 @@ class Model
     // /data/prosperotv/config on the console, any folder on a PC. cache_dir
     // holds the downloaded channel lists; empty means beside the rest.
     explicit Model(std::string data_dir, std::string cache_dir = {});
+    ~Model();
     Model(const Model &) = delete;
     Model &operator=(const Model &) = delete;
 
@@ -248,6 +259,43 @@ class Model
         return selected_source_id_;
     }
     const SavedSource *saved_source(std::int64_t id) const;
+    // ---- server addresses (Xtream) ----
+    // A source's addresses in list order with live health, removed ones included.
+    std::vector<SourceHost> source_hosts(std::int64_t id) const;
+    // The address requests go to first; empty when the source is not routed.
+    std::string active_source_host(std::int64_t id) const
+    {
+        return routes_.active(id);
+    }
+    // "Check now": queues a sign-in probe of every enabled address (or the one named).
+    bool check_source_hosts(std::int64_t id, std::string_view url = {});
+    HostRoutes::CheckProgress source_hosts_check(std::int64_t id) const
+    {
+        return routes_.check_progress(id);
+    }
+    // The server the provider names in its sign-in reply, when it is none of the source's.
+    std::string suggested_host(std::int64_t id) const;
+    // Address list edits; `url` names a stored address. They never reload the channel list.
+    bool add_source_host(std::int64_t id, std::string_view url);
+    bool replace_source_host(std::int64_t id, std::string_view url, std::string_view next);
+    bool move_source_host(std::int64_t id, std::string_view url, int step);
+    bool set_source_host_enabled(std::int64_t id, std::string_view url, bool enabled);
+    bool remove_source_host(std::int64_t id, std::string_view url);
+    // The keyboard asks for an address only: a new one when `url` is empty.
+    bool prompt_source_host(std::int64_t id, std::string url);
+    // After playback: credits `hop_url` when the player moved, else the candidate (1-based).
+    void report_playback_host(const PlayRequest &request, unsigned selected,
+                              std::string_view hop_url = {});
+    bool probe_busy() const
+    {
+        return probe_thread_ != nullptr;
+    }
+    // Any download of the Model's own: refresh, probe, on demand, search, guide or check.
+    bool network_busy() const
+    {
+        return refreshing() || probe_busy() || vod_.busy() || search_busy() ||
+               home_series_.busy() || guide_thread_ != nullptr || check_active_;
+    }
     void use_saved_source(std::int64_t id);
     void add_source(iptv::SourceKind kind);
     bool import_usb_playlist(const std::string &path);
@@ -314,6 +362,11 @@ class Model
     {
         return search_busy() || search_pending() || discovery_thread_ ||
                (searching_ && !query_.empty() && query_ != discovery_query_);
+    }
+    // Saved on-demand lists still to fetch again after a live refresh.
+    bool refetching_on_demand() const
+    {
+        return vod_refetching_ >= 0 || !vod_refetch_.empty();
     }
     bool search_vod_allowed(const iptv::ChannelView &item) const;
     struct HomeItem
@@ -744,6 +797,20 @@ class Model
     static void on_local_password(const char *text, void *self);
     void commit_local_form();
     void select_source_record(const SavedSource &source);
+    void reload_sources();
+    void sync_routes();
+    // The one writer of an address list: library, routes and the slot-3 file; no reload.
+    bool save_hosts(std::int64_t id, const std::vector<SourceHost> &hosts);
+    // A source's live addresses then its removed ones, or why not (said).
+    bool editable_hosts(std::int64_t id, std::vector<SourceHost> *live,
+                        std::vector<SourceHost> *removed);
+    static void on_source_host(const char *text, void *self);
+    void apply_routes(PlayRequest &request) const;
+    void flush_host_health(bool now);
+    void poll_probe();
+    void stop_probe();
+    static void *probe_entry(void *self);
+    void run_probe();
     void mark_visibility();
     bool refresh_needed() const;
     std::string guide_path() const;
@@ -789,6 +856,8 @@ class Model
     bool resume_attempted_ = false;
     Guide guide_, pending_guide_;
     mutable bool home_east_asian_ = false, home_korean_ = false;
+    // Before the libraries: their workers walk it until they are joined.
+    HostRoutes routes_;
     VodLibrary vod_;
     VodLibrary home_series_;
     ResumeItem home_playback_;
@@ -838,6 +907,12 @@ class Model
     bool searching_ = false, vod_overview_ = false;
     CatalogCounts counts_;
     bool vod_was_busy_ = false;
+    // Saved on-demand lists to fetch again after a live refresh, one at a time.
+    std::vector<VodKind> vod_refetch_;
+    int vod_refetching_ = -1; // the kind downloading now, or -1
+    unsigned movies_saves_ = 0, shows_saves_ = 0;
+    void refetch_on_demand();
+    void poll_refetch();
     void refresh_counts();
     bool search_busy() const
     {
@@ -857,6 +932,7 @@ class Model
     std::vector<std::string> guide_urls_;
     std::string guide_file_, guide_status_;
     std::string guide_authorization_, guide_origin_;
+    std::int64_t guide_row_ = 0;
     bool guide_ok_ = false, guide_saved_ = false;
     std::uint64_t next_guide_check_ = 0, guide_minute_ = 0;
 
@@ -888,6 +964,9 @@ class Model
     std::array<SourceHealth, kSourceCount> health_{};
     std::uint64_t guide_expected_source_ = 0;
     std::int64_t guide_edit_source_ = 0;
+    // The address the keyboard is editing; empty adds one.
+    std::int64_t host_edit_source_ = 0;
+    std::string host_edit_url_;
     std::string guide_edit_channel_;
     std::map<std::string, std::string> guide_mapping_;
     std::string custom_url_;
@@ -921,6 +1000,19 @@ class Model
     std::int64_t refresh_saved_source_id_ = 0;
     std::string pending_account_message_;
     bool pending_saved_ = false;
+    std::string pending_server_hint_;
+
+    // ---- server addresses ----
+    std::map<std::int64_t, std::string> server_hints_;
+    std::uint64_t next_health_flush_us_ = 0;
+    void *probe_thread_ = nullptr;
+    std::atomic<bool> probe_done_{false}, probe_stop_{false};
+    HostRoutes::Probe probe_;
+    std::string probe_url_;
+    std::vector<std::pair<std::string, std::string>> probe_others_; // sign-in URL, address
+    SavedSource probe_http_;
+    HostRoutes::ProbeResult probe_result_ = HostRoutes::ProbeResult::cancelled;
+    std::string probe_error_;
 
     // ---- playback ----
     bool play_requested_ = false;

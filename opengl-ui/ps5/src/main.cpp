@@ -931,6 +931,11 @@ PlaybackOutcome play_candidates(const ptv::PlayRequest &request, unsigned stop_a
                                 const ptv::PlaybackResume *resume = nullptr)
 {
     PlaybackOutcome outcome{};
+    // A reconnect after playback started may move along the source's addresses.
+    std::vector<const char *> bases;
+    for (const auto &base : request.host_bases)
+        bases.push_back(base.c_str());
+    iptv_player_set_origin_aliases(bases.data(), static_cast<unsigned>(bases.size()));
     for (std::size_t candidate = 0; candidate < request.urls.size(); ++candidate)
     {
         ++outcome.attempts;
@@ -952,7 +957,7 @@ PlaybackOutcome play_candidates(const ptv::PlayRequest &request, unsigned stop_a
             request.user_agent.empty() ? nullptr : request.user_agent.c_str(),
             request.referrer.empty() ? nullptr : request.referrer.c_str(),
             request.authorization.empty() ? nullptr : request.authorization.c_str(),
-            request.credential_origin.empty() ? nullptr : request.credential_origin.c_str(),
+            request.origin_for(candidate).empty() ? nullptr : request.origin_for(candidate).c_str(),
             request.extra_headers.empty() ? nullptr : request.extra_headers.c_str(), stop_after_ms,
             request.reconnect_live ? 1 : 0, request.live ? 1 : 0);
         if (archive_path != nullptr)
@@ -1633,6 +1638,12 @@ int main()
         ptv::crash::phase(ptv::crash::Phase::playback);
         const PlaybackOutcome outcome =
             play_candidates(request, script.watch_ms(), nullptr, resume ? &*resume : nullptr);
+        if (outcome.result >= 0)
+        {
+            std::string hop(4096, '\0');
+            hop.resize(std::min<std::size_t>(iptv_player_hop_url(hop.data(), 4096), 4095));
+            model.report_playback_host(request, outcome.selected, hop);
+        }
         (void)model.viewing_tick(false);
         if (viewing_blocked)
         {

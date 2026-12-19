@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/portal.hpp"
 #include "tv/platform.hpp"
+#include "tv/source_identity.hpp"
 #include "iptv_json.h"
 #include "iptv_source_state.h"
 #include <algorithm>
@@ -136,7 +137,7 @@ bool portal_mac(std::string_view input, std::string *mac)
 }
 std::uint64_t portal_source_id(const PortalCredentials &credentials)
 {
-    return iptv::CustomSourceId("portal\n" + credentials.url + "\n" + credentials.mac);
+    return portal_fingerprint(credentials.url, credentials.mac);
 }
 std::string portal_channel_id(std::uint64_t source, std::string_view id)
 {
@@ -242,7 +243,7 @@ bool PortalClient::sign_in()
     return true;
 }
 bool PortalClient::load(iptv::Catalog *catalog, iptv::ParseReport *report,
-                        std::atomic<unsigned> *progress)
+                        std::atomic<unsigned> *progress, std::uint64_t source_id)
 {
     if (!catalog || !sign_in())
         return false;
@@ -294,7 +295,7 @@ bool PortalClient::load(iptv::Catalog *catalog, iptv::ParseReport *report,
         return false;
     }
     catalog->Clear();
-    catalog->source_id = portal_source_id(credentials_);
+    catalog->source_id = source_id ? source_id : portal_source_id(credentials_);
     if (report)
         *report = {};
     iptv::json::ListSplitter splitter("js");

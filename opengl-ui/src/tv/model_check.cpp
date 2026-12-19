@@ -49,6 +49,8 @@ void Model::cancel_source_check(const char *reason)
 void Model::block_source_check(bool blocked)
 {
     check_blocked_ = blocked;
+    if (blocked)
+        stop_probe(); // before a preview, multiview or share opens its own connection
     if (blocked && check_active_)
         cancel_source_check("Check stopped for playback or preview");
 }
@@ -66,6 +68,7 @@ void Model::toggle_source_check()
                  tr("Stop playback, previews and recording first."), 4);
         return;
     }
+    stop_probe();
     check_source_ = source_check_identity();
     if (!check_store_.open(cache_path(active_source_) + ".checks.sqlite3", check_source_))
     {

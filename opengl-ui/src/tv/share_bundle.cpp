@@ -1,6 +1,7 @@
 // ProsperoTV - Bounded sharing format. Credentials never enter diagnostics.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/share_bundle.hpp"
+#include "tv/source_identity.hpp"
 #include "tv/usb_playlist.hpp"
 #include "iptv_catalog.h"
 #include <algorithm>
@@ -11,6 +12,27 @@ namespace ptv
 namespace
 {
 constexpr std::string_view magic = "PTVSHARE1";
+// Adds each source's stored identity and its server addresses.
+constexpr std::string_view magic_v2 = "PTVSHARE2";
+constexpr std::uint32_t kSharedHosts = 16;
+// Addresses a bundle carries: the live ones, Xtream only.
+std::vector<const SourceHost *> shared_hosts(const SavedSource &source)
+{
+    std::vector<const SourceHost *> hosts;
+    if (source.kind == 2)
+        for (const auto &host : source.hosts)
+            if (!(host.flags & kHostRemoved) && hosts.size() < kSharedHosts)
+                hosts.push_back(&host);
+    return hosts;
+}
+// The first format holds a source whose identity and only address come from its row.
+bool plain(const SavedSource &source)
+{
+    const auto hosts = shared_hosts(source);
+    return (source.fingerprint == 0 || source.fingerprint == legacy_fingerprint(source)) &&
+           (hosts.empty() || (hosts.size() == 1 && hosts[0]->enabled &&
+                              same_address(source.kind, hosts[0]->url, source.url)));
+}
 bool text(std::string_view value, std::size_t limit, bool empty = false)
 {
     return (empty || !value.empty()) && value.size() <= limit &&
@@ -19,7 +41,7 @@ bool text(std::string_view value, std::size_t limit, bool empty = false)
 }
 struct Writer
 {
-    std::string bytes{magic};
+    std::string bytes;
     void number(std::uint32_t n)
     {
         for (unsigned shift : {24u, 16u, 8u, 0u})
@@ -80,7 +102,13 @@ bool valid(const SharedLibrary &library)
         for (const auto *value : {&s.name, &s.url, &s.username, &s.password, &s.mac, &s.user_agent,
                                   &s.referrer, &s.extra_headers, &item.guide})
             bytes += 4 + value->size();
-        bytes += 12;
+        bytes += 24;
+        for (const auto *host : shared_hosts(s))
+        {
+            if (!text(host->url, 4096))
+                return false;
+            bytes += 8 + host->url.size();
+        }
         for (const auto &[channel, guide] : item.mapping)
         {
             if (!text(channel, 1024) || !text(guide, 256))
@@ -129,6 +157,9 @@ bool encode_shared_library(const SharedLibrary &library, std::string &bytes)
     if (!valid(library))
         return false;
     Writer out;
+    const bool v2 = std::any_of(library.sources.begin(), library.sources.end(),
+                                [](const SharedSource &item) { return !plain(item.source); });
+    out.bytes = v2 ? magic_v2 : magic;
     out.number(library.skipped_local);
     out.number(static_cast<std::uint32_t>(library.sources.size()));
     for (const auto &item : library.sources)
@@ -144,6 +175,17 @@ bool encode_shared_library(const SharedLibrary &library, std::string &bytes)
         {
             out.string(channel);
             out.string(guide);
+        }
+        if (!v2)
+            continue;
+        out.number(static_cast<std::uint32_t>(s.fingerprint >> 32));
+        out.number(static_cast<std::uint32_t>(s.fingerprint));
+        const auto hosts = shared_hosts(s);
+        out.number(static_cast<std::uint32_t>(hosts.size()));
+        for (const auto *host : hosts)
+        {
+            out.string(host->url);
+            out.number(host->enabled ? 1 : 0);
         }
     }
     out.number(static_cast<std::uint32_t>(library.favorites.size()));
@@ -165,7 +207,8 @@ bool encode_shared_library(const SharedLibrary &library, std::string &bytes)
 bool decode_shared_library(std::string_view bytes, SharedLibrary &library)
 {
     library = {};
-    if (bytes.size() > share_byte_limit || !bytes.starts_with(magic))
+    const bool v2 = bytes.starts_with(magic_v2);
+    if (bytes.size() > share_byte_limit || (!v2 && !bytes.starts_with(magic)))
         return false;
     Reader in{bytes.substr(magic.size())};
     SharedLibrary next;
@@ -187,6 +230,19 @@ bool decode_shared_library(std::string_view bytes, SharedLibrary &library)
             auto guide = in.string(256);
             if (!item.mapping.emplace(std::move(channel), std::move(guide)).second)
                 in.ok = false;
+        }
+        if (v2)
+        {
+            const std::uint64_t high = in.number(UINT32_MAX);
+            s.fingerprint = high << 32 | in.number(UINT32_MAX);
+            const auto hosts = in.number(s.kind == 2 ? kSharedHosts : 0);
+            for (unsigned j = 0; j < hosts && in.ok; ++j)
+            {
+                SourceHost host;
+                host.url = in.string(4096);
+                host.enabled = in.number(1) != 0;
+                s.hosts.push_back(std::move(host));
+            }
         }
         next.sources.push_back(std::move(item));
     }

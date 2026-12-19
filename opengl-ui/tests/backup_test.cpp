@@ -4,9 +4,11 @@
 #include "tv/backup.hpp"
 #include "tv/recording.hpp"
 #include "tv/library.hpp"
+#include "legacy_library.hpp"
 #include "tv/settings.hpp"
 #include <gtest/gtest.h>
 #include <sqlite3.h>
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -87,6 +89,122 @@ TEST_F(BackupTest, RestoresSourcesFoldersSettingsAndBinaryStateWithoutPairingOrC
     EXPECT_EQ(library.sources()[0].password, "secret");
     EXPECT_EQ(library.sources()[0].schedule, ptv::RefreshSchedule::weekly);
     EXPECT_EQ(library.folder_channels("Kids").count("channel-2"), 1u);
+}
+
+TEST_F(BackupTest, AddressesHealthAndIdentityTravelWithTheLibrary)
+{
+    const auto path = config + "/prosperotv-library.sqlite3";
+    ptv::SavedSource panel{0, 2, "Panel", "https://one.example.invalid", "viewer", "secret", {}};
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(path));
+        ASSERT_TRUE(library.save_source(&panel));
+        std::vector<ptv::SourceHost> hosts(2);
+        hosts[0].url = panel.url;
+        hosts[1].url = "https://two.example.invalid";
+        hosts[1].enabled = false;
+        ASSERT_TRUE(library.save_hosts(panel.id, hosts));
+        hosts[0].health = ptv::HostHealth::healthy;
+        hosts[0].last_ok = 1800000000;
+        ASSERT_TRUE(library.save_host_health(panel.id, hosts[0]));
+        // An address edit keeps the identity, which the backup must carry.
+        panel.url = "https://moved.example.invalid";
+        ASSERT_TRUE(library.save_source(&panel));
+    }
+    ASSERT_TRUE(ptv::backup_settings(config, archive, error)) << error;
+    std::filesystem::remove(path);
+    ASSERT_TRUE(ptv::restore_settings(config, archive, error)) << error;
+    ptv::Library library;
+    ASSERT_TRUE(library.open(path));
+    const auto sources = library.sources();
+    ASSERT_EQ(sources.size(), 1u);
+    EXPECT_EQ(sources[0].url, "https://moved.example.invalid");
+    EXPECT_EQ(sources[0].fingerprint,
+              iptv::XtreamSourceId({"https://one.example.invalid", "viewer", "secret"}));
+    ASSERT_EQ(sources[0].hosts.size(), 2u);
+    EXPECT_EQ(sources[0].hosts[0].url, "https://moved.example.invalid");
+    EXPECT_EQ(sources[0].hosts[0].health, ptv::HostHealth::unknown);
+    EXPECT_EQ(sources[0].hosts[1].url, "https://two.example.invalid");
+    EXPECT_FALSE(sources[0].hosts[1].enabled);
+}
+
+// Health of every address and the identity rows come back exactly as saved.
+TEST_F(BackupTest, AddressHealthRoundTripsThroughBackupAndRestore)
+{
+    const auto path = config + "/prosperotv-library.sqlite3";
+    ptv::SavedSource panel{0, 2, "Panel", "https://one.example.invalid", "viewer", "secret", {}};
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(path));
+        ASSERT_TRUE(library.save_source(&panel));
+        std::vector<ptv::SourceHost> hosts(2);
+        hosts[0].url = "https://dead.example.invalid";
+        hosts[1].url = panel.url;
+        ASSERT_TRUE(library.save_hosts(panel.id, hosts));
+        auto stored = library.sources()[0].hosts;
+        ASSERT_EQ(stored.size(), 2u);
+        stored[0].health = ptv::HostHealth::unhealthy;
+        stored[0].last_fail = 1800000100;
+        stored[0].last_error = "server name not found";
+        stored[0].failures = 3;
+        stored[1].health = ptv::HostHealth::healthy;
+        stored[1].last_ok = 1800000200;
+        ASSERT_TRUE(library.save_host_health(panel.id, stored[0]));
+        ASSERT_TRUE(library.save_host_health(panel.id, stored[1]));
+    }
+    ASSERT_TRUE(ptv::backup_settings(config, archive, error)) << error;
+    std::filesystem::remove(path);
+    ASSERT_TRUE(ptv::restore_settings(config, archive, error)) << error;
+    EXPECT_EQ(legacy::number(path, "SELECT count(*) FROM source_identity"), 1);
+    EXPECT_EQ(legacy::number(path, "SELECT count(*) FROM source_hosts"), 2);
+    ptv::Library library;
+    ASSERT_TRUE(library.open(path));
+    const auto sources = library.sources();
+    ASSERT_EQ(sources.size(), 1u);
+    EXPECT_EQ(sources[0].url, "https://dead.example.invalid");
+    EXPECT_EQ(sources[0].fingerprint,
+              iptv::XtreamSourceId({"https://one.example.invalid", "viewer", "secret"}));
+    const auto &hosts = sources[0].hosts;
+    ASSERT_EQ(hosts.size(), 2u);
+    EXPECT_EQ(hosts[0].health, ptv::HostHealth::unhealthy);
+    EXPECT_EQ(hosts[0].last_fail, 1800000100);
+    EXPECT_EQ(hosts[0].last_error, "server name not found");
+    EXPECT_EQ(hosts[0].failures, 3u);
+    EXPECT_EQ(hosts[1].url, "https://one.example.invalid");
+    EXPECT_EQ(hosts[1].health, ptv::HostHealth::healthy);
+    EXPECT_EQ(hosts[1].last_ok, 1800000200);
+}
+
+TEST_F(BackupTest, ABackupFromBeforeStoredIdentitiesRestoresWithItsRecords)
+{
+    const auto path = config + "/prosperotv-library.sqlite3";
+    ASSERT_TRUE(legacy::write_library(path));
+    ASSERT_TRUE(ptv::backup_settings(config, archive, error)) << error;
+    {
+        // Used by this build after the backup: the address and password change.
+        ptv::Library library;
+        ASSERT_TRUE(library.open(path));
+        auto sources = library.sources();
+        auto xtream = *std::find_if(sources.begin(), sources.end(),
+                                    [](const auto &source) { return source.id == 3; });
+        xtream.password = "changed";
+        ASSERT_TRUE(library.save_source(&xtream));
+    }
+    EXPECT_EQ(legacy::number(path, "SELECT count(*) FROM resume_items WHERE source=3"), 0);
+    ASSERT_TRUE(ptv::restore_settings(config, archive, error)) << error;
+    EXPECT_EQ(legacy::number(path, "PRAGMA user_version"), 0);
+    ptv::Library library;
+    ASSERT_TRUE(library.open(path));
+    const auto sources = library.sources();
+    ASSERT_EQ(sources.size(), 5u);
+    EXPECT_EQ(sources[2].fingerprint, legacy::xtream_id());
+    EXPECT_EQ(sources[2].password, "secret");
+    EXPECT_EQ(sources[2].account.checked_unix, 1800000000);
+    EXPECT_EQ(library.unfinished_vod(3, legacy::xtream_id()).size(), 1u);
+    for (const char *table :
+         {"resume_items", "playback_progress", "guide_timing", "source_guide", "guide_mapping"})
+        EXPECT_EQ(legacy::number(path, std::string("SELECT count(*) FROM ") + table), 4) << table;
+    EXPECT_EQ(legacy::number(path, "PRAGMA user_version"), 1);
 }
 
 TEST_F(BackupTest, RejectsIncompleteOrChangedArchivesBeforeAlteringSettings)

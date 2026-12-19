@@ -7,6 +7,7 @@
 #include "host_platform.hpp"
 #include "large_list.hpp"
 #include "tv/model.hpp"
+#include "tv/source_identity.hpp"
 #include "tv/playback_osd.hpp"
 #include "tv/remote_input.hpp"
 #include "iptv_input.h"
@@ -522,6 +523,125 @@ TEST_F(ModelTest, AnEarlierChoiceOfTheThirdPartyListGivesWayToASourceSetUp)
     model.use_saved_source(1);
     EXPECT_FALSE(model.refreshing());
     EXPECT_EQ(host::fetch_count(), fetches);
+    model.close();
+}
+
+TEST_F(ModelTest, EverySavePathKeepsAnEditedPrimaryAddressAndItsIdentity)
+{
+    std::uint64_t identity = 0;
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir_ + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource panel{5,        2,        "Panel", "https://one.example.invalid",
+                               "viewer", "secret", {},      ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&panel));
+        std::vector<ptv::SourceHost> hosts(2);
+        hosts[0].url = panel.url;
+        hosts[1].url = "https://two.example.invalid";
+        ASSERT_TRUE(library.save_hosts(panel.id, hosts));
+        ASSERT_TRUE(library.save_account_info(panel.id, {1900000000, 2, 1800000000}));
+        ptv::SavedSource portal{6,
+                                3,
+                                "Portal",
+                                "https://portal.example.invalid/c/",
+                                {},
+                                {},
+                                "00:1A:79:12:34:56",
+                                ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&portal));
+        identity = panel.fingerprint;
+    }
+    ptv::Model model(dir_);
+    load(model);
+    const auto expect_primary = [&](std::int64_t id, const std::string &url)
+    {
+        const auto *source = model.saved_source(id);
+        ASSERT_NE(source, nullptr);
+        EXPECT_EQ(source->url, url);
+        ASSERT_FALSE(source->hosts.empty());
+        EXPECT_EQ(source->hosts[0].url, url);
+        EXPECT_TRUE(source->hosts[0].enabled);
+    };
+    const auto answer = [&](const char *title, const char *text)
+    {
+        model.poll();
+        model.poll();
+        EXPECT_EQ(host::keyboard_title(), title);
+        host::set_keyboard_text(text);
+        model.poll();
+    };
+
+    // The TV form edits the address: the backup, account details and identity stay.
+    model.edit_saved_source(5);
+    answer("Xtream server (1 of 3)", "https://form.example.invalid");
+    answer("Xtream user name (2 of 3)", "viewer");
+    answer("Xtream password (3 of 3)", "secret");
+    ASSERT_TRUE(settle(model));
+    expect_primary(5, "https://form.example.invalid");
+    ASSERT_EQ(model.saved_source(5)->hosts.size(), 2u);
+    EXPECT_EQ(model.saved_source(5)->hosts[1].url, "https://two.example.invalid");
+    EXPECT_EQ(model.saved_source(5)->fingerprint, identity);
+    EXPECT_EQ(model.saved_source(5)->account.checked_unix, 1800000000);
+
+    // So does the phone.
+    std::string output;
+    EXPECT_EQ(
+        model.remote_sources(
+            R"({"operation":"save","id":5,"kind":2,"name":"Panel","url":"https://phone.example.invalid","username":"viewer","mac":"","schedule":2})",
+            output),
+        200)
+        << output;
+    ASSERT_TRUE(settle(model));
+    expect_primary(5, "https://phone.example.invalid");
+    EXPECT_EQ(model.saved_source(5)->fingerprint, identity);
+    EXPECT_EQ(model.saved_source(5)->account.checked_unix, 1800000000);
+
+    // The same account again, even at its backup address, is refused by name.
+    model.take_notices();
+    EXPECT_EQ(
+        model.remote_sources(
+            R"({"operation":"save","id":0,"kind":2,"name":"Again","url":"https://two.example.invalid","username":"viewer","password":"secret","mac":"","schedule":2})",
+            output),
+        500);
+    const auto notices = model.take_notices();
+    ASSERT_FALSE(notices.empty());
+    EXPECT_NE(notices.back().body.find("already saved as Panel"), std::string::npos);
+    EXPECT_EQ(model.saved_sources().size(), 6u);
+
+    // A new password is a new identity and turns the backup off.
+    model.edit_saved_source(5);
+    answer("Xtream server (1 of 3)", "https://phone.example.invalid");
+    answer("Xtream user name (2 of 3)", "viewer");
+    answer("Xtream password (3 of 3)", "changed");
+    ASSERT_TRUE(settle(model));
+    const auto *changed = model.saved_source(5);
+    ASSERT_NE(changed, nullptr);
+    EXPECT_EQ(changed->fingerprint,
+              iptv::XtreamSourceId({"https://phone.example.invalid", "viewer", "changed"}));
+    ASSERT_EQ(changed->hosts.size(), 2u);
+    EXPECT_FALSE(changed->hosts[1].enabled);
+    EXPECT_EQ(changed->hosts[1].flags, ptv::kHostCredentialsChanged);
+    EXPECT_EQ(changed->account.checked_unix, 0);
+
+    // The portal's MAC step saves the new address with the new code.
+    model.edit_saved_source(6);
+    answer("Portal address (1 of 2)", "https://portal2.example.invalid/c/");
+    answer("Portal MAC code (2 of 2)", "00:1A:79:12:34:57");
+    ASSERT_TRUE(settle(model));
+    const auto *portal = model.saved_source(6);
+    ASSERT_NE(portal, nullptr);
+    EXPECT_NE(portal->url.find("portal2.example.invalid"), std::string::npos);
+    expect_primary(6, portal->url);
+    EXPECT_EQ(portal->fingerprint, ptv::portal_fingerprint(portal->url, "00:1A:79:12:34:57"));
+
+    // And the playlist form.
+    model.edit_saved_source(2);
+    model.poll();
+    host::set_keyboard_text("https://lists.example.invalid/edited.m3u");
+    model.poll();
+    ASSERT_TRUE(settle(model));
+    expect_primary(2, "https://lists.example.invalid/edited.m3u");
+    EXPECT_EQ(model.saved_source(2)->hosts.size(), 1u);
     model.close();
 }
 

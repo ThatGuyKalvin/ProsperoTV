@@ -6,6 +6,7 @@
 #include "iptv_http.h"
 #include "iptv_xtream.h"
 #include "tv/library.hpp"
+#include "tv/source_hosts.hpp"
 #include <atomic>
 #include <string>
 #include <map>
@@ -49,7 +50,8 @@ std::vector<std::string> vod_genres(std::string_view genres);
 bool load_vod(const iptv::XtreamCredentials &account, VodKind kind, std::string_view series,
               iptv::Catalog *catalog, const iptv::http::RequestControl *control, std::string *error,
               VodMetadata *metadata = nullptr, const iptv::http::RequestHeaders *headers = nullptr,
-              bool *truncated = nullptr, std::size_t limit = 0);
+              bool *truncated = nullptr, std::size_t limit = 0, std::uint64_t source_id = 0,
+              HostRoutes *routes = nullptr, std::int64_t source_row = 0);
 
 // Shares the app's network time with live-list and programme-guide downloads.
 // The Model grants that time through poll(can_download).
@@ -57,13 +59,34 @@ class VodLibrary
 {
   public:
     ~VodLibrary();
+    // fingerprint: stored identity (0 derives it); source_row: library row (0 for none).
     void configure(iptv::XtreamCredentials account, std::string cache, RefreshSchedule schedule,
                    std::string user_agent = {}, std::string referrer = {},
-                   std::string extra_headers = {});
+                   std::string extra_headers = {}, std::uint64_t fingerprint = 0,
+                   std::int64_t source_row = 0);
     void configure_playlist(const iptv::Catalog *playlist);
+    // The address health its downloads go through (the Model's); null goes straight through.
+    void set_routes(HostRoutes *routes)
+    {
+        routes_ = routes;
+    }
     void configure_like(const VodLibrary &source, bool reload = false);
     std::size_t find_series(std::string_view series, std::uint64_t source) const;
     void playlist_updated();
+    // When the live list was saved: an Xtream list saved before it is due again.
+    void set_catalog_saved(std::uint64_t unix)
+    {
+        catalog_saved_ = unix;
+    }
+    // Another library saved this kind's list: drop the parked copy and reread the held one.
+    void invalidate(VodKind kind);
+    // Frees the held and parked lists; the next select reads the cache again.
+    void release();
+    // How many lists this library has downloaded and saved.
+    unsigned list_saves() const
+    {
+        return list_saves_;
+    }
     // The list itself, read from its cache on the worker (loading() until in place).
     void select(VodKind kind, std::string series = {}, bool force = false);
     // The counts only: the summary from the cache, or a download that leaves just that.
@@ -160,6 +183,10 @@ class VodLibrary
     bool light_ = false, load_pending_ = false, load_from_disk_ = false, abandon_load_ = false,
          force_after_load_ = false;
     iptv::XtreamCredentials account_;
+    std::uint64_t fingerprint_ = 0;
+    std::int64_t source_row_ = 0;
+    HostRoutes *routes_ = nullptr;
+    std::uint64_t source_id() const;
     const iptv::Catalog *playlist_ = nullptr;
     std::string cache_, series_, key_, status_, user_agent_, referrer_, extra_headers_;
     RefreshSchedule schedule_ = RefreshSchedule::daily;
@@ -171,8 +198,9 @@ class VodLibrary
     std::string wanted_id_, wanted_provider_id_;
     iptv::XtreamCredentials detail_account_, wanted_account_;
     void start();
-    std::uint64_t saved_ = 0;
-    unsigned revision_ = 0;
+    std::uint64_t saved_ = 0, catalog_saved_ = 0;
+    unsigned revision_ = 0, list_saves_ = 0;
+    bool stale_ = false;
     bool requested_ = false, loaded_ = false, ok_ = false, saved_ok_ = false;
     bool truncated_ = false, pending_truncated_ = false;
     bool east_asian_ = false, korean_ = false;

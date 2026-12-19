@@ -171,13 +171,8 @@ void Model::poll_programme_jobs()
             }
             channels = &cache;
         }
-        const auto expected_source =
-            source->kind == 1 ? iptv::CustomSourceId(source->url)
-            : source->kind == 2
-                ? iptv::XtreamSourceId({source->url, source->username, source->password})
-            : source->kind == 3 ? portal_source_id({source->url, source->mac})
-            : source->kind >= 4 ? local_tv_source_id(*source)
-                                : source_id(iptv::SourceKind::BuiltIn);
+        // The stored identity: an address edit keeps the schedule valid.
+        const auto expected_source = source->fingerprint;
         if (channels->source_id != expected_source)
         {
             programme_jobs_.finish(job.id, 3,
@@ -206,6 +201,18 @@ void Model::poll_programme_jobs()
                                                            : std::string(channel.http_user_agent);
         input.referrer =
             channel.http_referrer.empty() ? source->referrer : std::string(channel.http_referrer);
+        // Starts on the address in use; no hop while recording.
+        if (source->kind == 2 && routes_.routed(source->id))
+        {
+            const auto aliases = routes_.aliases(source->id);
+            const auto active = routes_.active(source->id);
+            std::string moved;
+            if (rebase_to(aliases, active, input.url, &moved))
+                input.url = std::move(moved);
+            if (!input.credential_origin.empty() &&
+                rebase_to(aliases, active, input.credential_origin, &moved))
+                input.credential_origin = std::move(moved);
+        }
         if (source->kind == 5)
         {
             input.authorization = local_tv_authorization(*source);
@@ -220,6 +227,7 @@ void Model::poll_programme_jobs()
         if (!programme_jobs_.finish(job.id, 1, "Recording"))
             continue;
         cancel_source_check("Check stopped for recording");
+        stop_probe();
         if (recorder_.start(std::move(input), job.drive, job.end, now, job.id))
         {
             recording_job_ = job.id;

@@ -41,6 +41,25 @@ struct AccountInfo
 // Positive: days remaining (rounded up) within one week, -1: expired, 0: no warning.
 int account_expiry_notice(const AccountInfo &info, std::uint64_t now);
 
+enum class HostHealth : int
+{
+    unknown,
+    healthy,
+    unhealthy
+};
+// One server address of a source; flags: 1 turned off by a credential change, 2 removed.
+struct SourceHost
+{
+    std::string url;
+    bool enabled = true;
+    std::uint32_t flags = 0;
+    HostHealth health{};
+    std::int64_t last_ok = 0, last_fail = 0;
+    std::string last_error;
+    std::uint32_t failures = 0;
+};
+inline constexpr std::uint32_t kHostCredentialsChanged = 1, kHostRemoved = 2;
+
 // IDs 1..4 are reserved for the original source slots. New sources use id 0
 // until saved; an empty name is filled in with the default for its ID.
 struct SavedSource
@@ -55,6 +74,9 @@ struct SavedSource
     RefreshSchedule schedule = RefreshSchedule::daily;
     AccountInfo account{};
     std::string user_agent{}, referrer{}, extra_headers{};
+    // Filled from the library on load and save; save_source ignores both.
+    std::vector<SourceHost> hosts{};
+    std::uint64_t fingerprint = 0;
 };
 bool valid_source(const SavedSource &source, bool allow_default_name = false);
 
@@ -89,7 +111,13 @@ class Library
         return db_ != nullptr;
     }
     std::vector<SavedSource> sources() const;
-    bool save_source(SavedSource *source);
+    // The one source writer: a new url replaces the primary, a duplicate is refused.
+    bool save_source(SavedSource *source, std::uint64_t adopt_fingerprint = 0,
+                     std::int64_t *duplicate_of = nullptr);
+    // Replaces the address list of an Xtream source; keeps health of unchanged URLs.
+    bool save_hosts(std::int64_t id, const std::vector<SourceHost> &hosts);
+    // Stores the health of one address, matched by its stored URL.
+    bool save_host_health(std::int64_t id, const SourceHost &host);
     bool remove_source(std::int64_t id);
     bool save_account_info(std::int64_t source, const AccountInfo &info);
     std::pair<int, int> guide_timing(std::int64_t source) const;
@@ -140,6 +168,8 @@ class Library
     bool remove_from_folders(std::string_view channel);
 
   private:
+    bool migrate_v1();
+    bool reconcile_identities();
     sqlite3 *db_ = nullptr;
 };
 
