@@ -99,23 +99,41 @@ std::int64_t next_source_id(sqlite3 *db)
     return query.row() ? sqlite3_column_int64(query.stmt, 0) : 0;
 }
 
+bool valid_series(std::string_view series)
+{
+    // Playlist shows use category + newline + title as their internal series key.
+    const auto separator = series.find('\n');
+    return separator == std::string_view::npos
+               ? valid_text(series, 256)
+               : (!separator || valid_text(series.substr(0, separator), 2048)) &&
+                     valid_text(series.substr(separator + 1), 2048);
+}
+
+bool valid_track_key(std::string_view id, VodTrackKind kind)
+{
+    switch (kind)
+    {
+    case VodTrackKind::series_audio:
+    case VodTrackKind::series_subtitles:
+        return valid_series(id);
+    case VodTrackKind::movie_audio:
+    case VodTrackKind::movie_subtitles:
+        return valid_text(id, 1024); // Same channel ID as playback progress.
+    }
+    return false;
+}
+
 bool valid_resume(const iptv::ChannelView &channel, std::string_view series)
 {
     std::string canonical;
     const auto optional = [](std::string_view value, std::size_t limit)
     { return value.empty() || valid_text(value, limit); };
-    // Playlist shows use category + newline + title as their internal series key.
-    const auto separator = series.find('\n');
-    const bool series_ok = separator == std::string_view::npos
-                               ? optional(series, 256)
-                               : optional(series.substr(0, separator), 2048) &&
-                                     valid_text(series.substr(separator + 1), 2048);
     if (!valid_text(channel.id, 1024) || !valid_text(channel.name, 2048) ||
         channel.url.size() > 4096 || !iptv::CanonicalizeStreamUrl(channel.url, &canonical) ||
-        !optional(channel.tvg_logo, 4096) || !optional(channel.group_title, 2048) || !series_ok ||
-        !optional(channel.http_user_agent, 4096) || !optional(channel.http_referrer, 4096) ||
-        !optional(channel.tvg_id, 2048) || channel.alternate_urls.size() > 3 ||
-        channel.alternate_group_titles.size() > 4)
+        !optional(channel.tvg_logo, 4096) || !optional(channel.group_title, 2048) ||
+        (!series.empty() && !valid_series(series)) || !optional(channel.http_user_agent, 4096) ||
+        !optional(channel.http_referrer, 4096) || !optional(channel.tvg_id, 2048) ||
+        channel.alternate_urls.size() > 3 || channel.alternate_group_titles.size() > 4)
         return false;
     for (auto value : channel.alternate_urls)
         if (value.size() > 4096 || !iptv::CanonicalizeStreamUrl(value, &canonical))
@@ -606,6 +624,17 @@ bool Library::open(const std::string &path)
         "CREATE TABLE IF NOT EXISTS playback_progress (channel TEXT PRIMARY KEY,"
         "position INTEGER NOT NULL CHECK(position>=0),duration INTEGER NOT NULL "
         "CHECK(duration>=0));"
+        // The historical series column holds the series ID or movie ID, scoped by kind.
+        "CREATE TABLE IF NOT EXISTS series_tracks ("
+        "source INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,"
+        "fingerprint TEXT NOT NULL,series TEXT NOT NULL,kind INTEGER NOT NULL,"
+        "language TEXT NOT NULL,title TEXT NOT NULL,flags INTEGER NOT NULL,number INTEGER NOT NULL,"
+        "PRIMARY KEY(source,fingerprint,series,kind));"
+        // Replace the single-address trigger from earlier track preference builds.
+        "DROP TRIGGER IF EXISTS tracks_source_changed;"
+        "CREATE TRIGGER IF NOT EXISTS series_tracks_source_changed AFTER UPDATE ON sources "
+        "WHEN " CREDENTIALS_CHANGED MAC_CHANGED ADDRESS_CHANGED
+        " BEGIN DELETE FROM series_tracks WHERE source=OLD.id; END;"
         "CREATE TABLE IF NOT EXISTS resume_items (channel TEXT PRIMARY KEY,"
         "source INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,fingerprint TEXT NOT "
         "NULL,"
@@ -1090,6 +1119,36 @@ bool Library::save_playback_progress(std::string_view channel, std::uint64_t pos
                          " DO UPDATE SET position=excluded.position,duration=excluded.duration");
     return query.text(1, channel) && query.integer(2, position_us) &&
            query.integer(3, duration_us) && query.done();
+}
+
+std::optional<VodTrack> Library::vod_track(std::int64_t source, std::uint64_t fingerprint,
+                                           std::string_view id, VodTrackKind kind) const
+{
+    Statement query(db_, "SELECT language,title,flags,number FROM series_tracks "
+                         "WHERE source=?1 AND fingerprint=?2 AND series=?3 AND kind=?4");
+    if (!valid_track_key(id, kind) || !query.integer(1, source) ||
+        !query.text(2, std::to_string(fingerprint)) || !query.text(3, id) ||
+        !query.integer(4, static_cast<int>(kind)) || !query.row())
+        return std::nullopt;
+    return VodTrack{query.string(0), query.string(1),
+                    static_cast<unsigned>(sqlite3_column_int(query.stmt, 2)),
+                    static_cast<unsigned>(sqlite3_column_int(query.stmt, 3))};
+}
+
+bool Library::save_vod_track(std::int64_t source, std::uint64_t fingerprint, std::string_view id,
+                             VodTrackKind kind, const VodTrack &track)
+{
+    if (source <= 0 || !fingerprint || !valid_track_key(id, kind) ||
+        (!track.language.empty() && !valid_text(track.language, 32)) ||
+        (!track.title.empty() && !valid_text(track.title, 128)))
+        return false;
+    Statement put(db_, "INSERT OR REPLACE INTO series_tracks "
+                       "(source,fingerprint,series,kind,language,title,flags,number) "
+                       "VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
+    return put.integer(1, source) && put.text(2, std::to_string(fingerprint)) && put.text(3, id) &&
+           put.integer(4, static_cast<int>(kind)) && put.text(5, track.language) &&
+           put.text(6, track.title) && put.integer(7, track.flags) &&
+           put.integer(8, track.number) && put.done();
 }
 
 bool Library::remember_vod(std::int64_t source, std::uint64_t fingerprint,

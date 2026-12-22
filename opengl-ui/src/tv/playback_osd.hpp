@@ -72,6 +72,7 @@ class PlaybackOsd
     }
     // What the controls show now.
     ControlsModel controls();
+    SheetModel menu();
     // The controls, menu, channel list and text subtitles at the screen's resolution, into the
     // presenter's planes (iptv_native_agc_set_screen_osd): premultiplied colour and coverage.
     // Once this is called, draw() puts only the stream's own picture subtitles into the picture.
@@ -102,6 +103,8 @@ class PlaybackOsd
     std::vector<Setting> menu_settings() const;
     std::vector<SheetRow> menu_options(Setting setting) const;
     std::string menu_value(Setting setting) const;
+    bool paused_vod() const;
+    std::optional<std::uint32_t> paused_audio_request() const;
     int choose(Setting setting, unsigned index, std::uint64_t now);
     SheetModel menu_model() const;
     SheetModel list_model() const;
@@ -129,6 +132,15 @@ class PlaybackOsd
     iptv_player_live_state_t history_{};
     iptv_player_media_state_t media_{};
     bool on_demand_ = false;
+    std::uint64_t track_source_ = 0;
+    std::string track_id_;
+    VodTrackKind audio_kind_ = VodTrackKind::series_audio;
+    VodTrackKind subtitle_kind_ = VodTrackKind::series_subtitles;
+    std::optional<VodTrack> saved_audio_, saved_subtitles_;
+    std::optional<std::uint32_t> saved_subtitle_target_;
+    unsigned saved_subtitle_attempts_ = 0;
+    std::uint64_t saved_subtitle_retry_at_ = 0;
+    void remember_track(VodTrackKind kind, unsigned index, std::uint64_t now);
     std::uint64_t progress_saved_at_ = 0;
     std::optional<std::uint64_t> media_seek_;
     // Seeking reopens the video, so presses add up on a target first and it is asked for once,

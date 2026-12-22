@@ -1457,7 +1457,7 @@ class StreamRunner
                 UpdateLiveControls();
                 continue;
             }
-            if (event.action == IPTV_INPUT_GO_LIVE)
+            if (event.action == IPTV_INPUT_GO_LIVE || event.action == IPTV_INPUT_PAD_R2)
             {
                 (void)iptv_player_go_live();
                 UpdateLiveControls();
@@ -2055,8 +2055,10 @@ class StreamRunner
                         (void)gAudioRequest.compare_exchange_strong(empty, restore);
                 }
                 gAudioState.disabled = session_.telemetry.audio_disabled;
-                gAudioState.pending = gAudioRequest.load(std::memory_order_acquire) != UINT32_MAX;
-                gAudioState.result = audio_result;
+                const auto queued = gAudioRequest.load(std::memory_order_acquire);
+                gAudioState.pending = queued != UINT32_MAX;
+                gAudioState.pending_pid = gAudioState.pending ? queued : 0;
+                gAudioState.result = gAudioState.pending ? 0 : audio_result;
             }
             std::uint64_t read = read_ahead_read_.load(std::memory_order_relaxed);
             const std::uint64_t write = read_ahead_write_.load(std::memory_order_acquire);
@@ -2107,6 +2109,7 @@ class StreamRunner
             if (gAudioState.pending)
                 gAudioState.result = IPTV_STREAM_INVALID_STATE;
             gAudioState.pending = 0;
+            gAudioState.pending_pid = 0;
         }
         read_ahead_done_.store(true, std::memory_order_release);
     }
@@ -3685,7 +3688,10 @@ int iptv_player_seek_media(uint64_t position_us)
         return IPTV_STREAM_INVALID_STATE;
     {
         std::lock_guard audio_lock(gAudioMutex);
-        gMediaSavedAudio = gAudioState.count ? gAudioState.selected_pid : UINT32_MAX;
+        // A seek can reopen the stream before the paused demuxer applies the choice.
+        gMediaSavedAudio = gMediaState.paused && gAudioState.pending ? gAudioState.pending_pid
+                           : gAudioState.count                       ? gAudioState.selected_pid
+                                                                     : UINT32_MAX;
     }
     gMediaSavedSubtitle = gSubtitles.state().selected;
     const auto target =
@@ -3855,6 +3861,7 @@ int iptv_player_select_audio(std::uint32_t pid)
     // Validate against the demuxer's current PMT when it handles the request;
     // the provider may have updated its tracks since this UI snapshot.
     gAudioState.pending = 1;
+    gAudioState.pending_pid = pid;
     gAudioState.result = 0;
     gAudioRequest.store(pid, std::memory_order_release);
     return IPTV_STREAM_OK;
