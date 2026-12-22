@@ -388,6 +388,16 @@ class Model
     // watched last, at the position it was left at.
     std::optional<SeriesResume> series_resume() const;
     bool play_series_resume();
+    std::optional<VodTrack> vod_track(std::uint64_t source, std::string_view id,
+                                      VodTrackKind kind) const
+    {
+        return library_.vod_track(selected_source_id_, source, id, kind);
+    }
+    bool save_vod_track(std::uint64_t source, std::string_view id, VodTrackKind kind,
+                        const VodTrack &track)
+    {
+        return library_.save_vod_track(selected_source_id_, source, id, kind, track);
+    }
     bool save_vod_progress(std::string_view id, std::uint64_t position_us,
                            std::uint64_t duration_us);
     bool finish_vod(const PlayRequest &request, std::uint64_t position_us,

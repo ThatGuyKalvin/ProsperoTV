@@ -90,6 +90,24 @@ struct ChannelHistory
     std::int64_t watches = 0;
 };
 
+// Persisted in series_tracks.kind. Keep the original series values so existing
+// preferences remain valid even when a movie and a series have the same ID.
+enum class VodTrackKind
+{
+    series_audio = 0,
+    series_subtitles = 1,
+    movie_audio = 2,
+    movie_subtitles = 3
+};
+
+// Track IDs belong to one stream. Match descriptive fields on the next play.
+struct VodTrack
+{
+    std::string language, title;
+    unsigned flags = 0;
+    unsigned number = 0; // 1-based position, or 0 for an explicit Off choice.
+};
+
 struct ResumeItem
 {
     iptv::Channel channel;
@@ -145,6 +163,10 @@ class Library
     // its position is 0 when it was watched to the end.
     std::optional<ResumeItem> last_series_episode(std::int64_t source, std::uint64_t fingerprint,
                                                   std::string_view series) const;
+    std::optional<VodTrack> vod_track(std::int64_t source, std::uint64_t fingerprint,
+                                      std::string_view id, VodTrackKind kind) const;
+    bool save_vod_track(std::int64_t source, std::uint64_t fingerprint, std::string_view id,
+                        VodTrackKind kind, const VodTrack &track);
     bool save_playback_progress(std::string_view channel, std::uint64_t position_us,
                                 std::uint64_t duration_us);
     std::unordered_set<std::string> hidden_categories(std::uint64_t source) const;

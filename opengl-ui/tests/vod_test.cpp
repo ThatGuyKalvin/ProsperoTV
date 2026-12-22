@@ -11,6 +11,7 @@
 #include <chrono>
 #include <algorithm>
 #include <ctime>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1132,6 +1133,924 @@ TEST_F(VodTest, ResumeSurvivesRestartAndCompletedEpisodesAdvanceInNumericOrder)
     model.close();
 }
 
+iptv_player_audio_state_t episode_audio()
+{
+    iptv_player_audio_state_t audio{};
+    audio.count = 2;
+    audio.selected_pid = audio.tracks[0].pid = 101;
+    audio.tracks[1].pid = 102;
+    std::snprintf(audio.tracks[0].language, 4, "eng");
+    std::snprintf(audio.languages[1], 32, "FRA");
+    std::snprintf(audio.titles[1], 128, "French");
+    return audio;
+}
+
+iptv::SubtitleState episode_subtitles()
+{
+    iptv::SubtitleState state;
+    state.tracks = {{7, iptv::SubtitleCodec::text, "fre", "French", true, false},
+                    {8, iptv::SubtitleCodec::text, "fre", "French", false, false}};
+    return state;
+}
+
+void select_episode_tracks(ptv::PlaybackOsd &osd)
+{
+    osd.set_audio_state(episode_audio());
+    osd.set_subtitle_state(episode_subtitles());
+    // Audio 1 -> 2, then down past Sound delay and Subtitles Off -> 2.
+    std::uint64_t time = 0;
+    for (auto action :
+         {IPTV_INPUT_OPTIONS, IPTV_INPUT_CROSS, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS, IPTV_INPUT_DOWN,
+          IPTV_INPUT_DOWN, IPTV_INPUT_CROSS, IPTV_INPUT_DOWN, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS})
+        ASSERT_EQ(osd.input(action, ++time), 1);
+    EXPECT_EQ(osd.take_audio_selection(), 102u);
+    EXPECT_EQ(osd.take_subtitle_selection(), 8u);
+}
+
+TEST_F(VodTest, PausedVodShowsTheRequestedAudioAndAllowsReplacingItBeforeResume)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.channel_id = "movie";
+    ptv::PlaybackOsd osd(model, request);
+    iptv_player_media_state_t media{};
+    media.available = media.paused = 1;
+    osd.set_media_state(media);
+    auto audio = episode_audio();
+    osd.set_audio_state(audio);
+    for (auto action : {IPTV_INPUT_OPTIONS, IPTV_INPUT_CROSS, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS})
+        ASSERT_EQ(osd.input(action, 1), 1);
+    const auto initial = osd.menu();
+    EXPECT_EQ(initial.rows.at(initial.selected).value, "French (FRA)");
+    ASSERT_EQ(osd.take_audio_selection(), 102u);
+    // The full queues can keep the worker on the old PID until playback resumes.
+    audio.pending = 1;
+    audio.pending_pid = 102;
+    osd.set_audio_state(audio);
+    const auto value = [&]
+    {
+        const auto sheet = osd.menu();
+        return sheet.rows.at(sheet.selected).value;
+    };
+    EXPECT_EQ(value(), "French (FRA)");
+    ASSERT_EQ(osd.input(IPTV_INPUT_CROSS, 2), 1);
+    const auto picker = osd.menu();
+    EXPECT_EQ(picker.selected, 2u);
+    EXPECT_TRUE(picker.rows.at(2).checked);
+    EXPECT_FALSE(picker.rows.at(1).checked);
+    for (auto action : {IPTV_INPUT_UP, IPTV_INPUT_UP, IPTV_INPUT_CROSS})
+        ASSERT_EQ(osd.input(action, 3), 1);
+    EXPECT_EQ(osd.take_audio_selection(), 0u);
+    audio.pending_pid = 0;
+    osd.set_audio_state(audio);
+    EXPECT_EQ(value(), "Off");
+    EXPECT_FALSE(osd.take_media_pause());
+    EXPECT_FALSE(osd.take_media_seek());
+    media.paused = 0;
+    osd.set_media_state(media);
+    EXPECT_EQ(value(), "Changing audio...");
+    audio.pending = 0;
+    audio.disabled = 1;
+    audio.selected_pid = 0;
+    osd.set_audio_state(audio);
+    EXPECT_EQ(value(), "Off");
+    model.close();
+}
+
+TEST_F(VodTest, PausedEpisodeAudioUsesTheLatestRequestAndReportsFailure)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    ptv::PlaybackOsd osd(model, request);
+    iptv_player_media_state_t media{};
+    media.available = media.paused = 1;
+    osd.set_media_state(media);
+    auto audio = episode_audio();
+    audio.pending = 1;
+    audio.pending_pid = 102;
+    osd.set_audio_state(audio);
+    ASSERT_EQ(osd.input(IPTV_INPUT_OPTIONS, 1), 1);
+    auto sheet = osd.menu();
+    EXPECT_EQ(sheet.rows.at(sheet.selected).value, "French (FRA)");
+    const auto resume = osd.resume_state();
+    EXPECT_EQ(resume.audio.selected_pid, 102u);
+    EXPECT_FALSE(resume.audio.pending);
+    // A provider can remove the requested PID before the decoder switches.
+    audio.count = 1;
+    osd.set_audio_state(audio);
+    sheet = osd.menu();
+    EXPECT_NE(sheet.rows.at(sheet.selected).value, "French (FRA)");
+    audio.pending = 0;
+    audio.result = IPTV_STREAM_INVALID_ARGUMENT;
+    osd.set_audio_state(audio);
+    sheet = osd.menu();
+    EXPECT_EQ(sheet.rows.at(sheet.selected).value, "Could not switch. Choose another track.");
+    EXPECT_EQ(osd.resume_state().audio.selected_pid, 101u);
+    model.close();
+}
+
+TEST_F(VodTest, MovieTracksSurviveRestartHomeResumeAndReplayFromTheBeginning)
+{
+    ptv::PlayRequest request;
+    {
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        model.vod().select(ptv::VodKind::movies);
+        ASSERT_TRUE(settle(model));
+        ASSERT_TRUE(model.play_vod(0));
+        ASSERT_TRUE(model.take_play_request(&request));
+        ASSERT_TRUE(request.series_id.empty());
+        ptv::PlaybackOsd first(model, request);
+        select_episode_tracks(first);
+        EXPECT_FALSE(model.finish_vod(request, 12000000, 100000000, false));
+        model.close();
+    }
+
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const auto id = request.channel_id;
+    ASSERT_TRUE(model.play_home(id, true));
+    ASSERT_TRUE(model.take_play_request(&request));
+    EXPECT_EQ(request.start_position_us, 12000000u);
+    ptv::PlaybackOsd resumed(model, request);
+    auto audio = episode_audio();
+    audio.tracks[1].pid = 251;
+    resumed.set_audio_state(audio);
+    auto subs = episode_subtitles();
+    std::swap(subs.tracks[0], subs.tracks[1]);
+    subs.tracks[0].id = 48;
+    resumed.set_subtitle_state(subs);
+    EXPECT_EQ(resumed.take_audio_selection(), 251u);
+    EXPECT_EQ(resumed.take_subtitle_selection(), 48u);
+    EXPECT_FALSE(model.finish_vod(request, 100000000, 100000000, true));
+
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(settle(model));
+    ASSERT_TRUE(model.play_vod(1));
+    ASSERT_TRUE(model.take_play_request(&request));
+    ASSERT_NE(request.channel_id, id);
+    ptv::PlaybackOsd other(model, request);
+    other.set_audio_state(episode_audio());
+    other.set_subtitle_state(episode_subtitles());
+    EXPECT_FALSE(other.take_audio_selection());
+    EXPECT_FALSE(other.take_subtitle_selection());
+
+    ASSERT_TRUE(model.play_vod(0));
+    ASSERT_TRUE(model.take_play_request(&request));
+    EXPECT_EQ(request.channel_id, id);
+    EXPECT_EQ(request.start_position_us, 0u);
+    ptv::PlaybackOsd replay(model, request);
+    replay.set_audio_state(episode_audio());
+    replay.set_subtitle_state(episode_subtitles());
+    EXPECT_EQ(replay.take_audio_selection(), 102u);
+    EXPECT_EQ(replay.take_subtitle_selection(), 8u);
+    model.close();
+}
+
+TEST_F(VodTest, MovieTracksKeepSubtitlesOffAndAudioAfterManualOverrideAndRestart)
+{
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.channel_id = "movie";
+    {
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        ptv::PlaybackOsd first(model, request);
+        select_episode_tracks(first);
+        ptv::PlaybackOsd next(model, request);
+        host::set_monotonic_us(1000000);
+        next.set_subtitle_state(episode_subtitles());
+        ASSERT_EQ(next.take_subtitle_selection(), 8u);
+        // The player has not confirmed the selection. Choose Off before the retry.
+        for (auto action :
+             {IPTV_INPUT_OPTIONS, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS, IPTV_INPUT_CROSS})
+            ASSERT_EQ(next.input(action, 1), 1);
+        EXPECT_EQ(next.take_subtitle_selection(), 0u);
+        host::set_monotonic_us(2000000);
+        next.set_subtitle_state(episode_subtitles());
+        EXPECT_FALSE(next.take_subtitle_selection());
+        model.close();
+    }
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlaybackOsd reopened(model, request);
+    auto subs = episode_subtitles();
+    subs.selected = 7;
+    reopened.set_subtitle_state(subs);
+    reopened.set_audio_state(episode_audio());
+    EXPECT_EQ(reopened.take_subtitle_selection(), 0u);
+    EXPECT_EQ(reopened.take_audio_selection(), 102u);
+    model.close();
+}
+
+TEST_F(VodTest, MovieTracksStaySeparateFromSeriesSourcesAndLiveWithTheSameId)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest movie;
+    movie.record_channel_result = false;
+    movie.on_demand = true;
+    movie.source_id = iptv::XtreamSourceId(account);
+    movie.channel_id = "20";
+    ptv::PlaybackOsd first(model, movie);
+    select_episode_tracks(first);
+    const auto unchanged = [&](const ptv::PlayRequest &request)
+    {
+        ptv::PlaybackOsd osd(model, request);
+        osd.set_audio_state(episode_audio());
+        osd.set_subtitle_state(episode_subtitles());
+        EXPECT_FALSE(osd.take_audio_selection());
+        EXPECT_FALSE(osd.take_subtitle_selection());
+    };
+    auto other = movie;
+    other.series_id = movie.channel_id;
+    unchanged(other);
+    ASSERT_TRUE(model.save_vod_track(movie.source_id, other.series_id,
+                                     ptv::VodTrackKind::series_subtitles, {"fr", "French", 1, 1}));
+    other = movie;
+    ++other.source_id;
+    unchanged(other);
+    other = movie;
+    other.on_demand = false;
+    other.record_channel_result = true;
+    unchanged(other);
+    ptv::PlaybackOsd same(model, movie);
+    same.set_subtitle_state(episode_subtitles());
+    EXPECT_EQ(same.take_subtitle_selection(), 8u);
+    model.close();
+}
+
+TEST_F(VodTest, SeriesTracksFollowAutoplayAcrossSeasonsAndReorderedStreams)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.vod().select(ptv::VodKind::episodes, "20");
+    ASSERT_TRUE(settle(model));
+    ASSERT_TRUE(model.play_vod(2));
+    ptv::PlayRequest request;
+    ASSERT_TRUE(model.take_play_request(&request));
+    model.close();
+    ptv::PlaybackOsd first(model, request);
+    select_episode_tracks(first);
+
+    for (unsigned index : {1u, 0u})
+    {
+        ASSERT_TRUE(model.finish_vod(request, 100000000, 100000000, true));
+        ASSERT_TRUE(model.take_play_request(&request));
+        EXPECT_EQ(request.channel_id, model.vod().catalog()[index].id);
+        ptv::PlaybackOsd next(model, request);
+        next.set_audio_state({});
+        next.set_subtitle_state({});
+        EXPECT_FALSE(next.take_audio_selection());
+        EXPECT_FALSE(next.take_subtitle_selection());
+        auto audio = episode_audio();
+        audio.tracks[0].pid = 205;
+        audio.selected_pid = audio.tracks[1].pid;
+        std::snprintf(audio.tracks[0].language, 4, "fre");
+        std::snprintf(audio.languages[1], 32, "fr");
+        audio.tracks[1].audio_type = 3; // French audio description is a different role.
+        audio.pending = 1;
+        next.set_audio_state(audio);
+        EXPECT_FALSE(next.take_audio_selection());
+        audio.pending = 0;
+        next.set_audio_state(audio);
+        EXPECT_EQ(next.take_audio_selection(), 205u);
+        auto subs = episode_subtitles();
+        std::swap(subs.tracks[0], subs.tracks[1]);
+        subs.tracks[0].language = "fr-FR";
+        subs.tracks[0].id = 32;
+        subs.tracks[1].id = 8; // Old ID is now forced.
+        next.set_subtitle_state(subs);
+        EXPECT_EQ(next.take_subtitle_selection(), 32u);
+        next.set_audio_state(audio);
+        next.set_subtitle_state(subs);
+        EXPECT_FALSE(next.take_audio_selection());
+        EXPECT_FALSE(next.take_subtitle_selection());
+    }
+}
+
+TEST_F(VodTest, SeriesTracksFollowTheXtreamAccountAcrossAddressEdits)
+{
+    ptv::Library library;
+    ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+    const auto sources = library.sources();
+    const auto row = std::find_if(sources.begin(), sources.end(),
+                                  [](const auto &source) { return source.id == 3; });
+    ASSERT_NE(row, sources.end());
+    auto source = *row;
+    const auto identity = source.fingerprint;
+    const auto kind = ptv::VodTrackKind::series_subtitles;
+    ASSERT_TRUE(library.save_vod_track(source.id, identity, "20", kind, {"fr", "fr forced", 1, 1}));
+    source.url = "https://moved.example.invalid/sub";
+    ASSERT_TRUE(library.save_source(&source));
+    ASSERT_EQ(source.fingerprint, identity);
+    const auto saved = library.vod_track(source.id, identity, "20", kind);
+    ASSERT_TRUE(saved);
+    EXPECT_EQ(saved->title, "fr forced");
+    source.password = "changed";
+    ASSERT_TRUE(library.save_source(&source));
+    EXPECT_FALSE(library.vod_track(source.id, identity, "20", kind));
+    EXPECT_FALSE(library.vod_track(source.id, source.fingerprint, "20", kind));
+}
+
+TEST_F(VodTest, SeriesTracksSurviveRestartAndMissingTracksWithoutChangingOtherShows)
+{
+    ptv::PlayRequest request;
+    {
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        model.vod().select(ptv::VodKind::episodes, "20");
+        ASSERT_TRUE(settle(model));
+        ASSERT_TRUE(model.play_vod(2));
+        ASSERT_TRUE(model.take_play_request(&request));
+        ptv::PlaybackOsd first(model, request);
+        select_episode_tracks(first);
+        model.close();
+    }
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.vod().select(ptv::VodKind::episodes, "20");
+    ASSERT_TRUE(settle(model));
+    ASSERT_TRUE(model.play_vod(1));
+    ASSERT_TRUE(model.take_play_request(&request));
+    ptv::PlaybackOsd missing(model, request);
+    auto audio = episode_audio();
+    std::snprintf(audio.languages[1], 32, "es");
+    missing.set_audio_state(audio);
+    auto subs = episode_subtitles();
+    subs.tracks[1].hearing_impaired = true;
+    missing.set_subtitle_state(subs);
+    EXPECT_FALSE(missing.take_audio_selection());
+    EXPECT_FALSE(missing.take_subtitle_selection());
+
+    ASSERT_TRUE(model.play_vod(0));
+    ASSERT_TRUE(model.take_play_request(&request));
+    ptv::PlaybackOsd available(model, request);
+    available.set_audio_state(episode_audio());
+    available.set_subtitle_state(episode_subtitles());
+    EXPECT_EQ(available.take_audio_selection(), 102u);
+    EXPECT_EQ(available.take_subtitle_selection(), 8u);
+
+    auto other = request;
+    const auto unchanged = [&]
+    {
+        ptv::PlaybackOsd osd(model, other);
+        osd.set_audio_state(episode_audio());
+        osd.set_subtitle_state(episode_subtitles());
+        EXPECT_FALSE(osd.take_audio_selection());
+        EXPECT_FALSE(osd.take_subtitle_selection());
+    };
+    ++other.source_id;
+    unchanged();
+    other = request;
+    other.series_id = "21";
+    unchanged();
+    other.series_id.clear(); // Movie.
+    unchanged();
+    other = request;
+    other.record_channel_result = true;
+    other.on_demand = false;
+    unchanged();
+    model.close(); // Join the guide worker before destroying the reopened model.
+}
+
+TEST_F(VodTest, SeriesTracksRememberOffIndependentlyAndRespectQualityReopen)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "Drama\nShow"; // Playlist series key.
+    ptv::PlaybackOsd first(model, request);
+    select_episode_tracks(first);
+
+    ptv::PlaybackOsd second(model, request);
+    auto subs = episode_subtitles();
+    subs.selected = 8;
+    second.set_subtitle_state(subs);
+    EXPECT_FALSE(second.take_subtitle_selection()); // Already selected.
+    // No audio tracks yet, so Sound delay is the first row.
+    for (auto action : {IPTV_INPUT_OPTIONS, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS, IPTV_INPUT_UP,
+                        IPTV_INPUT_UP, IPTV_INPUT_CROSS})
+        ASSERT_EQ(second.input(action, 1), 1);
+    EXPECT_EQ(second.take_subtitle_selection(), 0u);
+
+    ptv::PlaybackOsd next(model, request);
+    next.set_audio_state(episode_audio());
+    next.set_subtitle_state(subs);
+    EXPECT_EQ(next.take_audio_selection(), 102u);
+    EXPECT_EQ(next.take_subtitle_selection(), 0u);
+
+    ptv::PlaybackOsd reopened(model, request);
+    ptv::PlaybackResume current;
+    current.audio = episode_audio();
+    current.subtitles = subs;
+    reopened.restore_playback(current);
+    reopened.set_audio_state(episode_audio());
+    reopened.set_subtitle_state(subs);
+    EXPECT_EQ(reopened.take_audio_selection(), 101u);
+    EXPECT_EQ(reopened.take_subtitle_selection(), 8u);
+}
+
+TEST_F(VodTest, SeriesTracksNeverReuseUnlabelledPositionAndStillRememberOff)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    auto audio = episode_audio();
+    audio.languages[1][0] = audio.titles[1][0] = 0;
+    ptv::PlaybackOsd first(model, request);
+    first.set_audio_state(audio);
+    for (auto action : {IPTV_INPUT_OPTIONS, IPTV_INPUT_CROSS, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS})
+        ASSERT_EQ(first.input(action, 1), 1);
+    EXPECT_EQ(first.take_audio_selection(), 102u);
+
+    ptv::PlaybackOsd next(model, request);
+    audio.tracks[1].pid = 222;
+    std::snprintf(audio.languages[1], 32, "deu");
+    next.set_audio_state(audio);
+    EXPECT_FALSE(next.take_audio_selection());
+    std::snprintf(audio.languages[1], 32, "und");
+    next.set_audio_state(audio);
+    EXPECT_FALSE(next.take_audio_selection()); // Same position alone cannot identify a track.
+    audio.selected_pid = 222;
+    next.set_audio_state(audio);
+    for (auto action :
+         {IPTV_INPUT_OPTIONS, IPTV_INPUT_CROSS, IPTV_INPUT_UP, IPTV_INPUT_UP, IPTV_INPUT_CROSS})
+        ASSERT_EQ(next.input(action, 2), 1);
+    EXPECT_EQ(next.take_audio_selection(), 0u);
+    ptv::PlaybackOsd muted(model, request);
+    muted.set_audio_state(episode_audio());
+    EXPECT_EQ(muted.take_audio_selection(), 0u);
+}
+
+TEST_F(VodTest, SeriesTracksMatchNamedMixesAndWaitForLateMetadata)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    ptv::PlaybackOsd first(model, request);
+    select_episode_tracks(first);
+
+    ptv::PlaybackOsd next(model, request);
+    auto audio = episode_audio();
+    audio.selected_pid = 102;
+    std::snprintf(audio.languages[0], 32, "fr");
+    std::snprintf(audio.titles[0], 128, "Stereo");
+    std::snprintf(audio.titles[1], 128, "Surround");
+    next.set_audio_state(audio);
+    EXPECT_FALSE(next.take_audio_selection()); // Two different mixes, neither matches.
+    std::snprintf(audio.titles[0], 128, "FRENCH");
+    next.set_audio_state(audio);
+    EXPECT_EQ(next.take_audio_selection(), 101u);
+
+    std::snprintf(audio.titles[1], 128, "FRENCH");
+    ptv::PlaybackOsd identical(model, request);
+    identical.set_audio_state(audio);
+    EXPECT_EQ(identical.take_audio_selection(), 101u); // First exact match, not the saved slot.
+
+}
+
+TEST_F(VodTest, SeriesTracksRankSimilarAudioTitlesAndPreferExactMatches)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    auto audio = episode_audio();
+    std::snprintf(audio.titles[1], 128, "French 5.1");
+    ptv::PlaybackOsd first(model, request);
+    first.set_audio_state(audio);
+    for (auto action : {IPTV_INPUT_OPTIONS, IPTV_INPUT_CROSS, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS})
+        ASSERT_EQ(first.input(action, 1), 1);
+    ASSERT_EQ(first.take_audio_selection(), 102u);
+
+    std::snprintf(audio.languages[0], 32, "fr");
+    std::snprintf(audio.titles[0], 128, "French 5.0"); // 90%
+    std::snprintf(audio.titles[1], 128, "French 2.0"); // 80%
+    audio.selected_pid = 102;
+    ptv::PlaybackOsd next(model, request);
+    next.set_audio_state(audio);
+    EXPECT_EQ(next.take_audio_selection(), 101u);
+
+    std::snprintf(audio.titles[1], 128, "French 5.1");
+    audio.selected_pid = 101;
+    ptv::PlaybackOsd exact(model, request);
+    exact.set_audio_state(audio);
+    EXPECT_EQ(exact.take_audio_selection(), 102u);
+
+    std::snprintf(audio.titles[1], 128, "French 5.2");
+    audio.selected_pid = 102;
+    ptv::PlaybackOsd tied(model, request);
+    tied.set_audio_state(audio);
+    EXPECT_EQ(tied.take_audio_selection(), 101u); // First of two 90% matches.
+    audio.selected_pid = 101;
+    std::snprintf(audio.languages[0], 32, "eng");
+    std::snprintf(audio.titles[0], 128, "French 5.1");
+    audio.tracks[1].audio_type = 3;
+    ptv::PlaybackOsd incompatible(model, request);
+    incompatible.set_audio_state(audio);
+    EXPECT_FALSE(incompatible.take_audio_selection());
+}
+
+TEST_F(VodTest, SeriesTracksUseInclusiveSimilarityThresholdForSubtitlesWithoutLanguage)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    iptv::SubtitleState subs;
+    subs.tracks = {{7, iptv::SubtitleCodec::text, "", "Français A"}};
+    ptv::PlaybackOsd first(model, request);
+    first.set_subtitle_state(subs);
+    for (auto action :
+         {IPTV_INPUT_OPTIONS, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS})
+        ASSERT_EQ(first.input(action, 1), 1);
+    ASSERT_EQ(first.take_subtitle_selection(), 7u);
+
+    subs.tracks = {{8, iptv::SubtitleCodec::text, "", "Français A", true, false},
+                   {9, iptv::SubtitleCodec::text, "", "Autre nom"}};
+    ptv::PlaybackOsd next(model, request);
+    next.set_subtitle_state(subs);
+    EXPECT_FALSE(next.take_subtitle_selection()); // Below threshold or forced.
+    subs.tracks[1].title = "FRANCAIS B";          // Two edits in ten Unicode characters.
+    next.set_subtitle_state(subs);
+    EXPECT_EQ(next.take_subtitle_selection(), 9u);
+    next.set_subtitle_state(subs);
+    EXPECT_FALSE(next.take_subtitle_selection());
+}
+
+TEST_F(VodTest, SeriesTracksPreferExactAudioTitleBeforeLanguageAndKeepFuzzyFallback)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    ptv::PlaybackOsd first(model, request);
+    select_episode_tracks(first);
+
+    auto audio = episode_audio();
+    audio.tracks[0].language[0] = 0;
+    std::snprintf(audio.titles[0], 128, "French");
+    std::snprintf(audio.titles[1], 128, "Stereo");
+    audio.selected_pid = 102;
+    ptv::PlaybackOsd unique(model, request);
+    unique.set_audio_state(audio);
+    EXPECT_EQ(unique.take_audio_selection(), 101u); // Exact title wins even without a language tag.
+
+    std::snprintf(audio.titles[0], 128, "French 5.1");
+    audio.selected_pid = 101;
+    ptv::PlaybackOsd language(model, request);
+    language.set_audio_state(audio);
+    EXPECT_EQ(language.take_audio_selection(), 102u); // Language still beats a fuzzy title.
+
+    // Neither track has a language. "French" vs "French 5.1" is exactly 60%.
+    audio.languages[1][0] = 0;
+    std::snprintf(audio.titles[0], 128, "French 5.10");
+    audio.selected_pid = 102;
+    ptv::PlaybackOsd fallback(model, request);
+    fallback.set_audio_state(audio);
+    EXPECT_FALSE(fallback.take_audio_selection()); // 6/11 is below the cutoff.
+    std::snprintf(audio.titles[0], 128, "French 5.1");
+    fallback.set_audio_state(audio);
+    EXPECT_EQ(fallback.take_audio_selection(), 101u);
+
+    auto subs = episode_subtitles();
+    subs.tracks[1].language.clear();
+    subs.tracks[1].title = "French 5.1";
+    fallback.set_subtitle_state(subs);
+    EXPECT_EQ(fallback.take_subtitle_selection(), 8u); // Forced exact title is incompatible.
+    subs.tracks[0].forced = false;
+    subs.tracks[0].language.clear();
+    subs.tracks[0].title = "French 2.0";
+    ptv::PlaybackOsd ambiguous(model, request);
+    ambiguous.set_subtitle_state(subs);
+    EXPECT_EQ(ambiguous.take_subtitle_selection(), 7u); // First of two 60% matches.
+}
+
+TEST_F(VodTest, SeriesTracksPreferExactSubtitleTitleThenLanguageWithinExactMatches)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    ASSERT_TRUE(model.save_vod_track(request.source_id, request.series_id,
+                                     ptv::VodTrackKind::series_subtitles,
+                                     {"fr-fr", "fr forced", 1, 1}));
+    iptv::SubtitleState subs;
+    subs.tracks = {{5, iptv::SubtitleCodec::text, "fr-FR", "VFF Forced", true},
+                   {6, iptv::SubtitleCodec::text, "eng", "FR Forced", true},
+                   {7, iptv::SubtitleCodec::text, "fr-FR", "FR Forced", true, true},
+                   {8, iptv::SubtitleCodec::text, "und", "  FR FORCED  ", true}};
+    ptv::PlaybackOsd next(model, request);
+    next.set_subtitle_state(subs);
+    EXPECT_EQ(next.take_subtitle_selection(), 8u);
+    subs.tracks.push_back({9, iptv::SubtitleCodec::text, "fre", "FR Forced", true});
+    next.set_subtitle_state(subs);
+    EXPECT_EQ(next.take_subtitle_selection(), 9u);
+    subs.tracks.push_back({10, iptv::SubtitleCodec::text, "fr-FR", "FR Forced", true});
+    next.set_subtitle_state(subs);
+    EXPECT_EQ(next.take_subtitle_selection(), 10u);
+}
+
+TEST_F(VodTest, SeriesTracksMatchFrForcedToVffForcedWithInconsistentFlags)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    for (bool saved_flag : {false, true})
+    {
+        // Use the raw profile fields stored by older versions for S01E01.
+        ASSERT_TRUE(model.save_vod_track(request.source_id, request.series_id,
+                                         ptv::VodTrackKind::series_subtitles,
+                                         {"fr", "fr forced", saved_flag ? 1u : 0u, 1}));
+        for (bool current_flag : {false, true})
+        {
+            SCOPED_TRACE(testing::Message() << saved_flag << " -> " << current_flag);
+            ptv::PlaybackOsd next(model, request);
+            iptv::SubtitleState subs;
+            subs.tracks = {{7, iptv::SubtitleCodec::text, "fre", "VFF Full"},
+                           {31, iptv::SubtitleCodec::text, "fre", "VFF Forced", current_flag}};
+            next.set_subtitle_state(subs);
+            EXPECT_EQ(next.take_subtitle_selection(), 31u);
+        }
+    }
+}
+
+TEST_F(VodTest, SeriesTracksDoNotSubstituteFullOrIncompatibleSubtitlesForFrForced)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    ASSERT_TRUE(model.save_vod_track(request.source_id, request.series_id,
+                                     ptv::VodTrackKind::series_subtitles,
+                                     {"fr", "fr forced", 0, 1}));
+    ptv::PlaybackOsd next(model, request);
+    iptv::SubtitleState subs;
+    subs.tracks = {{7, iptv::SubtitleCodec::text, "fre", "VFF Full"},
+                   {8, iptv::SubtitleCodec::text, "eng", "FR Forced", true},
+                   {9, iptv::SubtitleCodec::text, "fre", "FR Forced", true, true},
+                   {11, iptv::SubtitleCodec::text, "fre", "FR Non-Forced"},
+                   {12, iptv::SubtitleCodec::text, "fre", "FR Unforced"}};
+    next.set_subtitle_state(subs);
+    EXPECT_FALSE(next.take_subtitle_selection());
+    subs.tracks.push_back({10, iptv::SubtitleCodec::text, "fre", "VFF Forced", true});
+    next.set_subtitle_state(subs);
+    EXPECT_EQ(next.take_subtitle_selection(), 10u);
+
+    ASSERT_TRUE(model.save_vod_track(request.source_id, request.series_id,
+                                     ptv::VodTrackKind::series_subtitles, {"fr", "fr full", 0, 1}));
+    ptv::PlaybackOsd full(model, request);
+    subs.tracks = {{31, iptv::SubtitleCodec::text, "fre", "VFF Forced"}};
+    full.set_subtitle_state(subs);
+    EXPECT_FALSE(full.take_subtitle_selection());
+}
+
+TEST_F(VodTest, SeriesTracksBreakForcedSubtitleTiesByEpisodeOrder)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    request.channel_id = "S01E01";
+    ptv::PlaybackOsd first(model, request);
+    iptv::SubtitleState subs;
+    subs.tracks = {{7, iptv::SubtitleCodec::text, "fre", "FR Forced"}};
+    first.set_subtitle_state(subs);
+    for (auto action :
+         {IPTV_INPUT_OPTIONS, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS})
+        ASSERT_EQ(first.input(action, 1), 1);
+    ASSERT_EQ(first.take_subtitle_selection(), 7u);
+
+    request.channel_id = "S05E01";
+    subs.tracks = {{7, iptv::SubtitleCodec::text, "fre", "VFQ Forced"},
+                   {8, iptv::SubtitleCodec::text, "fre", "VFF"},
+                   {9, iptv::SubtitleCodec::text, "fre", "VFF SDH"},
+                   {10, iptv::SubtitleCodec::text, "fre", "VFQ"},
+                   {31, iptv::SubtitleCodec::text, "fre", "VFF Forced"}};
+    for (bool flagged : {false, true})
+    {
+        subs.tracks.front().forced = subs.tracks.back().forced = flagged;
+        ptv::PlaybackOsd next(model, request);
+        next.set_subtitle_state(subs);
+        EXPECT_EQ(next.take_subtitle_selection(), subs.tracks.front().id);
+        std::swap(subs.tracks.front(), subs.tracks.back());
+    }
+    // A later exact or higher-scoring title still wins.
+    ptv::PlaybackOsd exact(model, request);
+    subs.tracks.push_back({33, iptv::SubtitleCodec::text, "fre", "FR Forced", true});
+    exact.set_subtitle_state(subs);
+    EXPECT_EQ(exact.take_subtitle_selection(), 33u);
+    ptv::PlaybackOsd closer(model, request);
+    subs.tracks.back().title = "FR-Forced";
+    closer.set_subtitle_state(subs);
+    EXPECT_EQ(closer.take_subtitle_selection(), 33u);
+    subs.tracks.pop_back();
+    ASSERT_TRUE(model.save_vod_track(request.source_id, request.series_id,
+                                     ptv::VodTrackKind::series_subtitles,
+                                     {"fr", "vfq forced", 1, 1}));
+    ptv::PlaybackOsd quebec(model, request);
+    quebec.set_subtitle_state(subs);
+    EXPECT_EQ(quebec.take_subtitle_selection(), 7u);
+}
+
+TEST_F(VodTest, SeriesTracksPickFirstCompatibleExactMatchInMenuOrder)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    ASSERT_TRUE(model.save_vod_track(request.source_id, request.series_id,
+                                     ptv::VodTrackKind::series_subtitles,
+                                     {"ja", "dialogue", 0, 3}));
+    iptv::SubtitleState subs;
+    subs.tracks = {{19, iptv::SubtitleCodec::text, "eng", "Dialogue"},
+                   {27, iptv::SubtitleCodec::text, "jpn", "Dialogue"},
+                   {11, iptv::SubtitleCodec::text, "ja", "Dialogue"},
+                   {3, iptv::SubtitleCodec::text, "ja", "Dialogue"}};
+    ptv::PlaybackOsd next(model, request);
+    next.set_subtitle_state(subs);
+    EXPECT_EQ(next.take_subtitle_selection(), 27u);
+    std::swap(subs.tracks[1], subs.tracks[3]);
+    next.set_subtitle_state(subs);
+    EXPECT_EQ(next.take_subtitle_selection(), 3u);
+    // A title below 60% or in another language remains ineligible.
+    subs.tracks[1].title = "Mix";
+    subs.tracks[2].title = "Other";
+    subs.tracks[3].title = "Third";
+    ptv::PlaybackOsd unmatched(model, request);
+    unmatched.set_subtitle_state(subs);
+    EXPECT_FALSE(unmatched.take_subtitle_selection());
+}
+
+TEST_F(VodTest, SeriesTracksSkipWeakerTitlesBeforeTiedBestSubtitles)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    ASSERT_TRUE(model.save_vod_track(request.source_id, request.series_id,
+                                     ptv::VodTrackKind::series_subtitles,
+                                     {"en", "english 5.1", 0, 3}));
+    iptv::SubtitleState subs;
+    subs.tracks = {{1, iptv::SubtitleCodec::text, "eng", "English 2.0"},
+                   {35, iptv::SubtitleCodec::text, "eng", "English 5.2"},
+                   {12, iptv::SubtitleCodec::text, "eng", "English 5.0"}};
+    ptv::PlaybackOsd next(model, request);
+    next.set_subtitle_state(subs);
+    EXPECT_EQ(next.take_subtitle_selection(), 35u);
+}
+
+TEST_F(VodTest, SeriesTracksBreakLanguageTiesWithoutASavedTitle)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    ASSERT_TRUE(model.save_vod_track(request.source_id, request.series_id,
+                                     ptv::VodTrackKind::series_audio, {"de", "", 0, 2}));
+    auto audio = episode_audio();
+    std::snprintf(audio.languages[0], 32, "deu");
+    std::snprintf(audio.languages[1], 32, "de");
+    audio.selected_pid = 102;
+    ptv::PlaybackOsd ordered(model, request);
+    ordered.set_audio_state(audio);
+    EXPECT_EQ(ordered.take_audio_selection(), 101u);
+}
+
+TEST_F(VodTest, SeriesTracksRetryUnconfirmedFrenchForcedSelectionAndStopAfterConfirmation)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    auto subs = episode_subtitles();
+    subs.tracks[0].title = "French Forced";
+    ptv::PlaybackOsd first(model, request);
+    first.set_subtitle_state(subs);
+    for (auto action : {IPTV_INPUT_OPTIONS, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS, IPTV_INPUT_DOWN,
+                        IPTV_INPUT_CROSS})
+        ASSERT_EQ(first.input(action, 1), 1);
+    ASSERT_EQ(first.take_subtitle_selection(), 7u);
+
+    host::set_monotonic_us(1000000);
+    ptv::PlaybackOsd next(model, request);
+    subs.tracks[0].id = 32;
+    next.set_subtitle_state(subs);
+    ASSERT_EQ(next.take_subtitle_selection(), 32u);
+    // The player still shows Off even though the track remains listed.
+    host::set_monotonic_us(1499999);
+    next.set_subtitle_state(subs);
+    EXPECT_FALSE(next.take_subtitle_selection());
+    host::set_monotonic_us(1500000);
+    next.set_subtitle_state(subs);
+    EXPECT_EQ(next.take_subtitle_selection(), 32u);
+    subs.selected = 32;
+    next.set_subtitle_state(subs);
+    host::set_monotonic_us(3000000);
+    next.set_subtitle_state(subs);
+    EXPECT_FALSE(next.take_subtitle_selection());
+
+    // A stream reopen can replace the whole list after a successful selection.
+    next.set_subtitle_state({});
+    subs.tracks[0].id = 42;
+    subs.selected = 0;
+    next.set_subtitle_state(subs);
+    EXPECT_EQ(next.take_subtitle_selection(), 42u);
+    // Explicitly choosing Off must cancel even an unconfirmed retry.
+    for (auto action : {IPTV_INPUT_OPTIONS, IPTV_INPUT_DOWN, IPTV_INPUT_CROSS, IPTV_INPUT_CROSS})
+        ASSERT_EQ(next.input(action, 2), 1);
+    EXPECT_EQ(next.take_subtitle_selection(), 0u);
+    host::set_monotonic_us(4000000);
+    next.set_subtitle_state(subs);
+    EXPECT_FALSE(next.take_subtitle_selection());
+    next.set_subtitle_state({});
+    next.set_subtitle_state(subs);
+    EXPECT_FALSE(next.take_subtitle_selection());
+}
+
+TEST_F(VodTest, SeriesTracksBoundSubtitleRetriesWhenDecoderCannotOpen)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    request.source_id = iptv::XtreamSourceId(account);
+    request.series_id = "20";
+    ptv::PlaybackOsd first(model, request);
+    select_episode_tracks(first);
+    auto subs = episode_subtitles();
+    ptv::PlaybackOsd next(model, request);
+    for (unsigned attempt = 1; attempt <= 4; ++attempt)
+    {
+        host::set_monotonic_us(attempt * 1000000);
+        next.set_subtitle_state(subs);
+        if (attempt <= 3)
+            EXPECT_EQ(next.take_subtitle_selection(), 8u);
+        else
+            EXPECT_FALSE(next.take_subtitle_selection());
+        subs.selected = 8;
+        subs.error = iptv::SubtitleError::unavailable;
+    }
+}
+
 TEST_F(VodTest, ContinueAtTheTopOfAShowOpensTheEpisodeAndTimeWatchedLast)
 {
     ptv::Model model(dir);
@@ -1252,6 +2171,98 @@ TEST_F(VodTest, FilmControlsClampSkipsPauseAndSelectChapters)
     controls.set_media_state(state);
     EXPECT_EQ(controls.input(IPTV_INPUT_RIGHT, 10), 0);
     EXPECT_FALSE(controls.take_media_seek());
+    model.close();
+}
+
+TEST_F(VodTest, R2SpeedRequiresDeepTravelAndReleaseBeforeRepeating)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    ptv::PlaybackOsd controls(model, request);
+    iptv_player_media_state_t state{};
+    state.available = state.seekable = 1;
+    state.duration_us = 60000000;
+    controls.set_media_state(state);
+
+    bool armed = false;
+    std::uint64_t now = 0;
+    const auto sample = [&](unsigned travel)
+    {
+        if (iptv_input_r2_speed_press(&armed, travel))
+        {
+            EXPECT_EQ(controls.input(IPTV_INPUT_PAD_R2_DEEP, ++now), 1);
+        }
+        return controls.take_media_speed();
+    };
+    EXPECT_FALSE(sample(0));
+    EXPECT_EQ(controls.input(IPTV_INPUT_PAD_R2, ++now), 1);
+    EXPECT_FALSE(controls.take_media_speed());
+    for (unsigned travel = 1; travel < 230; ++travel)
+        EXPECT_FALSE(sample(travel)) << travel;
+    EXPECT_EQ(sample(230), 125u); // First 8-bit value at or above 90%.
+    for (unsigned travel : {255u, 229u, 230u, 65u, 255u})
+        EXPECT_FALSE(sample(travel));
+    // The player reopens at the new speed while the trigger may still be down.
+    armed = false;
+    EXPECT_EQ(controls.input(IPTV_INPUT_PAD_R2, ++now), 1);
+    EXPECT_FALSE(sample(255));
+    EXPECT_FALSE(sample(64));
+    EXPECT_EQ(sample(255), 150u);
+    EXPECT_FALSE(sample(255));
+    model.close();
+}
+
+TEST_F(VodTest, R2KeepsDigitalAudioDelayAndRemoteSpeed)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    ptv::PlaybackOsd controls(model, request);
+    iptv_player_media_state_t state{};
+    state.available = state.seekable = 1;
+    state.duration_us = 60000000;
+    controls.set_media_state(state);
+    EXPECT_EQ(controls.input(IPTV_INPUT_OPTIONS, 1), 1);
+    EXPECT_EQ(controls.input(IPTV_INPUT_PAD_R2, 2), 1);
+    EXPECT_EQ(controls.take_audio_delay(), 50);
+    EXPECT_EQ(controls.input(IPTV_INPUT_PAD_R2_DEEP, 3), 1);
+    EXPECT_FALSE(controls.take_audio_delay());
+    EXPECT_FALSE(controls.take_media_speed());
+    EXPECT_EQ(controls.input(IPTV_INPUT_CIRCLE, 4), 1);
+    EXPECT_EQ(controls.input(IPTV_INPUT_GO_LIVE, 5), 1);
+    EXPECT_EQ(controls.take_media_speed(), 125u);
+    state.seekable = 0;
+    controls.set_media_state(state);
+    controls.input(IPTV_INPUT_PAD_R2_DEEP, 6);
+    EXPECT_FALSE(controls.take_media_speed());
+    model.close();
+}
+
+TEST_F(VodTest, R2KeepsDigitalLiveAndCatchUpControls)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlaybackOsd live(model, {});
+    EXPECT_EQ(live.input(IPTV_INPUT_PAD_R2, 1), 0); // Back to live belongs to the player.
+    EXPECT_EQ(live.input(IPTV_INPUT_PAD_R2_DEEP, 2), 1);
+    EXPECT_FALSE(live.take_media_speed());
+
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    ptv::PlaybackOsd replay(model, request);
+    iptv_player_media_state_t state{};
+    state.available = state.seekable = 1;
+    state.duration_us = 60000000;
+    replay.set_media_state(state);
+    EXPECT_EQ(replay.input(IPTV_INPUT_PAD_R2, 3), 1);
+    EXPECT_EQ(replay.take_media_speed(), 125u);
+    EXPECT_EQ(replay.input(IPTV_INPUT_PAD_R2_DEEP, 4), 1);
+    EXPECT_FALSE(replay.take_media_speed());
     model.close();
 }
 
@@ -1875,6 +2886,14 @@ TEST_F(VodTest, HomeMovieUsesMatchingLoadedUrlWithoutAnotherDownload)
         R"([{"stream_id":10,"name":"Alpha movie","container_extension":"mp4","category_id":3}])");
     model.vod().select(ptv::VodKind::movies, {}, true);
     ASSERT_TRUE(settle(model));
+    // A background guide request may start when the movie list finishes loading.
+    // Wait for it before counting requests made by play_home.
+    for (int i = 0; i < 500 && model.guide_refreshing(); ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_FALSE(model.guide_refreshing());
     const auto downloads = host::fetch_count();
     ASSERT_TRUE(model.play_home(id, true));
     ASSERT_TRUE(model.take_play_request(&request));
