@@ -81,6 +81,26 @@ class Clock
 };
 void set_clock(Clock *clock);
 
+// Holds the next worker of this name at a point until release_workers(). transfer ignores
+// cancellation; silent ends when its owner's request is aborted (or after 5 s, too late);
+// network_end is with the transfer done and the network not yet left; network_left is just off
+// it, before the save; saving is past stopping as well, before anything is written.
+enum class HoldAt
+{
+    start,
+    transfer,
+    silent,
+    network_end,
+    network_left,
+    saving,
+};
+void hold_worker(const std::string &name, HoldAt at);
+bool worker_held();
+void release_workers();
+unsigned cancels(); // calls of network_cancel()
+// The most workers between network_init() and network_shutdown() at once since reset().
+unsigned most_networks();
+
 // The stand-in update. offer_update: what the next update_take() answers,
 // once. set_update_progress: what update_poll() answers from now on.
 // refuse_update: update_begin() (or update_apply()) says no.

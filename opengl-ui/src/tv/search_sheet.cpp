@@ -406,7 +406,7 @@ void SearchSheet::update(float dt)
         zone_ = Zone::field;
 
     const bool open = sheet_.is_open();
-    if (open && !model.searching() && !model.refreshing())
+    if (open && !model.searching() && !model.refresh_running())
         shared_.model.begin_search();
     if (!open && model.searching())
         shared_.model.end_search();
@@ -624,10 +624,7 @@ void SearchSheet::draw_results(ui::Canvas &canvas) const
                  kMargin + 174, y + 61, 19, theme.text_muted);
     }
     if (results_.empty())
-        ui::paragraph(canvas.list, canvas.fonts.regular,
-                      results_query_.empty()
-                          ? tr("Enter a title or channel name to search everything.")
-                          : tr("No matches in the available lists."),
+        ui::paragraph(canvas.list, canvas.fonts.regular, shared_.model.search_empty_text(),
                       kMargin + 24, 300, 27, 900, 38, theme.text, 3);
     ui::paragraph(canvas.list, canvas.fonts.regular, shared_.model.search_status(), kMargin + 24,
                   850, 18, 900, 26, theme.text_muted, 3);

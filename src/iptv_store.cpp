@@ -6,6 +6,7 @@
 
 #include <sqlite3.h>
 
+#include <chrono>
 #include <climits>
 #include <cstdio>
 #include <ctime>
@@ -49,6 +50,11 @@ StoreStatus MapSqlite(int result)
     }
 }
 
+bool Cancelled(const StoreLimits &limits)
+{
+    return StoreWatch{limits.control}.cancelled();
+}
+
 std::size_t FileSize(const std::string &path)
 {
     std::FILE *file = std::fopen(path.c_str(), "rb");
@@ -62,6 +68,27 @@ std::size_t FileSize(const std::string &path)
     const long end = std::ftell(file);
     std::fclose(file);
     return end < 0 ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(end);
+}
+
+bool Exists(const std::string &path)
+{
+    return FileSize(path) != std::numeric_limits<std::size_t>::max();
+}
+
+std::string JournalOf(const std::string &path)
+{
+    return path + "-journal";
+}
+
+// With no file at `path`, a journal still there belongs to the backup, or to nothing.
+bool SettleJournal(const std::string &path, const std::string &backup)
+{
+    const std::string journal = JournalOf(path);
+    if (!Exists(journal))
+        return true;
+    if (Exists(backup) && !Exists(JournalOf(backup)))
+        return std::rename(journal.c_str(), JournalOf(backup).c_str()) == 0;
+    return std::remove(journal.c_str()) == 0;
 }
 
 bool Execute(sqlite3 *database, const char *sql)
@@ -251,7 +278,7 @@ bool InsertCatalog(sqlite3 *database, const Catalog &catalog, const StoreLimits 
     for (std::size_t index = 0; ok && index < count; ++index)
     {
         const ChannelView channel = catalog[index];
-        if (!ValidChannel(channel, limits))
+        if (Cancelled(limits) || !ValidChannel(channel, limits))
         {
             ok = false;
             break;
@@ -336,10 +363,26 @@ StoreStatus FailureOf(int sqlite_result)
                : MapSqlite(sqlite_result);
 }
 
+// Milliseconds since the last call.
+class StageClock
+{
+  public:
+    unsigned Lap()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_);
+        last_ = now;
+        return static_cast<unsigned>(spent.count());
+    }
+
+  private:
+    std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
+};
+
 } // namespace
 
 StoreStatus SaveCatalog(const std::string &path, const Catalog &catalog, const StoreLimits &limits,
-                        StoreReport *report)
+                        StoreReport *report, const StoreExtra &extra)
 {
     SetReport(report, StoreStatus::invalid_argument, 0, 0);
     if (path.empty() || (!limits.allow_empty && catalog.empty()) ||
@@ -364,18 +407,35 @@ StoreStatus SaveCatalog(const std::string &path, const Catalog &catalog, const S
         SetReport(report, status, 0, 0);
         return status;
     }
-    sqlite3_busy_timeout(database, 2000);
-    const bool ok = CreateSchema(database) && Execute(database, "BEGIN IMMEDIATE") &&
-                    InsertCatalog(database, catalog, limits) && Execute(database, "COMMIT") &&
-                    QuickCheck(database);
+    const StoreWatch watch{limits.control};
+    watch.attach(database);
+    StoreReport times;
+    StageClock clock;
+    // Larger pages take an eighth of the file calls; with its journal in memory, FULL costs
+    // one sync, at the commit.
+    bool ok = (!extra.write || Execute(database, "PRAGMA page_size=32768")) &&
+              CreateSchema(database) &&
+              (!extra.write || Execute(database, "PRAGMA synchronous=FULL")) &&
+              Execute(database, "BEGIN IMMEDIATE") && InsertCatalog(database, catalog, limits);
+    times.rows_ms = clock.Lap();
+    ok = ok && !Cancelled(limits) && (!extra.write || extra.write(database, extra.context));
+    times.extra_ms = clock.Lap();
+    ok = ok && !Cancelled(limits) && Execute(database, "COMMIT");
+    times.commit_ms = clock.Lap();
+    ok = ok && !Cancelled(limits) && QuickCheck(database);
+    times.check_ms = clock.Lap();
     result = ok ? SQLITE_OK : sqlite3_errcode(database);
+    sqlite3_progress_handler(database, 0, nullptr, nullptr);
     if (!ok)
         Execute(database, "ROLLBACK");
     sqlite3_close_v2(database);
+    ok = ok && !Cancelled(limits);
     if (!ok)
     {
         std::remove(staging.c_str());
-        const StoreStatus status = FailureOf(result);
+        const StoreStatus status = Cancelled(limits) ? StoreStatus::cancelled : FailureOf(result);
+        if (report)
+            *report = times;
         SetReport(report, status, 0, 0);
         return status;
     }
@@ -388,18 +448,42 @@ StoreStatus SaveCatalog(const std::string &path, const Catalog &catalog, const S
         return StoreStatus::too_large;
     }
 
-    std::remove(backup.c_str());
-    const bool had_primary = std::rename(path.c_str(), backup.c_str()) == 0;
-    if (std::rename(staging.c_str(), path.c_str()) != 0)
+    if (extra.before_swap && !extra.before_swap(extra.context))
     {
-        if (had_primary)
+        std::remove(staging.c_str());
+        if (report)
+            *report = times;
+        SetReport(report, StoreStatus::cancelled, 0, 0);
+        return StoreStatus::cancelled;
+    }
+    clock.Lap(); // the wait for its turn is no part of the swap
+    // A crash may fall between any two steps: a journal always lies beside its own file, or
+    // beside no file while its own is the backup (see LoadCatalog).
+    const std::string backup_journal = JournalOf(backup);
+    const bool had_primary = Exists(path);
+    if (had_primary)
+    {
+        std::remove(backup.c_str());
+        std::remove(backup_journal.c_str());
+    }
+    const bool cleared = !had_primary || std::rename(path.c_str(), backup.c_str()) == 0;
+    if (!cleared || !SettleJournal(path, backup) || std::rename(staging.c_str(), path.c_str()) != 0)
+    {
+        if (had_primary && cleared)
+        {
+            if (Exists(backup_journal))
+                std::rename(backup_journal.c_str(), JournalOf(path).c_str());
             std::rename(backup.c_str(), path.c_str());
+        }
         std::remove(staging.c_str());
         SetReport(report, StoreStatus::io_error, 0, 0);
         return StoreStatus::io_error;
     }
-    if (had_primary)
-        std::remove(backup.c_str());
+    std::remove(backup.c_str());
+    std::remove(backup_journal.c_str());
+    times.swap_ms = clock.Lap();
+    if (report)
+        *report = times;
     SetReport(report, StoreStatus::ok, catalog.size(), bytes);
     return StoreStatus::ok;
 }
@@ -458,12 +542,47 @@ bool LoadAlternates(sqlite3 *database, int version, bool urls, const StoreLimits
 
 } // namespace
 
+void StoreWatch::attach(sqlite3 *database) const
+{
+    void *self = const_cast<StoreWatch *>(this);
+    sqlite3_busy_handler(
+        database,
+        [](void *context, int tries)
+        {
+            const auto &watch = *static_cast<const StoreWatch *>(context);
+            if (watch.cancelled() || tries >= watch.busy_ms / 10)
+                return 0;
+            sqlite3_sleep(10);
+            return 1;
+        },
+        self);
+    if (control)
+        sqlite3_progress_handler(
+            database, 1000, [](void *context)
+            { return static_cast<const StoreWatch *>(context)->cancelled() ? 1 : 0; }, self);
+}
+
+void RecoverCatalog(const std::string &path, const StoreControl *control)
+{
+    if (!Exists(JournalOf(path)) || !Exists(path))
+        return;
+    sqlite3 *database = nullptr;
+    if (sqlite3_open_v2(path.c_str(), &database, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK)
+    {
+        const StoreWatch watch{control, 250};
+        watch.attach(database);
+        Execute(database, "SELECT count(*) FROM sqlite_master"); // the first read rolls back
+    }
+    sqlite3_close_v2(database);
+}
+
 static StoreStatus LoadCatalogFile(const std::string &path, Catalog *catalog,
                                    const StoreLimits &limits, StoreReport *report)
 {
     SetReport(report, StoreStatus::invalid_argument, 0, 0);
     if (path.empty() || !catalog)
         return StoreStatus::invalid_argument;
+    RecoverCatalog(path, limits.control);
     const std::size_t bytes = FileSize(path);
     if (bytes == std::numeric_limits<std::size_t>::max())
     {
@@ -488,7 +607,8 @@ static StoreStatus LoadCatalogFile(const std::string &path, Catalog *catalog,
         SetReport(report, status, 0, bytes);
         return status;
     }
-    sqlite3_busy_timeout(database, 2000);
+    const StoreWatch watch{limits.control};
+    watch.attach(database);
 
     sqlite3_stmt *statement = nullptr;
     bool ok = Prepare(database, "PRAGMA user_version", &statement) &&
@@ -549,7 +669,8 @@ static StoreStatus LoadCatalogFile(const std::string &path, Catalog *catalog,
         std::string(version >= 5 ? ",adult" : "") + std::string(version >= 6 ? ",media_kind" : "") +
         std::string(version >= 7 ? ",channel_number" : "") + " FROM channels ORDER BY position";
     ok = ok && Prepare(database, query.c_str(), &statement);
-    while (ok && sqlite3_step(statement) == SQLITE_ROW)
+    bool ended = false;
+    while (ok && !(ended = Cancelled(limits)) && sqlite3_step(statement) == SQLITE_ROW)
     {
         ChannelView channel;
         channel.id = ColumnText(statement, 0);
@@ -614,6 +735,12 @@ static StoreStatus LoadCatalogFile(const std::string &path, Catalog *catalog,
     result = ok ? SQLITE_OK : sqlite3_errcode(database);
     sqlite3_close_v2(database);
 
+    // Asked again: a step ended early can look like the end of a table.
+    if (ended || result == SQLITE_INTERRUPT || Cancelled(limits))
+    {
+        SetReport(report, StoreStatus::cancelled, 0, bytes);
+        return StoreStatus::cancelled;
+    }
     if (!ok)
     {
         const StoreStatus status = result == SQLITE_OK ? StoreStatus::corrupt : MapSqlite(result);
@@ -627,16 +754,29 @@ static StoreStatus LoadCatalogFile(const std::string &path, Catalog *catalog,
     return StoreStatus::ok;
 }
 
+// A crash left the backup as the last whole list: it takes the file's place.
+static void PromoteBackup(const std::string &path)
+{
+    std::remove(JournalOf(path).c_str()); // before its file: alone it would pass for the backup's
+    std::remove(path.c_str());
+    (void)std::rename((path + ".bak").c_str(), path.c_str());
+}
+
 StoreStatus LoadCatalog(const std::string &path, Catalog *catalog, const StoreLimits &limits,
                         StoreReport *report)
 {
     const StoreStatus primary = LoadCatalogFile(path, catalog, limits, report);
     if (primary == StoreStatus::ok || path.empty() || !catalog)
         return primary;
+    // However far it came, the backup takes no saved list's place.
+    if (primary == StoreStatus::cancelled || Cancelled(limits))
+        return StoreStatus::cancelled;
 
     Catalog recovered;
     StoreReport recovered_report;
     const std::string backup = path + ".bak";
+    if (primary == StoreStatus::not_found && !SettleJournal(path, backup))
+        return primary;
     if (LoadCatalogFile(backup, &recovered, limits, &recovered_report) != StoreStatus::ok)
     {
         return primary;
@@ -645,18 +785,19 @@ StoreStatus LoadCatalog(const std::string &path, Catalog *catalog, const StoreLi
     *catalog = std::move(recovered);
     if (report)
         *report = recovered_report;
-    std::remove(path.c_str());
-    (void)std::rename(backup.c_str(), path.c_str());
+    PromoteBackup(path);
     return StoreStatus::ok;
 }
 
-StoreStatus InspectCatalog(const std::string &path, StoreReport *report, std::uint64_t *source_id)
+static StoreStatus InspectCatalogFile(const std::string &path, StoreReport *report,
+                                      std::uint64_t *source_id)
 {
     SetReport(report, StoreStatus::invalid_argument, 0, 0);
     if (source_id)
         *source_id = 0;
     if (path.empty())
         return StoreStatus::invalid_argument;
+    RecoverCatalog(path);
     const std::size_t bytes = FileSize(path);
     if (bytes == std::numeric_limits<std::size_t>::max())
     {
@@ -714,6 +855,25 @@ StoreStatus InspectCatalog(const std::string &path, StoreReport *report, std::ui
     SetReport(report, StoreStatus::ok, count, bytes, saved_unix);
     if (report)
         report->catalog_version = static_cast<unsigned>(version);
+    if (source_id)
+        *source_id = source;
+    return StoreStatus::ok;
+}
+
+StoreStatus InspectCatalog(const std::string &path, StoreReport *report, std::uint64_t *source_id)
+{
+    const StoreStatus primary = InspectCatalogFile(path, report, source_id);
+    const std::string backup = path + ".bak";
+    if (primary == StoreStatus::ok || path.empty() || !Exists(backup) ||
+        (primary == StoreStatus::not_found && !SettleJournal(path, backup)))
+        return primary;
+    StoreReport recovered;
+    std::uint64_t source = 0;
+    if (InspectCatalogFile(backup, &recovered, &source) != StoreStatus::ok)
+        return primary;
+    PromoteBackup(path);
+    if (report)
+        *report = recovered;
     if (source_id)
         *source_id = source;
     return StoreStatus::ok;

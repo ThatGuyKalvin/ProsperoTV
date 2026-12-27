@@ -13,7 +13,7 @@ namespace ptv
 bool Model::set_guide_timing(std::int64_t source, int guide_minutes, int catchup_minutes)
 {
     const auto *saved = saved_source(source);
-    if (!saved || saved->kind == 0 || !require_parent() || guide_thread_ || refreshing() ||
+    if (!saved || saved->kind == 0 || !require_parent() || guide_job_ || refreshing() ||
         guide_minutes < -720 || guide_minutes > 720 || catchup_minutes < -720 ||
         catchup_minutes > 720)
         return false;
@@ -53,55 +53,91 @@ std::uint64_t Model::guide_source_id() const
                : iptv::CustomSourceId(std::to_string(catalog_.source_id) + "\n" + config);
 }
 
+void Model::GuideJob::let_go()
+{
+    auto expected = Stage::running;
+    (void)stage.compare_exchange_strong(expected, Stage::cancelled);
+    cancel_request();
+}
+void Model::GuideJob::cancel_request() const
+{
+    if (cancelled())
+        platform::network_cancel(this);
+}
+// Takes a finished guide, or lets the running one go; it is reaped by poll().
 void Model::stop_guide()
 {
-    if (!guide_thread_)
+    guide_requested_ = false;
+    if (!guide_job_)
         return;
-    const bool completed = guide_done_.load(std::memory_order_acquire);
-    guide_stop_.store(true, std::memory_order_release);
-    while (!guide_done_.load(std::memory_order_acquire))
+    if (guide_job_->done.load(std::memory_order_acquire))
     {
-        platform::network_cancel();
-        platform::sleep_ms(10);
+        platform::thread_join(guide_job_->thread);
+        const auto job = std::move(guide_job_);
+        apply_guide(*job);
+        return;
     }
-    if (platform::thread_join(guide_thread_) != 0)
-        platform::thread_detach(guide_thread_);
-    guide_thread_ = nullptr;
-    if (completed && guide_ok_)
+    next_guide_check_ = 0;
+    guide_job_->let_go();
+    guide_retired_ = std::move(guide_job_);
+}
+bool Model::reap_guide()
+{
+    if (!guide_retired_)
+        return true;
+    if (!guide_retired_->done.load(std::memory_order_acquire))
     {
-        guide_ = std::move(pending_guide_);
-        (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);
-        rebuild_visible();
+        guide_retired_->cancel_request();
+        return false;
     }
-    if (!completed)
-        next_guide_check_ = 0;
-    pending_guide_ = {};
+    platform::thread_join(guide_retired_->thread);
+    const auto job = std::move(guide_retired_);
+    apply_guide(*job); // only one past stopping has anything
+    if (job->guide.count() > 5000)
+        disposer_.add(std::make_shared<const Guide>(std::move(job->guide)));
+    return true;
+}
+// Only the guide of the source and guide settings chosen now; nothing else surfaces.
+void Model::apply_guide(GuideJob &job)
+{
+    if (!job.ok || job.file != guide_path() || job.source != guide_source_id())
+        return;
+    if (guide_.count() > 5000)
+        disposer_.add(std::make_shared<const Guide>(std::move(guide_)));
+    guide_ = std::move(job.guide);
+    guide_load_due_ = false;
+    (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);
+    guide_status_ = guide_.count() == 0 ? tr("No programmes matched this source's channels.")
+                    : guide_.truncated
+                        ? tr("Guide loaded; this provider exceeded the programme limit.")
+                    : job.saved ? tr("Guide up to date")
+                                : tr("Guide loaded, but could not be saved.");
+    rebuild_visible();
+}
+// The saved guide, or later when a download is still writing the file.
+void Model::load_guide()
+{
+    const auto file = guide_path();
+    guide_load_due_ = !cache_gate_.try_acquire(file);
+    if (guide_load_due_)
+        return;
+    (void)guide_.load(file, guide_source_id());
+    cache_gate_.release(file);
+    (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);
 }
 
 void Model::poll_guide()
 {
     const auto now = platform::unix_time();
-    if (guide_thread_ && guide_done_.load(std::memory_order_acquire))
+    if (guide_job_ && guide_job_->done.load(std::memory_order_acquire))
     {
-        if (platform::thread_join(guide_thread_) != 0)
-            platform::thread_detach(guide_thread_);
-        guide_thread_ = nullptr;
-        if (guide_ok_)
-        {
-            guide_ = std::move(pending_guide_);
-            (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);
-            guide_status_ =
-                guide_.count() == 0 ? tr("No programmes matched this source's channels.")
-                : guide_.truncated ? tr("Guide loaded; this provider exceeded the programme limit.")
-                : guide_saved_     ? tr("Guide up to date")
-                                   : tr("Guide loaded, but could not be saved.");
-            rebuild_visible();
-        }
-        else
+        platform::thread_join(guide_job_->thread);
+        const auto job = std::move(guide_job_);
+        apply_guide(*job);
+        if (!job->ok)
             guide_status_ = guide_.count()
                                 ? tr("Guide update failed. Showing the saved programmes.")
                                 : tr("The programme guide could not be downloaded.");
-        pending_guide_ = {};
     }
     if (now / 60 != guide_minute_)
     {
@@ -114,7 +150,12 @@ void Model::poll_guide()
                 ++revision_; // Refresh Home and guide labels once per minute.
         }
     }
-    if (!refreshing() && !probe_busy() && !guide_thread_ && has_catalog() &&
+    if (guide_requested_ && !guide_retired_)
+    {
+        guide_requested_ = false;
+        refresh_guide();
+    }
+    if (network_free() && !guide_job_ && !guide_retired_ && !guide_load_due_ && has_catalog() &&
         now >= next_guide_check_)
     {
         next_guide_check_ = now + 3600;
@@ -126,58 +167,62 @@ void Model::poll_guide()
 void Model::refresh_guide()
 {
     if (home_waiting_ || refreshing() || probe_busy() || vod_.busy() || vod_.requested() ||
-        search_busy() || search_pending() || guide_thread_ || !has_catalog())
+        search_busy() || search_pending() || guide_job_ || !has_catalog())
         return;
-    guide_urls_ = catalog_.guide_urls;
+    if (!network_free() || guide_retired_)
+    {
+        guide_requested_ = true; // begins once the worker let go has left the network
+        return;
+    }
+    auto job = std::make_unique<GuideJob>();
+    job->urls = catalog_.guide_urls;
     if (active_source_ == iptv::SourceKind::Xtream)
     {
         std::string url;
         if (iptv::BuildXtreamGuideUrl(xtream_, &url))
-            guide_urls_ = {std::move(url)};
+            job->urls = {std::move(url)};
     }
     const auto override_url = library_.guide_url(selected_source_id_);
     if (!override_url.empty())
-        guide_urls_ = {override_url};
-    guide_mapping_ = library_.guide_mapping(selected_source_id_);
+        job->urls = {override_url};
     next_guide_check_ = platform::unix_time() + 3600;
-    if (guide_urls_.empty())
+    if (job->urls.empty())
     {
         guide_status_ = tr("This source has not supplied a programme guide.");
         return;
     }
-    guide_file_ = guide_path();
-    guide_row_ = active_source_ == iptv::SourceKind::Xtream ? selected_source_id_ : 0;
-    guide_http_ =
-        saved_source(selected_source_id_) ? *saved_source(selected_source_id_) : SavedSource{};
-    guide_expected_source_ = guide_source_id();
-    guide_authorization_ =
-        active_source_ == iptv::SourceKind::Tvheadend ? local_tv_authorization(local_source_) : "";
-    guide_origin_ = active_source_ == iptv::SourceKind::Tvheadend ? local_source_.url : "";
-    guide_ok_ = guide_saved_ = false;
-    guide_stop_.store(false, std::memory_order_relaxed);
-    guide_done_.store(false, std::memory_order_relaxed);
-    guide_thread_ =
-        platform::thread_start(&Model::guide_entry, this, 2u * 1024u * 1024u, "iptv-guide");
-    guide_status_ = guide_thread_ ? tr("Downloading the programme guide")
-                                  : tr("The guide download could not start.");
-}
-void *Model::guide_entry(void *self)
-{
-    static_cast<Model *>(self)->run_guide();
-    return nullptr;
-}
-void Model::run_guide()
-{
-    pending_guide_ = {};
-    pending_guide_.source_id = catalog_.source_id;
-    pending_guide_.saved_unix = platform::unix_time();
-    const iptv::http::RequestControl control{
-        [](void *self)
-        { return static_cast<Model *>(self)->guide_stop_.load(std::memory_order_acquire); }, this};
-    if (platform::network_init() == iptv::http::Status::ok)
+    job->mapping = library_.guide_mapping(selected_source_id_);
+    job->channels = GuideChannels(catalog_);
+    job->file = guide_path();
+    job->row = active_source_ == iptv::SourceKind::Xtream ? selected_source_id_ : 0;
+    if (const auto *source = saved_source(selected_source_id_))
+        job->http = *source;
+    job->source = guide_source_id();
+    if (active_source_ == iptv::SourceKind::Tvheadend)
     {
-        bool all = true;
-        for (const auto &url : guide_urls_)
+        job->authorization = local_tv_authorization(local_source_);
+        job->origin = local_source_.url;
+    }
+    job->routes = &routes_;
+    job->gate = &cache_gate_;
+    job->thread =
+        platform::thread_start(GuideJob::work, job.get(), 2u * 1024u * 1024u, "iptv-guide");
+    guide_status_ = job->thread ? tr("Downloading the programme guide")
+                                : tr("The guide download could not start.");
+    if (job->thread)
+        guide_job_ = std::move(job);
+}
+void Model::GuideJob::run()
+{
+    guide.source_id = channels.source_id;
+    guide.saved_unix = platform::unix_time();
+    const iptv::http::RequestControl control{
+        [](void *self) { return static_cast<GuideJob *>(self)->cancelled(); }, this, this};
+    bool all = false;
+    if (!cancelled() && platform::network_init() == iptv::http::Status::ok)
+    {
+        all = true;
+        for (const auto &url : urls)
         {
             std::string canonical;
             if (!iptv::CanonicalizeStreamUrl(url, &canonical))
@@ -185,39 +230,46 @@ void Model::run_guide()
                 all = false;
                 break;
             }
-            XmltvReader reader(catalog_, static_cast<std::int64_t>(platform::unix_time()),
-                               pending_guide_, guide_mapping_);
+            XmltvReader reader(channels, static_cast<std::int64_t>(platform::unix_time()), guide,
+                               mapping);
             const iptv::http::ListSink sink{
                 [](void *reader, const char *data, std::size_t bytes)
                 { return static_cast<XmltvReader *>(reader)->feed({data, bytes}); }, &reader};
-            iptv::http::RequestHeaders headers{guide_http_.user_agent.c_str(),
-                                               guide_http_.referrer.c_str()};
-            headers.extra_headers = guide_http_.extra_headers.c_str();
-            headers.authorization = guide_authorization_.c_str();
+            iptv::http::RequestHeaders headers{http.user_agent.c_str(), http.referrer.c_str()};
+            headers.extra_headers = http.extra_headers.c_str();
+            headers.authorization = authorization.c_str();
             headers.credential_origin =
-                guide_origin_.empty()
-                    ? (usb_playlist_path(guide_http_.url) ? nullptr : guide_http_.url.c_str())
-                    : guide_origin_.c_str();
+                origin.empty() ? (usb_playlist_path(http.url) ? nullptr : http.url.c_str())
+                               : origin.c_str();
             const auto scoped =
                 iptv::http::HeadersForUrl(canonical.c_str(), canonical.c_str(), headers);
-            const auto response = fetch_list_via_hosts(&routes_, guide_row_, canonical, sink,
+            const auto response = fetch_list_via_hosts(routes, row, canonical, sink,
                                                        512u * 1024u * 1024u, &control, &scoped);
-            if (response.status != iptv::http::Status::ok || !reader.finish() ||
-                guide_stop_.load(std::memory_order_acquire))
+            if (response.status != iptv::http::Status::ok || !reader.finish() || cancelled())
             {
                 all = false;
                 break;
             }
         }
-        guide_ok_ = all;
-        if (guide_ok_)
-        {
-            pending_guide_.source_id = guide_expected_source_;
-            guide_saved_ = pending_guide_.save(guide_file_);
-        }
         platform::network_shutdown();
     }
-    guide_done_.store(true, std::memory_order_release);
+    left_network.store(true);
+    if (all)
+    {
+        const CacheTurn held(gate, file, [this] { return cancelled(); });
+        auto expected = Stage::running;
+        if (held && stage.compare_exchange_strong(expected, Stage::saving))
+        {
+            guide.source_id = source;
+            const iptv::StoreControl control{
+                [](void *self) { return static_cast<GuideJob *>(self)->interrupted.load(); }, this};
+            saved = guide.save(file, &control);
+            ok = true;
+        }
+    }
+    if (!ok)
+        guide = {}; // nobody will look at it: freed here
+    done.store(true, std::memory_order_release);
 }
 
 bool Model::play_programme(unsigned index, const Programme &programme)
@@ -262,8 +314,7 @@ namespace ptv
 void Model::reload_guide_configuration()
 {
     guide_ = {};
-    (void)guide_.load(guide_path(), guide_source_id());
-    (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);
+    load_guide();
     next_guide_check_ = 0;
     rebuild_visible();
     refresh_guide();

@@ -2779,6 +2779,72 @@ TEST_F(AppTest, SourceCheckRowStartsAndCancelsWithoutChangingSource)
     host::set_preview(false);
 }
 
+// An address check let go may take a while to leave the network: nobody connects before it has.
+TEST_F(AppTest, PreviewsMultiviewAndSourceChecksWaitForAnAddressCheckLetGo)
+{
+    app_.reset();
+    model_->close();
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir_ + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource account{6,        2,        "Account", "https://account.example.invalid",
+                                 "viewer", "secret", {},        ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&account));
+    }
+    for (const char *what : {"preview", "multiview", "check"})
+    {
+        SCOPED_TRACE(what);
+        const bool preview = std::string_view(what) == "preview";
+        const bool check = std::string_view(what) == "check";
+        host::set_preview(true);
+        if (check)
+            host::set_preview_probe(static_cast<int>(ptv::ProbeOutcome::unknown), 0, 1000);
+        model_ = std::make_unique<ptv::Model>(dir_);
+        ASSERT_TRUE(model_->open());
+        model_->view.tab = preview ? 4 : 1; // no preview yet, so the address check may begin
+        ptv::Settings settings;
+        settings.live_preview = preview;
+        app_ = std::make_unique<ptv::App>(*model_, font_set().fonts, 7u, settings, "test");
+        app_->configure_preview([](unsigned old, const ptv::ImagePixels &)
+                                { return old ? old : 91u; }, [](unsigned) {});
+        const auto until = [&](const auto &done)
+        {
+            for (int i = 0; i < 1000 && !done(); ++i)
+            {
+                idle(1);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return done();
+        };
+        host::hold_worker("iptv-probe", host::HoldAt::transfer);
+        ASSERT_TRUE(model_->check_source_hosts(6));
+        ASSERT_TRUE(until(host::worker_held));
+        ASSERT_EQ(host::preview_starts(), 0u);
+        if (preview)
+            for (int i = 0; i < 3; ++i)
+                press(Action::page_prev);
+        else if (check)
+            model_->toggle_source_check();
+        else
+            press(Action::l3);
+        for (int i = 0; i < 100; ++i)
+        {
+            idle(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_TRUE(model_->releasing());
+        EXPECT_EQ(model_->checking_source(), check);
+        EXPECT_EQ(host::preview_starts(), 0u);
+        host::release_workers();
+        EXPECT_TRUE(until([] { return host::preview_starts() != 0; }));
+        EXPECT_FALSE(model_->releasing());
+        app_->stop_preview();
+        app_.reset();
+        model_->close();
+        host::set_preview(false);
+    }
+}
+
 } // namespace
 
 TEST_F(AppTest, AudioNormalizationIsOptionalAndPersists)

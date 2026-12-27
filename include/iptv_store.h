@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <string>
 
+struct sqlite3;
+
 namespace iptv
 {
 
@@ -19,6 +21,26 @@ inline constexpr std::size_t kDefaultMaxStoreBytes = 256u * 1024u * 1024u;
 inline constexpr std::size_t kDefaultMaxStoredRecordBytes = 32u * 1024u;
 inline constexpr char kDefaultPlaybackHistoryPath[] =
     "/download0/prosperotv-playback-history.sqlite3";
+
+// Ends a long save or read early: asked between rows and inside SQLite's own long steps. A save
+// ended so leaves the saved file as it was.
+struct StoreControl
+{
+    bool (*cancelled)(void *context) = nullptr;
+    void *context = nullptr;
+};
+// Its watch over a database: SQLite's long steps end with it, and so does the wait for a lock,
+// after busy_ms at the latest. It outlives its use of the database.
+struct StoreWatch
+{
+    const StoreControl *control = nullptr;
+    int busy_ms = 2000;
+    void attach(sqlite3 *database) const;
+    bool cancelled() const
+    {
+        return control && control->cancelled && control->cancelled(control->context);
+    }
+};
 
 struct StoreLimits
 {
@@ -32,6 +54,7 @@ struct StoreLimits
     bool allow_empty = false;
     // SQLite's whole-file quick_check after the read; off for caches rebuilt on any failure.
     bool quick_check = true;
+    const StoreControl *control = nullptr;
 };
 
 enum class StoreStatus : std::uint8_t
@@ -43,6 +66,7 @@ enum class StoreStatus : std::uint8_t
     io_error,
     corrupt,
     unsupported_version,
+    cancelled,
 };
 
 struct StoreReport
@@ -52,15 +76,34 @@ struct StoreReport
     std::size_t bytes = 0;
     std::uint64_t saved_unix = 0;
     unsigned catalog_version = 0;
+    // Where a save's time went.
+    unsigned rows_ms = 0, extra_ms = 0, commit_ms = 0, check_ms = 0, swap_ms = 0;
+};
+
+// More tables for a catalog's file, written in its transaction: false drops the save. The
+// file is then synced before it takes the old one's place.
+struct StoreExtra
+{
+    bool (*write)(sqlite3 *database, void *context) = nullptr;
+    void *context = nullptr;
+    // The new file is whole and about to replace the old one, which until then may be read:
+    // false drops the save.
+    bool (*before_swap)(void *context) = nullptr;
 };
 
 StoreStatus SaveCatalog(const std::string &path, const Catalog &catalog,
-                        const StoreLimits &limits = StoreLimits{}, StoreReport *report = nullptr);
+                        const StoreLimits &limits = StoreLimits{}, StoreReport *report = nullptr,
+                        const StoreExtra &extra = StoreExtra{});
 
 StoreStatus LoadCatalog(const std::string &path, Catalog *catalog,
                         const StoreLimits &limits = StoreLimits{}, StoreReport *report = nullptr);
 
-// A saved catalog's record count, save time, version and source without reading its rows.
+// Lets SQLite undo a write a crash cut short, which a read-only open cannot. A live writer's
+// file is left alone, and so is one that cannot be recovered.
+void RecoverCatalog(const std::string &path, const StoreControl *control = nullptr);
+
+// A saved catalog's record count, save time, version and source without reading its rows. A
+// backup a crash left takes its place first, as in LoadCatalog.
 StoreStatus InspectCatalog(const std::string &path, StoreReport *report,
                            std::uint64_t *source_id = nullptr);
 

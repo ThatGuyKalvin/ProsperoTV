@@ -113,6 +113,8 @@ struct RequestControl
 {
     bool (*cancelled)(void *context) = nullptr;
     void *context = nullptr;
+    // Who may have the request aborted (CancelActivePlaylistRequest); null for nobody.
+    const void *owner = nullptr;
 };
 
 // Input policy only; it performs no network access.
@@ -169,7 +171,8 @@ inline ListBuffer AllocateListBuffer(std::size_t wanted = kHardMaxPlaylistBytes,
             return buffer;
     }
 }
-void CancelActivePlaylistRequest();
+// Aborts the requests whose control names this owner, and no other.
+void CancelActivePlaylistRequest(const void *owner);
 
 // Writes at most max_bytes into buffer and always NUL-terminates it on return.
 // buffer_capacity must be at least max_bytes + 1. No storage is allocated here.
