@@ -1457,7 +1457,7 @@ class StreamRunner
                 UpdateLiveControls();
                 continue;
             }
-            if (event.action == IPTV_INPUT_GO_LIVE)
+            if (event.action == IPTV_INPUT_GO_LIVE || event.action == IPTV_INPUT_PAD_R2)
             {
                 (void)iptv_player_go_live();
                 UpdateLiveControls();

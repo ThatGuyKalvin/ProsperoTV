@@ -14,6 +14,8 @@
 #define INPUT_QUEUE_SIZE 64U
 #define PAD_SAMPLE_SIZE 120U
 #define PAD_SAMPLE_CAPACITY 64
+#define PAD_R2_OFFSET 9U
+#define PAD_BUTTON_R2 UINT32_C(0x00000200)
 #define PAD_BUTTON_INTERCEPTED UINT32_C(0x80000000)
 #define STICK_LOW (128U - IPTV_INPUT_STICK_DEADZONE)
 #define STICK_HIGH (128U + IPTV_INPUT_STICK_DEADZONE)
@@ -46,7 +48,7 @@ static const button_map_t buttons[] = {
     {UINT32_C(0x00008000), IPTV_INPUT_SQUARE},    {UINT32_C(0x00001000), IPTV_INPUT_TRIANGLE},
     {UINT32_C(0x00000008), IPTV_INPUT_OPTIONS},   {UINT32_C(0x00000400), IPTV_INPUT_L1},
     {UINT32_C(0x00000800), IPTV_INPUT_R1},        {UINT32_C(0x00100000), IPTV_INPUT_TOUCHPAD},
-    {UINT32_C(0x00000100), IPTV_INPUT_L2},        {UINT32_C(0x00000200), IPTV_INPUT_GO_LIVE},
+    {UINT32_C(0x00000100), IPTV_INPUT_L2},        {PAD_BUTTON_R2, IPTV_INPUT_GO_LIVE},
     {IPTV_TV_REMOTE_PLAY, IPTV_INPUT_PLAY_PAUSE},
 };
 
@@ -55,6 +57,7 @@ static unsigned char samples[PAD_SAMPLE_CAPACITY][PAD_SAMPLE_SIZE];
 static unsigned queue_read;
 static unsigned queue_write;
 static device_state_t pad_state = {0, -1, 0};
+static bool r2_speed_armed;
 static device_state_t tv_state = {0, -1, 0};
 static int32_t pad_handle = -1;
 static bool owns_user_service;
@@ -144,7 +147,10 @@ static void process_buttons(device_state_t *device, uint32_t current, int analog
     {
         if ((changed & buttons[i].mask) != 0)
         {
-            queue_push(buttons[i].action, (current & buttons[i].mask) != 0);
+            iptv_input_action_t action = buttons[i].action;
+            if (device == &pad_state && action == IPTV_INPUT_GO_LIVE)
+                action = IPTV_INPUT_PAD_R2;
+            queue_push(action, (current & buttons[i].mask) != 0);
         }
     }
     device->buttons = current;
@@ -162,6 +168,11 @@ static void process_sample(const unsigned char *sample)
         current = 0;
     current &= ~(uint32_t)IPTV_TV_REMOTE_MEDIA_KEYS;
     process_buttons(&pad_state, current, neutral ? -1 : stick_direction(sample[4], sample[5]));
+    /* Check every sample, even when the digital R2 bit has not changed. */
+    if (neutral)
+        r2_speed_armed = false;
+    else if (iptv_input_r2_speed_press(&r2_speed_armed, sample[PAD_R2_OFFSET]))
+        queue_push(IPTV_INPUT_PAD_R2_DEEP, true);
 }
 
 /* Rewind and Fast forward step like Left and Right. */
@@ -178,6 +189,7 @@ static uint32_t tv_remote_pad_bits(uint32_t word)
 bool iptv_input_init(void)
 {
     queue_read = queue_write = 0;
+    r2_speed_armed = false;
     pad_state = tv_state = (device_state_t){0, -1, 0};
     pad_handle = -1;
     owns_user_service = false;
@@ -316,6 +328,8 @@ bool iptv_input_pressed(iptv_input_action_t action)
         return false;
     if (action >= IPTV_INPUT_UP && action <= IPTV_INPUT_RIGHT)
         return pad_state.direction == (int)action || tv_state.direction == (int)action;
+    if (action == IPTV_INPUT_PAD_R2)
+        return (pad_state.buttons & PAD_BUTTON_R2) != 0;
     for (unsigned i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i)
     {
         if (buttons[i].action == action)

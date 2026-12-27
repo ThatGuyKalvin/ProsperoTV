@@ -27,8 +27,10 @@ typedef enum {
     IPTV_INPUT_RIGHT,
     /* Always pauses or resumes, even through an open menu. */
     IPTV_INPUT_PLAY_PAUSE,
-    IPTV_INPUT_GO_LIVE, /* R2 */
+    IPTV_INPUT_GO_LIVE, /* logical R2 from remotes and scripts */
     IPTV_INPUT_L2,      /* the channel list on live TV */
+    IPTV_INPUT_PAD_R2,  /* normal digital press */
+    IPTV_INPUT_PAD_R2_DEEP, /* analog press for VOD speed */
     IPTV_INPUT_COUNT
 } iptv_input_action_t;
 
@@ -41,6 +43,21 @@ typedef struct {
 #define IPTV_INPUT_STICK_DEADZONE 64U
 #define IPTV_INPUT_REPEAT_DELAY_MS 350U
 #define IPTV_INPUT_REPEAT_MS 110U
+
+/* R2 travel is 0..255. Start disarmed: reopening a film after a speed change
+ * must not count a trigger that is still held as a second press. */
+#define IPTV_INPUT_R2_SPEED_PRESS 230U /* ceil(90% of 255) */
+#define IPTV_INPUT_R2_SPEED_RELEASE 64U
+
+static inline bool iptv_input_r2_speed_press(bool *armed, unsigned travel)
+{
+    if (travel <= IPTV_INPUT_R2_SPEED_RELEASE)
+        *armed = true;
+    if (!*armed || travel < IPTV_INPUT_R2_SPEED_PRESS)
+        return false;
+    *armed = false;
+    return true;
+}
 
 bool iptv_input_init(void);
 void iptv_input_poll(void);
