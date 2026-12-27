@@ -1255,6 +1255,98 @@ TEST_F(VodTest, FilmControlsClampSkipsPauseAndSelectChapters)
     model.close();
 }
 
+TEST_F(VodTest, R2SpeedRequiresDeepTravelAndReleaseBeforeRepeating)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    ptv::PlaybackOsd controls(model, request);
+    iptv_player_media_state_t state{};
+    state.available = state.seekable = 1;
+    state.duration_us = 60000000;
+    controls.set_media_state(state);
+
+    bool armed = false;
+    std::uint64_t now = 0;
+    const auto sample = [&](unsigned travel)
+    {
+        if (iptv_input_r2_speed_press(&armed, travel))
+        {
+            EXPECT_EQ(controls.input(IPTV_INPUT_PAD_R2_DEEP, ++now), 1);
+        }
+        return controls.take_media_speed();
+    };
+    EXPECT_FALSE(sample(0));
+    EXPECT_EQ(controls.input(IPTV_INPUT_PAD_R2, ++now), 1);
+    EXPECT_FALSE(controls.take_media_speed());
+    for (unsigned travel = 1; travel < 230; ++travel)
+        EXPECT_FALSE(sample(travel)) << travel;
+    EXPECT_EQ(sample(230), 125u); // First 8-bit value at or above 90%.
+    for (unsigned travel : {255u, 229u, 230u, 65u, 255u})
+        EXPECT_FALSE(sample(travel));
+    // The player reopens at the new speed while the trigger may still be down.
+    armed = false;
+    EXPECT_EQ(controls.input(IPTV_INPUT_PAD_R2, ++now), 1);
+    EXPECT_FALSE(sample(255));
+    EXPECT_FALSE(sample(64));
+    EXPECT_EQ(sample(255), 150u);
+    EXPECT_FALSE(sample(255));
+    model.close();
+}
+
+TEST_F(VodTest, R2KeepsDigitalAudioDelayAndRemoteSpeed)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    request.on_demand = true;
+    ptv::PlaybackOsd controls(model, request);
+    iptv_player_media_state_t state{};
+    state.available = state.seekable = 1;
+    state.duration_us = 60000000;
+    controls.set_media_state(state);
+    EXPECT_EQ(controls.input(IPTV_INPUT_OPTIONS, 1), 1);
+    EXPECT_EQ(controls.input(IPTV_INPUT_PAD_R2, 2), 1);
+    EXPECT_EQ(controls.take_audio_delay(), 50);
+    EXPECT_EQ(controls.input(IPTV_INPUT_PAD_R2_DEEP, 3), 1);
+    EXPECT_FALSE(controls.take_audio_delay());
+    EXPECT_FALSE(controls.take_media_speed());
+    EXPECT_EQ(controls.input(IPTV_INPUT_CIRCLE, 4), 1);
+    EXPECT_EQ(controls.input(IPTV_INPUT_GO_LIVE, 5), 1);
+    EXPECT_EQ(controls.take_media_speed(), 125u);
+    state.seekable = 0;
+    controls.set_media_state(state);
+    controls.input(IPTV_INPUT_PAD_R2_DEEP, 6);
+    EXPECT_FALSE(controls.take_media_speed());
+    model.close();
+}
+
+TEST_F(VodTest, R2KeepsDigitalLiveAndCatchUpControls)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::PlaybackOsd live(model, {});
+    EXPECT_EQ(live.input(IPTV_INPUT_PAD_R2, 1), 0); // Back to live belongs to the player.
+    EXPECT_EQ(live.input(IPTV_INPUT_PAD_R2_DEEP, 2), 1);
+    EXPECT_FALSE(live.take_media_speed());
+
+    ptv::PlayRequest request;
+    request.record_channel_result = false;
+    ptv::PlaybackOsd replay(model, request);
+    iptv_player_media_state_t state{};
+    state.available = state.seekable = 1;
+    state.duration_us = 60000000;
+    replay.set_media_state(state);
+    EXPECT_EQ(replay.input(IPTV_INPUT_PAD_R2, 3), 1);
+    EXPECT_EQ(replay.take_media_speed(), 125u);
+    EXPECT_EQ(replay.input(IPTV_INPUT_PAD_R2_DEEP, 4), 1);
+    EXPECT_FALSE(replay.take_media_speed());
+    model.close();
+}
+
 TEST_F(VodTest, SeekInsideTheOpenFilmShowsTheTargetUntilThePictureGetsThere)
 {
     ptv::Model model(dir);

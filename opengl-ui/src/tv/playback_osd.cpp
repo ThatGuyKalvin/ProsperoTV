@@ -561,6 +561,15 @@ void PlaybackOsd::refresh_menu()
 
 int PlaybackOsd::handle(int action, std::uint64_t now)
 {
+    // A squeeze can send both edges. Only one should reach the controls, even
+    // when the first one wakes the screen. Remotes have no analog trigger.
+    if (action == IPTV_INPUT_PAD_R2 || action == IPTV_INPUT_PAD_R2_DEEP)
+    {
+        const bool vod_speed = on_demand_ && !live_ && !audio_menu_;
+        if ((action == IPTV_INPUT_PAD_R2_DEEP) != vod_speed)
+            return 1;
+        action = IPTV_INPUT_GO_LIVE;
+    }
     if (action >= 0)
     {
         const bool wake = sleeping(now);
