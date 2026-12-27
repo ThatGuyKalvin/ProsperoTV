@@ -59,6 +59,9 @@ extern "C"
         char languages[IPTV_STREAM_MAX_AUDIO_TRACKS][32];
         uint32_t count, selected_pid, disabled, pending;
         int32_t result, delay_ms;
+        /* Latest requested track while pending, including 0 for Off.
+         * selected_pid remains the demuxer's confirmed selection. */
+        uint32_t pending_pid;
     } iptv_player_audio_state_t;
     /* Thread-safe snapshots and requests. The demux worker applies changes
      * between chunks. Selection never accesses its session concurrently. */

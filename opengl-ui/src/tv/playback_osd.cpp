@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/i18n.hpp"
 #include "tv/playback_osd.hpp"
+#include "tv/language_codes.hpp"
+#include "tv/diag.hpp"
 #include "tv/theme.hpp"
 #include "tv/draw.hpp"
 #include "tv/platform.hpp"
@@ -12,6 +14,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numeric>
+#include <utility>
 
 namespace ptv
 {
@@ -21,6 +25,8 @@ namespace
 // shows the target while the video reopens.
 constexpr std::uint64_t kSeekSettleUs = 700000;
 constexpr std::uint64_t kSeekShownUs = 15000000;
+constexpr unsigned kTrackRestoreAttempts = 3;
+constexpr std::uint64_t kTrackRetryUs = 500000;
 
 const char *const kPictureLabels[] = {
     "Fit original picture",     "Stretch to screen", "Correct to 4:3", "Correct to 16:9",
@@ -28,6 +34,187 @@ const char *const kPictureLabels[] = {
 const char *const kSubtitleSizes[] = {"Small", "Medium", "Large"};
 const char *const kSubtitleColors[] = {"White", "Yellow", "Cyan"};
 const std::uint32_t kSubtitleRgb[] = {0xffffff, 0xffff00, 0x00ffff};
+
+std::string track_text(std::string value)
+{
+    for (auto &c : value)
+    {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 32 || byte == 127)
+            c = ' ';
+        else if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+    }
+    const auto start = value.find_first_not_of(" ");
+    if (start == std::string::npos)
+        return {};
+    return value.substr(start, value.find_last_not_of(" ") - start + 1);
+}
+
+std::string track_language(std::string value)
+{
+    value = track_text(std::move(value));
+    if (value == "und" || value == "unknown")
+        return {};
+    std::replace(value.begin(), value.end(), '_', '-');
+    // Containers can use ISO 639-1, either ISO 639-2 code, or a regional tag.
+    const auto length = std::min(value.find('-'), value.size());
+    const auto code = two_letter_language(std::string_view(value).substr(0, length));
+    value.replace(0, length, code.data(), code.size());
+    return value;
+}
+
+VodTrack audio_track(const iptv_player_audio_state_t &state, unsigned i)
+{
+    const auto &track = state.tracks[i];
+    auto language = track_language({state.languages[i], strnlen(state.languages[i], 32)});
+    if (language.empty())
+        language = track_language({track.language, strnlen(track.language, 3)});
+    return {std::move(language), track_text({state.titles[i], strnlen(state.titles[i], 128)}),
+            track.audio_type, i + 1};
+}
+
+constexpr unsigned kSubtitleForced = 1u;
+constexpr unsigned kSubtitleHearingImpaired = 2u;
+
+VodTrack subtitle_track(const iptv::SubtitleState &state, unsigned i)
+{
+    const auto &track = state.tracks[i];
+    return {track_language(track.language), track_text(track.title),
+            (track.forced ? kSubtitleForced : 0u) |
+                (track.hearing_impaired ? kSubtitleHearingImpaired : 0u),
+            i + 1};
+}
+
+// Some streams mark a forced subtitle only in the title. Apply the same rule to
+// stored preferences and current tracks, without changing the saved metadata.
+VodTrack subtitle_for_matching(VodTrack track)
+{
+    if (track.flags & kSubtitleForced)
+        return track;
+    constexpr std::string_view separators = " \t-_.()[]{}:/+";
+    const std::string_view title = track.title; // Already lowercased by track_text.
+    std::string_view previous;
+    for (auto pos = title.find_first_not_of(separators); pos != std::string_view::npos;)
+    {
+        const auto end = title.find_first_of(separators, pos);
+        const auto word = title.substr(pos, end - pos);
+        if (word == "forced" && previous != "not" && previous != "non" && previous != "no")
+        {
+            track.flags |= kSubtitleForced;
+            break;
+        }
+        previous = word;
+        pos = title.find_first_not_of(separators, end);
+    }
+    return track;
+}
+
+constexpr unsigned kTrackTitleSimilarityPercent = 60;
+
+// Compare Unicode characters, not the individual bytes of an accented letter.
+// Keep the original stored title for exact matches and existing profiles.
+std::u32string title_characters(std::string_view text)
+{
+    std::u32string result;
+    bool space = false;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        auto c = hui::gfx::next_codepoint(text, &i);
+        if (c == ' ' || c == '-' || c == '_' || c == 0xa0)
+        {
+            space = !result.empty();
+            continue;
+        }
+        if (space)
+            result += U' ';
+        space = false;
+        if ((c >= 'A' && c <= 'Z') || (c >= 0xc0 && c <= 0xde && c != 0xd7))
+            c += 32;
+        result += static_cast<char32_t>(c);
+    }
+    return result;
+}
+
+// Levenshtein similarity as a percentage of the longer title. One row of
+// working storage suffices. Titles are capped at 128 bytes by the player.
+unsigned title_similarity(std::u32string_view a, std::u32string_view b)
+{
+    const auto length = std::max(a.size(), b.size());
+    if (!length || 100 * std::min(a.size(), b.size()) < kTrackTitleSimilarityPercent * length)
+        return 0;
+    std::vector<unsigned> row(b.size() + 1);
+    std::iota(row.begin(), row.end(), 0u);
+    for (const auto c : a)
+    {
+        unsigned diagonal = row[0]++;
+        for (std::size_t j = 1; j <= b.size(); ++j)
+        {
+            const unsigned above = row[j];
+            row[j] = std::min({above + 1, row[j - 1] + 1, diagonal + (c != b[j - 1])});
+            diagonal = above;
+        }
+    }
+    return static_cast<unsigned>(100 * (length - row.back()) / length);
+}
+
+// Return the new menu index, including zero for Off. Never reuse a previous PID.
+// An unavailable preference stays pending in case the demuxer publishes more tracks.
+template <class TrackAt>
+std::optional<unsigned> match_vod_track(const VodTrack &saved, unsigned count, TrackAt track_at)
+{
+    if (!saved.number) // Zero is the explicit Off choice. Ignore all old track positions.
+        return 0;
+    const auto base = [](std::string_view tag) { return tag.substr(0, tag.find('-')); };
+    std::vector<VodTrack> candidates;
+    // Rank compatible tracks by exact nonempty title first, then by language.
+    std::pair<bool, unsigned> best_rank{};
+    for (unsigned i = 0; i < count; ++i)
+    {
+        auto track = track_at(i);
+        const bool exact_title = !saved.title.empty() && track.title == saved.title;
+        if (track.flags != saved.flags)
+            continue;
+        // An absent language can be recovered from a title. A conflicting
+        // language or a different audio/subtitle role cannot.
+        unsigned language_rank = 0;
+        if (!saved.language.empty() && !track.language.empty())
+        {
+            if (base(track.language) != base(saved.language))
+                continue;
+            language_rank = track.language == saved.language ? 2 : 1;
+        }
+        const auto rank = std::pair{exact_title, language_rank};
+        if (rank < best_rank)
+            continue;
+        if (rank > best_rank)
+        {
+            candidates.clear();
+            best_rank = rank;
+        }
+        candidates.push_back(std::move(track));
+    }
+    const auto [exact, language_rank] = best_rank;
+    if (candidates.empty() || (!language_rank && saved.title.empty()))
+        return std::nullopt;
+    if (exact || (language_rank && (candidates.size() == 1 || saved.title.empty())))
+        return candidates.front().number;
+
+    // Fuzzy titles are a last resort. Keep the first highest score in menu order.
+    const auto title = title_characters(saved.title);
+    std::optional<unsigned> best;
+    unsigned best_score = 0;
+    for (const auto &track : candidates)
+    {
+        const auto score = title_similarity(title, title_characters(track.title));
+        if (score >= kTrackTitleSimilarityPercent && score > best_score)
+        {
+            best_score = score;
+            best = track.number;
+        }
+    }
+    return best;
+}
 
 std::string clock_text(std::uint64_t us)
 {
@@ -169,6 +356,20 @@ PlaybackOsd::PlaybackOsd(Model &model, const PlayRequest &request, const Setting
       title_(request.channel_name), live_(request.record_channel_result),
       on_demand_(request.on_demand)
 {
+    if (on_demand_ && !live_ && request.source_id &&
+        (!request.series_id.empty() || !request.channel_id.empty()))
+    {
+        track_source_ = request.source_id;
+        track_id_ = request.series_id;
+        if (track_id_.empty())
+        {
+            track_id_ = request.channel_id;
+            audio_kind_ = VodTrackKind::movie_audio;
+            subtitle_kind_ = VodTrackKind::movie_subtitles;
+        }
+        saved_audio_ = model_.vod_track(track_source_, track_id_, audio_kind_);
+        saved_subtitles_ = model_.vod_track(track_source_, track_id_, subtitle_kind_);
+    }
     picture_mode_ = std::clamp(settings_.picture_mode, 0, 6);
     if (live_)
     {
@@ -270,14 +471,33 @@ bool PlaybackOsd::auto_quality_selection()
 PlaybackResume PlaybackOsd::resume_state()
 {
     std::lock_guard lock(mutex_);
-    return {audio_, subtitles_, media_};
+    auto audio = audio_;
+    if (const auto requested = paused_audio_request())
+    {
+        // A quality change should carry the choice over to the new stream.
+        audio.selected_pid = *requested;
+        audio.disabled = *requested == 0;
+        audio.pending = audio.pending_pid = 0;
+    }
+    return {audio, subtitles_, media_, saved_audio_ && !saved_audio_applied(audio_),
+            saved_subtitles_ && saved_subtitle_target_ != subtitles_.selected};
 }
 void PlaybackOsd::restore_playback(const PlaybackResume &state)
 {
     std::lock_guard lock(mutex_);
-    if (state.audio.count || state.audio.disabled)
-        restore_audio_ = state.audio;
-    restore_subtitles_ = state.subtitles;
+    // A quality change reopens the same video with its actual current tracks,
+    // unless the remembered ones were still waiting to be applied.
+    if (!state.audio_waiting)
+    {
+        saved_audio_.reset();
+        if (state.audio.count || state.audio.disabled)
+            restore_audio_ = state.audio;
+    }
+    if (!state.subtitles_waiting)
+    {
+        saved_subtitles_.reset();
+        restore_subtitles_ = state.subtitles;
+    }
     restore_media_ = state.media;
     audio_delay_ = state.audio.delay_ms;
 }
@@ -287,7 +507,8 @@ void PlaybackOsd::set_audio_state(const iptv_player_audio_state_t &state)
     std::lock_guard lock(mutex_);
     bool changed = audio_.count != state.count || audio_.selected_pid != state.selected_pid ||
                    audio_.disabled != state.disabled || audio_.pending != state.pending ||
-                   audio_.result != state.result || audio_.delay_ms != state.delay_ms;
+                   audio_.pending_pid != state.pending_pid || audio_.result != state.result ||
+                   audio_.delay_ms != state.delay_ms;
     const auto count = std::min(state.count, IPTV_STREAM_MAX_AUDIO_TRACKS);
     if (restore_audio_ && count)
     {
@@ -322,19 +543,95 @@ void PlaybackOsd::set_audio_state(const iptv_player_audio_state_t &state)
         }
         restore_audio_.reset();
     }
-    for (unsigned i = 0; i < count && !changed; ++i)
-        changed = audio_.tracks[i].pid != state.tracks[i].pid ||
-                  audio_.tracks[i].stream_type != state.tracks[i].stream_type ||
-                  audio_.tracks[i].audio_type != state.tracks[i].audio_type ||
-                  std::strncmp(audio_.titles[i], state.titles[i], 128) != 0 ||
-                  std::strncmp(audio_.languages[i], state.languages[i], 32) != 0 ||
-                  std::strncmp(audio_.tracks[i].language, state.tracks[i].language, 3) != 0;
-    if (changed)
+    bool tracks_changed = audio_.count != count;
+    for (unsigned i = 0; i < count && !tracks_changed; ++i)
+        tracks_changed = audio_.tracks[i].pid != state.tracks[i].pid ||
+                         audio_.tracks[i].stream_type != state.tracks[i].stream_type ||
+                         audio_.tracks[i].audio_type != state.tracks[i].audio_type ||
+                         std::strncmp(audio_.titles[i], state.titles[i], 128) != 0 ||
+                         std::strncmp(audio_.languages[i], state.languages[i], 32) != 0 ||
+                         std::strncmp(audio_.tracks[i].language, state.tracks[i].language, 3) != 0;
+    if (changed || tracks_changed)
     {
         audio_ = state;
         audio_.count = count;
         dirty_ = true;
     }
+    saved_audio_rematch_ |= tracks_changed;
+    // A request still on its way says nothing about its result yet.
+    if (!audio_selection_ && !audio_.pending)
+    {
+        check_audio_choice();
+        restore_saved_audio();
+    }
+}
+
+bool PlaybackOsd::saved_audio_applied(const iptv_player_audio_state_t &state) const
+{
+    return saved_audio_target_ && state.selected_pid == *saved_audio_target_ &&
+           (state.disabled != 0) == (*saved_audio_target_ == 0);
+}
+
+// A track that cannot be opened must not be tried again on every episode.
+void PlaybackOsd::check_audio_choice()
+{
+    if (!audio_choice_)
+        return;
+    if (audio_.result < 0)
+    {
+        const auto &previous = audio_choice_->previous;
+        if (previous)
+            (void)model_.save_vod_track(track_source_, track_id_, audio_kind_, *previous);
+        else
+            (void)model_.forget_vod_track(track_source_, track_id_, audio_kind_);
+        audio_choice_.reset();
+    }
+    else if (audio_.selected_pid == audio_choice_->pid)
+        audio_choice_.reset();
+}
+
+void PlaybackOsd::restore_saved_audio()
+{
+    if (!saved_audio_)
+        return;
+    if (saved_audio_rematch_)
+    {
+        // Another address or a reopened stream publishes its own list.
+        saved_audio_rematch_ = false;
+        std::optional<std::uint32_t> target;
+        if (audio_.count)
+            if (const auto match =
+                    match_vod_track(*saved_audio_, audio_.count,
+                                    [&](unsigned i) { return audio_track(audio_, i); }))
+                target = *match ? audio_.tracks[*match - 1].pid : 0;
+        if (target != saved_audio_target_)
+        {
+            saved_audio_target_ = target;
+            saved_audio_attempts_ = 0;
+            saved_audio_retry_at_ = 0;
+            saved_audio_fallback_.reset();
+        }
+    }
+    if (!saved_audio_target_ || saved_audio_applied(audio_))
+        return;
+    const auto target = *saved_audio_target_;
+    if (saved_audio_attempts_ && target && audio_.selected_pid == target)
+    {
+        // The track was selected but has no sound: go back to the one that played.
+        for (unsigned i = 0; i < audio_.count; ++i)
+            if (saved_audio_fallback_ == audio_.tracks[i].pid)
+                audio_selection_ = saved_audio_fallback_;
+        saved_audio_.reset();
+        return;
+    }
+    const auto now = platform::monotonic_us();
+    if (saved_audio_attempts_ >= kTrackRestoreAttempts || now < saved_audio_retry_at_)
+        return;
+    if (!audio_.disabled && audio_.selected_pid != target)
+        saved_audio_fallback_ = audio_.selected_pid;
+    audio_selection_ = target;
+    saved_audio_retry_at_ = now + kTrackRetryUs;
+    ++saved_audio_attempts_;
 }
 
 std::optional<int> PlaybackOsd::take_audio_delay()
@@ -378,14 +675,57 @@ void PlaybackOsd::set_subtitle_state(const iptv::SubtitleState &state)
         }
         restore_subtitles_.reset();
     }
-    if (subtitles_.tracks != state.tracks || subtitles_.selected != state.selected ||
-        subtitles_.error != state.error)
+    const bool tracks_changed = subtitles_.tracks != state.tracks;
+    if (tracks_changed || subtitles_.selected != state.selected || subtitles_.error != state.error)
     {
         subtitles_ = state;
         if (subtitles_.tracks.size() > iptv::Subtitles::max_tracks)
             subtitles_.tracks.resize(iptv::Subtitles::max_tracks);
         dirty_ = true;
     }
+
+    // A manual choice (including Off) or a quality change cancels automatic restoration.
+    if (!saved_subtitles_)
+        return;
+    if (tracks_changed)
+    {
+        std::optional<std::uint32_t> target;
+        if (!subtitles_.tracks.empty())
+        {
+            const auto match = match_vod_track(
+                subtitle_for_matching(*saved_subtitles_), subtitles_.tracks.size(),
+                [&](unsigned i) { return subtitle_for_matching(subtitle_track(subtitles_, i)); });
+            if (match)
+                target = *match ? subtitles_.tracks[*match - 1].id : 0;
+            else
+                diag::event("VOD subtitles: no match among %zu tracks", subtitles_.tracks.size());
+        }
+        if (target != saved_subtitle_target_)
+        {
+            subtitle_selection_.reset();
+            saved_subtitle_target_ = target;
+            saved_subtitle_attempts_ = 0;
+            saved_subtitle_retry_at_ = 0;
+        }
+    }
+    // Sending a request does not confirm selection. Check even unchanged snapshots:
+    // a failed request can leave Off selected, or the decoder can fail to open.
+    if (!saved_subtitle_target_ || subtitle_selection_ ||
+        saved_subtitle_attempts_ >= kTrackRestoreAttempts)
+        return;
+    const auto target = *saved_subtitle_target_;
+    if (subtitles_.selected == target &&
+        (!target || subtitles_.error != iptv::SubtitleError::unavailable))
+        return;
+    const auto now = platform::monotonic_us();
+    if (now < saved_subtitle_retry_at_)
+        return;
+    subtitle_selection_ = target;
+    saved_subtitle_retry_at_ = now + kTrackRetryUs;
+    ++saved_subtitle_attempts_;
+    diag::event("VOD subtitles: target=%u selected=%u error=%u attempt=%u", target,
+                subtitles_.selected, static_cast<unsigned>(subtitles_.error),
+                saved_subtitle_attempts_);
 }
 std::optional<std::uint32_t> PlaybackOsd::take_subtitle_selection()
 {
@@ -850,6 +1190,27 @@ std::vector<PlaybackOsd::Setting> PlaybackOsd::menu_settings() const
     return settings;
 }
 
+bool PlaybackOsd::paused_vod() const
+{
+    return on_demand_ && !live_ && media_.paused;
+}
+
+std::optional<std::uint32_t> PlaybackOsd::paused_audio_request() const
+{
+    // Full queues can hold the demuxer inside a chunk until playback resumes.
+    // Show the requested track without changing the confirmed decoder state.
+    if (!paused_vod() || (!audio_selection_ && !audio_.pending))
+        return std::nullopt;
+    // The menu is painted once before the control loop submits the request.
+    const auto pid = audio_selection_.value_or(audio_.pending_pid);
+    if (!pid)
+        return 0;
+    for (unsigned i = 0; i < audio_.count; ++i)
+        if (audio_.tracks[i].pid == pid)
+            return pid;
+    return std::nullopt;
+}
+
 std::vector<SheetRow> PlaybackOsd::menu_options(Setting setting) const
 {
     std::vector<SheetRow> rows;
@@ -865,9 +1226,12 @@ std::vector<SheetRow> PlaybackOsd::menu_options(Setting setting) const
     switch (setting)
     {
     case Setting::audio:
+    {
         if (!audio_.count)
             break;
-        add(tr("Off"), "", audio_.disabled || !audio_.selected_pid);
+        const auto selected =
+            paused_audio_request().value_or(audio_.disabled ? 0 : audio_.selected_pid);
+        add(tr("Off"), "", !selected);
         for (unsigned i = 0; i < audio_.count; ++i)
         {
             const auto &track = audio_.tracks[i];
@@ -888,9 +1252,10 @@ std::vector<SheetRow> PlaybackOsd::menu_options(Setting setting) const
                 detail += tr("  Hearing impaired");
             if (track.audio_type == 3)
                 detail += tr("  Audio description");
-            add(label, detail, !audio_.disabled && track.pid == audio_.selected_pid);
+            add(label, detail, selected && track.pid == selected);
         }
         break;
+    }
     case Setting::subtitles:
         if (subtitles_.tracks.empty())
             break;
@@ -1007,9 +1372,10 @@ std::vector<SheetRow> PlaybackOsd::menu_options(Setting setting) const
 
 std::string PlaybackOsd::menu_value(Setting setting) const
 {
-    if (setting == Setting::audio && audio_.pending)
+    if (setting == Setting::audio && audio_.pending && !paused_vod())
         return tr("Changing audio...");
-    if (setting == Setting::audio && audio_.result < 0)
+    if (setting == Setting::audio && !audio_.pending && audio_.result < 0 &&
+        !paused_audio_request())
         return tr("Could not switch. Choose another track.");
     if (setting == Setting::picture && picture_mode_ == 0 && frame_milli_)
         return std::string(tr("Fit")) + " · " + shape_name(frame_milli_);
@@ -1020,18 +1386,47 @@ std::string PlaybackOsd::menu_value(Setting setting) const
     return setting == Setting::quality ? tr("Best available") : "";
 }
 
+void PlaybackOsd::remember_track(VodTrackKind kind, unsigned index, std::uint64_t now)
+{
+    if (track_id_.empty())
+        return;
+    const bool audio = kind == audio_kind_;
+    (audio ? saved_audio_ : saved_subtitles_).reset();
+    VodTrack track;
+    if (index)
+        track = audio ? audio_track(audio_, index - 1) : subtitle_track(subtitles_, index - 1);
+    if (audio)
+    {
+        // Picking again before the last pick was confirmed keeps the older choice to go back to.
+        auto previous = audio_choice_ ? std::move(audio_choice_->previous)
+                                      : model_.vod_track(track_source_, track_id_, kind);
+        audio_choice_ = {index ? audio_.tracks[index - 1].pid : 0, std::move(previous)};
+    }
+    if (!model_.save_vod_track(track_source_, track_id_, kind, track))
+    {
+        now_ = tr("The choice could not be saved");
+        banner_until_ = now + 8000000;
+    }
+}
+
 int PlaybackOsd::choose(Setting setting, unsigned index, std::uint64_t now)
 {
     picking_ = false;
     switch (setting)
     {
     case Setting::audio:
-        if (audio_.count && !audio_.pending && index <= audio_.count)
+        if (audio_.count && (!audio_.pending || paused_vod()) && index <= audio_.count)
+        {
             audio_selection_ = index ? audio_.tracks[index - 1].pid : 0;
+            remember_track(audio_kind_, index, now);
+        }
         break;
     case Setting::subtitles:
         if (index <= subtitles_.tracks.size())
+        {
             subtitle_selection_ = index ? subtitles_.tracks[index - 1].id : 0;
+            remember_track(subtitle_kind_, index, now);
+        }
         break;
     case Setting::picture:
         picture_selection_ = picture_mode_ = std::min(index, 6u);
@@ -1078,6 +1473,12 @@ int PlaybackOsd::choose(Setting setting, unsigned index, std::uint64_t now)
         break;
     }
     return 1;
+}
+
+SheetModel PlaybackOsd::menu()
+{
+    std::lock_guard lock(mutex_);
+    return menu_model();
 }
 
 SheetModel PlaybackOsd::menu_model() const

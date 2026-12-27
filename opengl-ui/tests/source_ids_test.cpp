@@ -217,9 +217,14 @@ TEST_F(SourceIdTest, LegacyLibraryKeepsEveryRecordAndIsSeededWithTodaysFingerpri
     for (std::size_t i = 0; i < std::size(tables); ++i)
         EXPECT_EQ(number(std::string("SELECT count(*) FROM ") + tables[i]), before[i]) << tables[i];
     EXPECT_EQ(number("PRAGMA user_version"), 1);
+    // Series track preferences follow the same address rules as the five existing triggers.
     EXPECT_EQ(number("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND sql LIKE "
                      "'%NEW.kind<>2 AND OLD.url<>NEW.url%'"),
-              5);
+              6);
+    EXPECT_EQ(number("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND "
+                     "name='series_tracks_source_changed' AND tbl_name='sources'"),
+              1);
+    EXPECT_EQ(number("SELECT count(*) FROM series_tracks"), 0);
     // Reopening writes nothing and does not touch the schema again.
     const auto schema = number("PRAGMA schema_version");
     {
