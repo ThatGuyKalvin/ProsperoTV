@@ -18,7 +18,11 @@ zlib_archive="$zlib_directory/zlib-$zlib_version.tar.gz"
 zlib_stamp="$zlib_root/.source-version"
 sdk_url="https://github.com/ps5-payload-dev/sdk/releases/download/v0.42/ps5-payload-sdk.zip"
 sdk_hash="8cfbc7cd5811e719eb4f0c47eea668d3dc7b40bc8ab11c4a5031d40c23ec02da"
-zlib_url="https://zlib.net/fossils/zlib-$zlib_version.tar.gz"
+# The same file twice. GitHub first: zlib.net now and then answers with something else.
+zlib_urls=(
+    "https://github.com/madler/zlib/releases/download/v$zlib_version/zlib-$zlib_version.tar.gz"
+    "https://zlib.net/fossils/zlib-$zlib_version.tar.gz"
+)
 zlib_hash="bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16"
 skip_sdk=false
 
@@ -62,16 +66,26 @@ if [[ -z $zlib_library || ! -f $zlib_root/usr/include/zlib.h ||
     ! -f $zlib_stamp || $(<"$zlib_stamp") != "$zlib_version" ]]; then
     echo "==> [deps] Building pinned zlib $zlib_version from source" >&2
     mkdir -p "$zlib_directory"
-    if [[ -f $zlib_archive ]] &&
-        ! printf '%s  %s\n' "$zlib_hash" "$zlib_archive" |
-            sha256sum --check --strict >/dev/null 2>&1; then
+    is_zlib() {
+        printf '%s  %s\n' "$zlib_hash" "$1" | sha256sum --check --strict >/dev/null 2>&1
+    }
+    if ! is_zlib "$zlib_archive"; then
         rm -f -- "$zlib_archive"
+        for url in "${zlib_urls[@]}"; do
+            if ! wget -q --tries=3 --timeout=30 "$url" -O "$zlib_archive.download"; then
+                echo "cannot download $url" >&2
+            elif ! is_zlib "$zlib_archive.download"; then
+                echo "$url is not the pinned file:" \
+                    "$(stat -c %s "$zlib_archive.download") bytes, starting with" \
+                    "$(head -c 60 "$zlib_archive.download" | tr -c '[:print:]' .)" >&2
+            else
+                mv "$zlib_archive.download" "$zlib_archive"
+                break
+            fi
+            rm -f -- "$zlib_archive.download"
+        done
+        [[ -f $zlib_archive ]] || { echo "no source has the pinned zlib $zlib_version" >&2; exit 1; }
     fi
-    if [[ ! -f $zlib_archive ]]; then
-        wget -q "$zlib_url" -O "$zlib_archive.download"
-        mv "$zlib_archive.download" "$zlib_archive"
-    fi
-    printf '%s  %s\n' "$zlib_hash" "$zlib_archive" | sha256sum --check --strict >/dev/null
     rm -rf -- "$zlib_source" "$zlib_root"
     tar -xzf "$zlib_archive" -C "$zlib_directory"
     mkdir -p "$zlib_root"
