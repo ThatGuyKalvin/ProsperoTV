@@ -4,7 +4,8 @@
 #pragma once
 namespace host
 {
-void set_preview(bool enabled);
+// `moving` false: every frame is the first one, so a picture shows the same whenever it is taken.
+void set_preview(bool enabled, bool moving = true);
 void set_preview_probe(int outcome, int http = 0, unsigned delay_ms = 0);
 unsigned preview_starts();
 unsigned preview_stops();

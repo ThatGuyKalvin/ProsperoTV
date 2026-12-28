@@ -73,11 +73,19 @@ doctor:
 	@printf '%s\n' '==> [doctor] Checking the Linux/WSL host without changing it'
 	@bash tools/doctor.sh
 
-test: test-unit test-integration test-media test-audio-normalize
+test: test-unit test-input test-integration test-media test-audio-normalize test-player
 
-.PHONY: test-media
+.PHONY: test-media test-input test-player
 test-media:
 	@bash tools/run-media-tests.sh
+
+test-input:
+	@printf '%s\n' '==> [test-input] Running the controller code against a stand-in pad'
+	@bash tools/run-input-tests.sh
+
+test-player:
+	@printf '%s\n' '==> [test-player] Running the player against a stand-in decoder and server'
+	@bash tools/run-player-tests.sh
 
 test-deps:
 	@printf '%s\n' '==> [test-deps] Fetching the pinned host-only GoogleTest source'
@@ -203,11 +211,13 @@ help:
 	@printf '%s\n' \
 	  'make                 Generate libc.prx and build the ProsperoTV app folder' \
 	  'make init TITLE_ID=PPSA12345 APP_NAME="My App"  Configure app identity' \
-	  'make doctor          Check required and optional Linux/WSL tools' \
+	  'make doctor          Check the Linux/WSL tools that build and test need' \
 	  'make test            Run all host unit and integration tests' \
 	  'make test-deps       Fetch verified host-only GoogleTest source' \
 	  'make test-unit       Run host-native GoogleTest application tests' \
 	  'make test-integration  Run host tooling integration tests' \
+	  'make test-input      Run the controller code against a stand-in pad' \
+	  'make test-player     Run the player against a stand-in decoder and server' \
 	  'make deps            Fetch native dependencies into .deps/' \
 	  'make pacbrew         Fetch the pinned PacBrew ports sysroot' \
 	  'make pacbrew-list    List PacBrew pkg-config module names' \

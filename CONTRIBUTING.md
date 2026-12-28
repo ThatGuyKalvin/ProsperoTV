@@ -15,7 +15,10 @@ tools/dev.sh image    # once: the CI toolchain in a container
 tools/dev.sh test     # the interface's PC tests
 tools/dev.sh build    # the console app, in build/dev/PPSA99003
 tools/dev.sh all      # build and deploy to the PS5 named by PS5_HOST in .env
+tools/dev.sh live     # the interface in a browser, with keyboard or gamepad
 tools/dev.sh preview  # PNGs of the interface in build/snapshots
+tools/dev.sh compare  # what your change does to those pictures
+tools/dev.sh player-test  # the real player against a stand-in decoder and server
 ```
 
 On Windows, run `.\tools\dev.ps1` with the same commands.

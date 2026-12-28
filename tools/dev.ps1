@@ -6,7 +6,8 @@
   usage: .\tools\dev.ps1 <command> [arguments]      (docs/DEVELOPMENT.md)
 
   Commands, variables and outputs are those of tools/dev.sh: image, doctor,
-  test, build, deploy [--full], all, preview [w h], lint, legacy-test, shell.
+  test, player-test, build, deploy [--full], all, preview [w h],
+  live [port], compare [revision], lint, legacy-test, shell.
   Needs Docker Desktop or Podman Desktop; WSL is not used directly.
 #>
 
@@ -43,13 +44,16 @@ function Get-Setting([string]$Name) {
     return ""
 }
 
-function Invoke-Inside([string[]]$Steps) {
+function Invoke-Inside([string[]]$Steps, [string]$LivePort = "") {
     $build = Join-Path $root "build"
     New-Item -ItemType Directory -Force -Path $build | Out-Null
     $tty = @()
     if (-not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) { $tty = @("-it") }
+    # Only this computer may open the live preview.
+    $publish = @()
+    if ($LivePort) { $publish = @("-p", "127.0.0.1:${LivePort}:${LivePort}", "-e", "LIVE_PORT=$LivePort") }
     $tree = if ($env:TREE) { $env:TREE } else { "/w/app-build" }
-    & $engine run --rm @tty `
+    & $engine run --rm @tty @publish `
         -v "${root}:/src:ro" -v "${build}:/out" -v "${volume}:/w" `
         -e "PS5_HOST=$(Get-Setting PS5_HOST)" -e "FTP_PORT=$(Get-Setting FTP_PORT)" `
         -e "BUILD_JOBS=$(Get-Setting BUILD_JOBS)" -e "TREE=$tree" `
@@ -96,9 +100,27 @@ switch ($command) {
         if ($LASTEXITCODE -eq 0) { "image: $image"; Invoke-Inside @("doctor") }
         else { "image: missing (run .\tools\dev.ps1 image)" }
     }
-    { $_ -in "test", "build", "preview", "lint", "legacy-test" } {
+    { $_ -in "test", "player-test", "build", "preview", "lint", "legacy-test" } {
         Assert-Image
         Invoke-Timed $command (@($command) + $rest)
+    }
+    "live" {
+        Assert-Image
+        $port = "8780"
+        if ($rest.Count -gt 0 -and $rest[0] -match "^[0-9]+$") {
+            $port = $rest[0]
+            $rest = @($rest | Select-Object -Skip 1)
+        }
+        Invoke-Inside (@("live") + $rest) $port
+    }
+    "compare" {
+        Assert-Image
+        $revision = if ($rest.Count -gt 0) { $rest[0] } else { & git -C $root merge-base HEAD origin/main }
+        if (-not $revision) { Fail "no common commit with origin/main: run git fetch origin main, or name a revision" }
+        New-Item -ItemType Directory -Force -Path (Join-Path $root "build") | Out-Null
+        & git -C $root archive -o (Join-Path $root "build/snapshot-base.tar") $revision
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Invoke-Timed "compare" @("compare")
     }
     "deploy" {
         $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -117,7 +139,7 @@ switch ($command) {
         Invoke-Inside @("shell")
     }
     { $_ -in "help", "-h", "--help" } {
-        Get-Content (Join-Path $root "tools/dev.sh") | Select-Object -Skip 5 -First 20 |
+        Get-Content (Join-Path $root "tools/dev.sh") | Select-Object -Skip 5 -First 25 |
             ForEach-Object { $_ -replace "^# ?", "" -replace "tools/dev.sh", ".\tools\dev.ps1" }
     }
     default { Fail "unknown command: $command (.\tools\dev.ps1 help)" }

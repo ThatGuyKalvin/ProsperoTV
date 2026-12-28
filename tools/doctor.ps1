@@ -4,7 +4,7 @@
   SPDX-License-Identifier: GPL-3.0-or-later
 
   Runs the canonical read-only Linux/WSL doctor so both host entry points report
-  the same required and optional tools.
+  the same required tools.
 #>
 
 #requires -Version 5.1

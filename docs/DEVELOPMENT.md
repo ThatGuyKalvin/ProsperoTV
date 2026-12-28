@@ -70,7 +70,21 @@ hash of every file it sent, so it uploads only what changed (usually
 `eboot.bin`). Use `--full` again after the folder on the console was removed.
 `build` leaves out the release ZIP; CI builds that.
 
-## 4. Preview the interface on the PC
+## 4. Use the interface on the PC
+
+```bash
+tools/dev.sh live            # then open http://localhost:8780
+tools/dev.sh live 9000       # on another port
+tools/dev.sh live --reset    # forget what earlier runs saved
+```
+
+The real interface runs in a browser page with demo channels and films, and
+takes a keyboard or a gamepad. The page shows the keys. Playback shows a
+placeholder under the real controls: there is no video or sound. Stop it with
+Ctrl-C, and start it again to see an edit. Without a container, run
+`opengl-ui/tools/host-live.sh`.
+
+## 5. Preview the interface as pictures
 
 ```bash
 tools/dev.sh preview              # pictures of a scripted walk through the interface
@@ -83,7 +97,30 @@ It renders with Mesa's software OpenGL and writes PNG files to
 `build/snapshots/`, replacing the previous set. The first run builds for about
 3 minutes.
 
-## 5. Other commands
+See what a change does to those pictures:
+
+```bash
+tools/dev.sh compare              # since this checkout left origin/main
+tools/dev.sh compare 01.000.130   # since a tag, branch or commit
+```
+
+It draws both revisions and writes `build/snapshot-diff/report/index.html`, with
+before, after and the difference for every picture that changed. Pull requests
+get the same report as the `interface-pictures` artifact.
+
+## 6. Test the player on the PC
+
+```bash
+tools/dev.sh player-test
+tools/dev.sh player-test --gtest_filter='LiveTest.*'
+```
+
+This runs the real player, decoder backend and network code against stand-ins
+for the console's decoders and a local server that drops, stalls and refuses
+streams. [Testing](TESTING.md#the-player-on-a-pc) says what it does not show.
+The first run builds FFmpeg, which takes a few minutes.
+
+## 7. Other commands
 
 | Command | Does |
 | --- | --- |

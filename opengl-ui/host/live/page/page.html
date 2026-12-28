@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<!-- ProsperoTV - The live preview's page.
+     Copyright (C) 2026 ThatGuyKalvin
+     SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ProsperoTV live preview</title>
+<link rel="stylesheet" href="page.css">
+<script src="page.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>ProsperoTV live preview</h1>
+  <span id="state" role="status">Connecting…</span>
+  <span id="pad"></span>
+  <span id="speed"></span>
+</header>
+<main>
+  <canvas id="screen" width="1280" height="720" role="img" aria-label="The interface"></canvas>
+</main>
+<footer>
+  <div id="keys"></div>
+  <p>Keys work while this page has the focus; hold them as you would a button. The buttons above can
+  be pressed too, and a game controller works once a button on it has been pressed.</p>
+</footer>
+<dialog id="keyboard">
+  <form id="typing" autocomplete="off">
+    <label id="title" for="text"></label>
+    <input id="text" autocapitalize="off" autocomplete="off" spellcheck="false">
+    <div>
+      <button type="button" id="cancel">Cancel (Esc)</button>
+      <button type="submit">Done (Enter)</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

@@ -384,6 +384,13 @@ swap("tools/build.sh",
 # refuses for a socket: every fcntl call goes through the wrapper in
 # src/update_kit/console_curl.c.
 swap("tools/build.sh", "wrap_options=()\n", "wrap_options=(--wrap=fcntl)\n")
+# A system function the SDK's stubs list but the console lacks is a null import:
+# the build stops at one nobody reviewed (ps5/check_console_imports.py). It reads
+# the linker's output, where the static libraries' imports are and names are plain.
+swap("tools/build.sh", "\nninja_run\n",
+     "\nninja_run\n"
+     'python3 "$root/tools/check_console_imports.py" --list "$root/tools/console-imports.txt" \\\n'
+     '    "$build/llvm-pie.elf" "${stub_paths[@]}" "$sdk_root"/target/lib/*.so\n')
 # The two programs the app sends to the payload loader (filesystem access and
 # the self-update) are built and packaged with the app.
 swap("tools/build.sh",

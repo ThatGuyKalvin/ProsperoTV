@@ -21,6 +21,15 @@ void cancel_keyboard();
 // How many requests the keyboard has had, and the title of the last one.
 int keyboard_requests();
 const std::string &keyboard_title();
+// The request that is open now, for a stand-in a person types into (host/live).
+struct KeyboardPrompt
+{
+    int id = 0; // its number: a late answer to an earlier request is told apart by it
+    std::string title, placeholder, initial;
+    unsigned max_characters = 0;
+    bool password = false;
+};
+bool keyboard_prompt(KeyboardPrompt *prompt);
 void set_keyboard_available(bool available);
 
 // The stand-in network: every download answers with this file, after this
@@ -56,6 +65,21 @@ void set_unix_time(std::uint64_t seconds);
 void set_monotonic_us(std::uint64_t microseconds);
 // Each reply's first bytes take this long: the monotonic clock jumps by it (0: no stall).
 void set_body_stall_us(std::uint64_t microseconds);
+
+// Another clock for sleeps, times and workers; the walk has a simulated one (walk_clock.hpp).
+// Null: real time. Set it while no worker runs; reset() leaves it alone. A time set above wins.
+class Clock
+{
+  public:
+    virtual ~Clock() = default;
+    virtual void *thread_start(void *(*entry)(void *), void *argument, std::size_t stack_bytes) = 0;
+    virtual int thread_join(void *thread) = 0;
+    virtual int thread_detach(void *thread) = 0;
+    virtual void sleep_ms(unsigned milliseconds) = 0;
+    virtual std::uint64_t unix_time() = 0;
+    virtual std::uint64_t monotonic_us() = 0;
+};
+void set_clock(Clock *clock);
 
 // The stand-in update. offer_update: what the next update_take() answers,
 // once. set_update_progress: what update_poll() answers from now on.

@@ -6,9 +6,11 @@
 //
 // Runs the same interface code as the console build against the PC's stand-in
 // keyboard and network, through Mesa's surfaceless EGL, with a fixed 60 Hz
-// clock. A script of controller inputs walks through every screen and state;
-// the frames it names are written as pictures. A picture from here shows what
-// the code draws. It is not a console result.
+// clock. Time is simulated for the interface's workers too (walk_clock.hpp) and
+// starts at a fixed date, so the same code draws the same pictures on every
+// run, however busy the machine is. A script of controller inputs walks through
+// every screen and state; the frames it names are written as pictures. A
+// picture from here shows what the code draws. It is not a console result.
 
 #include "core/save_file.hpp"
 #include "gfx/gl_program.hpp"
@@ -17,6 +19,7 @@
 #include "host_preview.hpp"
 #include "tv/app.hpp"
 #include "tv/i18n.hpp"
+#include "walk_clock.hpp"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -25,13 +28,12 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb/stb_image_write.h"
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace
@@ -89,7 +91,8 @@ struct Step
     Direction nav = Direction::none;
     const char *capture = nullptr;
     void (*before)() = nullptr;
-    bool hold = false; // the button stays down for the whole wait
+    bool hold = false;         // the button stays down for the whole wait
+    const char *row = nullptr; // first Down or Up (`nav`) to the Settings row of this title
 };
 
 constexpr std::uint32_t bit(Action action)
@@ -116,6 +119,12 @@ Step hold(Action action, float wait, const char *capture = nullptr)
 Step change(void (*before)(), float wait = 0.5f, const char *capture = nullptr)
 {
     return {wait, 0, Direction::none, capture, before};
+}
+
+// By title: rows added to the page later do not move the picture to another one.
+Step setting(const char *row, Direction direction, float wait, const char *capture = nullptr)
+{
+    return {wait, 0, direction, capture, nullptr, false, row};
 }
 
 std::string g_playlist;
@@ -222,7 +231,10 @@ const Step kWalk[] = {
     // ---- Sources ----
     press(Action::page_next, 1.1f, "19-sources"),
     look(0.7f, "20-sources-playlist"),
-    press(Action::r3, 0.6f, "20a-guide-timing"),
+    press(Action::north, 0.3f), // the source's menu, down to its guide timing
+    move(Direction::down, 0.2f),
+    move(Direction::down, 0.2f),
+    press(Action::confirm, 0.6f, "20a-guide-timing"),
     move(Direction::right, 0.4f, "20b-guide-plus-30"),
     move(Direction::down, 0.2f),
     move(Direction::left, 0.4f, "20c-catchup-minus-30"),
@@ -231,7 +243,12 @@ const Step kWalk[] = {
     press(Action::confirm, 0.2f),
     press(Action::back, 0.4f),
     move(Direction::down, 0.7f, "21-sources-account"),
-    press(Action::jump_next, 0.7f, "21a-user-agent-presets"),
+    press(Action::north, 0.3f), // its menu, down to the HTTP settings
+    move(Direction::down, 0.2f),
+    move(Direction::down, 0.2f),
+    move(Direction::down, 0.2f),
+    move(Direction::down, 0.2f),
+    press(Action::confirm, 0.7f, "21a-user-agent-presets"),
     move(Direction::down, 0.3f),
     move(Direction::down, 0.7f, "21b-user-agent-smarters"),
     press(Action::back),
@@ -247,31 +264,14 @@ const Step kWalk[] = {
     move(Direction::up, 0.2f),
     move(Direction::up, 0.2f),
     press(Action::confirm, 0.4f),
-    // The end of the page: Troubleshooting and its switch, then back to the top.
-    move(Direction::down, 0.15f),
-    move(Direction::down, 0.15f),
-    move(Direction::down, 0.15f),
-    move(Direction::down, 0.15f),
-    move(Direction::down, 0.15f),
-    move(Direction::down, 0.15f),
-    move(Direction::down, 0.15f),
-    move(Direction::down, 0.15f),
-    move(Direction::down, 0.7f, "25a-settings-diagnostic-log"),
-    move(Direction::down, 0.15f),
-    move(Direction::down, 0.7f, "45-settings-playback"),
-    move(Direction::down, 0.7f, "62-settings-live-preview"),
+    // Further down the page: Troubleshooting and its switch, then back to the top.
+    setting("Start on the last channel", Direction::down, 0.7f, "45-settings-playback"),
+    setting("Live previews", Direction::down, 0.7f, "62-settings-live-preview"),
+    setting("Diagnostic log", Direction::down, 0.7f, "25a-settings-diagnostic-log"),
     // Turned on: the page says so at the bottom, and so does every other one.
     press(Action::confirm, 0.7f, "25b-settings-diagnostic-log-on"),
     press(Action::confirm, 0.4f),
-    move(Direction::up, 0.15f),
-    move(Direction::up, 0.15f),
-    move(Direction::up, 0.15f),
-    move(Direction::up, 0.15f),
-    move(Direction::up, 0.15f),
-    move(Direction::up, 0.15f),
-    move(Direction::up, 0.15f),
-    move(Direction::up, 0.15f),
-    move(Direction::up, 0.3f),
+    setting("Reduce motion", Direction::up, 0.3f),
     // ---- About ----
     press(Action::page_next, 1.1f, "32-about"),
     // ---- the states that are hard to reach on purpose ----
@@ -358,14 +358,32 @@ const Step kWalk[] = {
     move(Direction::down),
     press(Action::confirm),
     press(Action::confirm, 0.8f, "61-vod-episodes"),
-    change([]() { g_model->use_saved_source(1); }, 0.7f),
+    // Back to the playlist: the pictures after the walk need its channels.
+    change([]() { g_model->use_saved_source(2); }, 0.7f),
     press(Action::back, 0.7f),
 };
 
 } // namespace
 
+// The catalog store stamps its files with the C library's clock, not the
+// platform's: once the walk has begun, that is the walk's clock as well.
+static bool g_walking = false;
+extern "C" std::time_t time(std::time_t *result) noexcept
+{
+    std::timespec real{};
+    clock_gettime(CLOCK_REALTIME, &real);
+    const std::time_t now =
+        g_walking ? static_cast<std::time_t>(ptv::platform::unix_time()) : real.tv_sec;
+    if (result != nullptr)
+        *result = now;
+    return now;
+}
+
 int main(int argc, char **argv)
 {
+    // Local times are drawn in UTC, wherever this runs.
+    setenv("TZ", "UTC0", 1);
+    tzset();
     if (const auto value = std::getenv("TV_SYSTEM_LANGUAGE"))
         ptv::set_console_language(std::atoi(value));
     if (argc < 4)
@@ -471,7 +489,11 @@ int main(int argc, char **argv)
     }
 
     host::reset();
-    host::set_network(true, g_playlist, 600);
+    host::WalkClock clock(static_cast<std::uint64_t>(ptv::xmltv_time("20261007163000 +0000")));
+    host::set_clock(&clock);
+    g_walking = true;
+    // Longer than the first picture of the walk waits: it shows the download.
+    host::set_network(true, g_playlist, 1200);
     // The app has no list of its own: the tour starts with a playlist added.
     host::add_playlist_source(data_dir);
     {
@@ -543,6 +565,8 @@ int main(int argc, char **argv)
     ptv::Frame frame;
     std::vector<unsigned char> pixels(static_cast<std::size_t>(width * height * 4));
     stbi_flip_vertically_on_write(1);
+    // Unfiltered rows: compare-snapshots.py unpacks them without a per-byte loop.
+    stbi_write_force_png_filter = 0;
     bool ok = true;
     // Renders the frame as it was last recorded.
     const auto render_drawn = [&](const std::string &name)
@@ -579,7 +603,7 @@ int main(int argc, char **argv)
         for (unsigned i = 0; i < 350; ++i)
         {
             app.update({}, kDt, feedback);
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            clock.advance_us(5000);
         }
         const auto tick = [&](hui::Action action, hui::Direction direction = hui::Direction::none)
         {
@@ -592,7 +616,10 @@ int main(int argc, char **argv)
         };
         for (unsigned i = 0; app.tab() != 4 && i < 7; ++i)
             tick(Action::page_next);
-        tick(Action::r3);
+        tick(Action::north); // the source's menu, down to its guide timing
+        tick(Action::down, Direction::down);
+        tick(Action::down, Direction::down);
+        tick(Action::confirm);
         tick(Action::right, Direction::right);
         tick(Action::down, Direction::down);
         tick(Action::left, Direction::left);
@@ -627,7 +654,7 @@ int main(int argc, char **argv)
         tick(Action::confirm);
         tick(Action::down, Direction::down);
         tick(Action::confirm);
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        clock.advance_us(300000);
         app.update({}, kDt, feedback);
         render("sharing-receive");
         tick(Action::back);
@@ -637,42 +664,59 @@ int main(int argc, char **argv)
         return ok ? 0 : 1;
     }
     long frames = 0;
-    for (const Step &step : kWalk)
+    const auto play = [&](float seconds, std::uint32_t press, Direction nav, bool hold)
     {
-        if (step.before != nullptr)
-            step.before();
-        const int count = std::max(1, static_cast<int>(step.wait / kDt + 0.5f));
+        const int count = std::max(1, static_cast<int>(seconds / kDt + 0.5f));
         for (int i = 0; i < count; ++i, ++frames)
         {
             hui::InputFrame input;
             input.connected = true;
             if (i == 0)
             {
-                input.pressed = step.press;
-                input.held = step.press;
-                input.nav = step.nav;
+                input.pressed = press;
+                input.held = press;
+                input.nav = nav;
             }
-            else if (step.hold)
+            else if (hold)
             {
-                input.held = step.press;
+                input.held = press;
             }
             feedback.clear();
             app.update(input, kDt, feedback);
-            // The stand-in download runs in real time on its own thread: one
-            // simulated frame takes a real one, so both clocks agree.
-            std::this_thread::sleep_for(std::chrono::microseconds(16667));
+            clock.advance_us(16667);
+        }
+    };
+    for (const Step &step : kWalk)
+    {
+        if (step.before != nullptr)
+            step.before();
+        if (step.row != nullptr)
+        {
+            int moves = 0;
+            while (app.settings_row() != ptv::tr(step.row) && moves++ < 100)
+                play(0.15f, 0, step.nav, false);
+            if (app.settings_row() != ptv::tr(step.row))
+            {
+                std::fprintf(stderr, "the walk did not find the setting \"%s\"\n", step.row);
+                ok = false;
+            }
+            play(step.wait, 0, Direction::none, false);
+        }
+        else
+        {
+            play(step.wait, step.press, step.nav, step.hold);
         }
         if (step.capture != nullptr)
             render(step.capture);
     }
-    // A synthetic moving picture exercises the same preview texture path.
-    host::set_preview(true);
+    // A synthetic picture exercises the same preview texture path.
+    host::set_preview(true, false);
     app.stop_preview();
     for (int i = 0; i < 120; ++i)
     {
         hui::InputFrame input;
         app.update(input, kDt, feedback);
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        clock.advance_us(16667);
     }
     render("63-live-preview");
     app.stop_preview();

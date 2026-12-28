@@ -7,6 +7,9 @@
 #
 # KIT the ps5-homebrew-ui checkout (default: fetched at its pinned commit by tools/fetch-kit.sh)
 # TV  the ProsperoTV checkout      (default: the repository this folder is in)
+#
+# The same code gives the same bytes on every run on one machine: the walk's time
+# is simulated (host/walk_clock.hpp). tools/snapshot-diff.sh compares two revisions.
 
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -24,6 +27,8 @@ if [[ ${HOST_SANITIZE:-0} == 1 ]]; then
     build="$root/build/host-sanitize"
 fi
 mkdir -p "$build/obj"
+# Paths below the checkout do not count: another copy of it finds the same objects in ccache.
+export CCACHE_BASEDIR=${CCACHE_BASEDIR:-$tv}
 
 includes="-I$root/src -I$root/host -I$kit/src -I$kit/third_party -I$tv/include -I$tv/vendor/qrcodegen -I$expat/include -I$text/include/harfbuzz -I$text/include/fribidi"
 {
@@ -38,7 +43,9 @@ includes="-I$root/src -I$root/host -I$kit/src -I$kit/third_party -I$tv/include -
     objects=()
     edge() {
         local source=$1 flags=$2
-        local object="$build/obj/$(echo "${source#/}" | tr '/' '_').o"
+        # Named from the checkout down: a whole path can be too long for one file name.
+        local name=${source#"$tv"/}
+        local object="$build/obj/$(echo "${name#/}" | tr '/' '_').o"
         echo "build $object: cxx $source"
         echo "  flags = $flags"
         objects+=("$object")
@@ -74,7 +81,8 @@ output=${1:-"$root/build/snapshots"}
 mkdir -p "$output"
 cp "$root/ps5/sce_sys/icon0.png" "$output/test-logo.png"
 playlist="$root/build/sample.m3u"
-[[ -f $playlist ]] || python3 "$root/tools/make-sample-playlist.py" "$playlist"
+maker="$root/tools/make-sample-playlist.py"
+[[ -f $playlist && ! $maker -nt $playlist ]] || python3 "$maker" "$playlist"
 # The software GL driver keeps memory until exit; only the app's own errors count.
 ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
     EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \

@@ -3,7 +3,7 @@
 # Copyright (C) 2026 ThatGuyKalvin
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# usage: inside.sh sync|test|build|preview|lint|legacy-test|deploy|doctor|shell [arguments]
+# usage: inside.sh sync|test|player-test|build|preview|live|compare|lint|legacy-test|deploy|doctor|shell [arguments]
 #
 # /src  the checkout (read-only)
 # /out  the checkout's build/ folder (outputs are copied here)
@@ -55,6 +55,10 @@ case $step in
         sync_tree
         HOST_CXX=clang++-18 bash "$tv/opengl-ui/tools/run-tests.sh" "$@"
         ;;
+    player-test)
+        sync_tree
+        HOST_CC=clang-18 HOST_CXX=clang++-18 bash "$tv/tools/run-player-tests.sh" "$@"
+        ;;
     build)
         sync_tree
         mkdir -p "$TREE"
@@ -72,6 +76,22 @@ case $step in
         mkdir -p /out/snapshots
         rsync -r --delete "$tv/opengl-ui/build/snapshots/" /out/snapshots/
         printf 'Pictures: build/snapshots (%s files)\n' "$(find /out/snapshots -name '*.png' | wc -l)"
+        ;;
+    live)
+        sync_tree
+        export HOST_CXX=clang++-18
+        # exec: Ctrl-C and the container's stop signal reach the program.
+        exec bash "$tv/opengl-ui/tools/host-live.sh" "${LIVE_PORT:-8780}" --bind 0.0.0.0 "$@"
+        ;;
+    compare)
+        # The base comes as an archive made on the host: a worktree's .git points outside /src.
+        sync_tree
+        status=0
+        HOST_CXX=clang++-18 bash "$tv/opengl-ui/tools/snapshot-diff.sh" /out/snapshot-base.tar || status=$?
+        mkdir -p /out/snapshot-diff
+        rsync -r --delete "$tv/opengl-ui/build/snapshot-diff/" /out/snapshot-diff/
+        [[ $status -le 1 ]] || exit "$status"
+        printf 'Report: build/snapshot-diff/report/index.html\n'
         ;;
     lint)
         sync_tree
