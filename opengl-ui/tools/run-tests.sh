@@ -15,6 +15,7 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 kit=$(bash "$root/tools/fetch-kit.sh")
 tv=$(cd -- "${TV:-$root/..}" && pwd)
+source "$root/../tools/share-ccache.sh" "$tv"
 cxx=$(command -v "${HOST_CXX:-clang++}")
 cache=$(command -v ccache || true)
 gtest=$(bash "$tv/tools/setup-test-dependencies.sh" | tail -1)
@@ -23,9 +24,10 @@ text=$(bash "$root/tools/setup-text-dependencies.sh")
 build="$root/build/tests"
 mkdir -p "$build/obj"
 
-sanitize="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
+sanitize="-fsanitize=address,undefined -fno-omit-frame-pointer -g -ffile-prefix-map=$tv=."
 includes="-I$root/src -I$root/ps5/src -I$root/host -I$kit/src -I$kit/third_party -I$tv/include -I$tv/vendor/qrcodegen -I$expat/include -I$text/include/harfbuzz -I$text/include/fribidi"
 {
+    echo "builddir = $build"
     echo "rule cxx"
     echo "  command = $cache $cxx -std=c++20 -O1 $sanitize \$flags $includes -MD -MF \$out.d -c \$in -o \$out"
     echo "  depfile = \$out.d"
@@ -75,7 +77,7 @@ includes="-I$root/src -I$root/ps5/src -I$root/host -I$kit/src -I$kit/third_party
     echo "default $build/tv_tests"
 } > "$build/build.ninja"
 
-if ! ninja -j "${BUILD_JOBS:-4}" -C "$build" > "$build/build.log" 2>&1; then
+if ! (cd "$tv" && ninja -j "${BUILD_JOBS:-4}" -f "$build/build.ninja") > "$build/build.log" 2>&1; then
     grep -E 'error|FAILED' -A12 "$build/build.log" | head -150 >&2
     exit 1
 fi

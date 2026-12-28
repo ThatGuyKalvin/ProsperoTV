@@ -161,6 +161,21 @@ make -C ../prosperotv-ui-build app    # dist/PPSA99003 and its ZIP
 python3 tools/dev/ps5-deploy.py ../prosperotv-ui-build/dist/PPSA99003 --host <address>
 ```
 
+### Several checkouts
+
+The PC tests of a second checkout or worktree find in ccache what the first one
+compiled (`tools/share-ccache.sh`). File names in test failures and sanitizer
+traces start at the checkout's root, so for a debugger start it there.
+
+The app's build tree does not share: asserts in the libraries put the path
+of their source in `eboot.bin`, and sharing changes that text. For a build that
+is not released, share by hand:
+
+```bash
+tree=$(realpath ../prosperotv-ui-build)
+CCACHE_BASEDIR=$tree CCACHE_NOHASHDIR=1 make -C "$tree" app
+```
+
 ## Troubleshooting
 
 - **`no prosperotv-dev image yet`**: run `tools/dev.sh image`, and again after

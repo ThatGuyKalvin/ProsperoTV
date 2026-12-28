@@ -10,7 +10,10 @@
 # Job "player" runs the real player and controller code on the runner, and job
 # "pictures" reports what a pull request changes in the interface's pictures;
 # a release waits for neither.
-# Both builds keep their compiler cache between runs, each its own.
+# Every job keeps its compiler cache between runs, each its own: a new entry per run.
+# What takes long to make and rarely changes (the PC build of FFmpeg, the baked
+# fonts) has an entry named by the scripts that make it, saved only when there was
+# none. One job saves it and the other only restores it, so two never race.
 # Copyright (C) 2026 BlackBearReloaded
 # SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -86,6 +89,14 @@ jobs:
         run: |
           echo "USE_CCACHE=1" >> "$GITHUB_ENV"
           ccache --zero-stats
+
+      # Job "player" restores this too. The scripts check what they find, and build it when it is
+      # missing or not theirs. The runner's compiler and OpenSSL are part of it: hence its version.
+      - name: Restore FFmpeg for the PC tests
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .deps/ffmpeg-host/root
+          key: ffmpeg-host-ubuntu24.04-${{ runner.arch }}-${{ hashFiles('tools/setup-audio-dependencies.sh', 'tools/patch-ffmpeg-*.py') }}
 
       - name: Read app identity and version
         shell: bash
@@ -281,6 +292,14 @@ jobs:
             echo "artifact=${GITHUB_REPOSITORY##*/}-app-$CONTENT_VERSION-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
           fi
 
+      # Job "pictures" restores them too. A release bakes its own.
+      - name: Restore the baked fonts
+        if: github.ref_type != 'tag'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: opengl-ui/build/fonts
+          key: baked-fonts-${{ hashFiles('opengl-ui/tools/bake-fonts.sh', 'opengl-ui/tools/font-baker/**', 'opengl-ui/tools/cjk-ranges.py', 'opengl-ui/tools/fetch-*.sh', 'opengl-ui/tools/kit-text.patch', 'opengl-ui/tools/setup-text-dependencies.sh') }}
+
       - name: Test the interface and its logic
         run: |
           HOST_CXX=clang++-18 bash opengl-ui/tools/run-tests.sh
@@ -381,16 +400,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes clang-18 lld-18 llvm-18 ninja-build cmake make ccache pkg-config curl tar xz-utils bzip2 ffmpeg libssl-dev
 
-      - name: Restore FFmpeg, libcurl and the compiler cache
+      - name: Restore compiler cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: |
-            .deps/ccache
-            .deps/ffmpeg-host
-            .deps/curl-host
-          key: player-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/setup-audio-dependencies.sh', 'tools/patch-ffmpeg-*.py', 'tools/run-player-tests.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .deps/ccache
+          key: ccache-player-${{ runner.os }}-${{ runner.arch }}-clang18-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            player-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/setup-audio-dependencies.sh', 'tools/patch-ffmpeg-*.py', 'tools/run-player-tests.sh') }}-
+            ccache-player-${{ runner.os }}-${{ runner.arch }}-clang18-
+
+      # Saved by job "build".
+      - name: Restore FFmpeg for the PC tests
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .deps/ffmpeg-host/root
+          key: ffmpeg-host-ubuntu24.04-${{ runner.arch }}-${{ hashFiles('tools/setup-audio-dependencies.sh', 'tools/patch-ffmpeg-*.py') }}
+
+      # run-player-tests.sh builds it, and says how.
+      - name: Restore libcurl for the PC tests
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .deps/curl-host
+          key: curl-host-ubuntu24.04-${{ runner.arch }}-${{ hashFiles('tools/run-player-tests.sh') }}
 
       - name: Test the controller code
         run: HOST_CC=clang-18 HOST_CXX=clang++-18 bash tools/run-input-tests.sh
@@ -427,6 +457,13 @@ jobs:
           key: ccache-pictures-${{ runner.os }}-${{ runner.arch }}-clang18-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ccache-pictures-${{ runner.os }}-${{ runner.arch }}-clang18-
+
+      # Saved by job "app".
+      - name: Restore the baked fonts
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: opengl-ui/build/fonts
+          key: baked-fonts-${{ hashFiles('opengl-ui/tools/bake-fonts.sh', 'opengl-ui/tools/font-baker/**', 'opengl-ui/tools/cjk-ranges.py', 'opengl-ui/tools/fetch-*.sh', 'opengl-ui/tools/kit-text.patch', 'opengl-ui/tools/setup-text-dependencies.sh') }}
 
       # A changed picture is not a failure: the reviewer looks at the report.
       - name: Draw both revisions and compare them
