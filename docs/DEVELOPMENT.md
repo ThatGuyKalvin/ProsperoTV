@@ -126,6 +126,7 @@ The first run builds FFmpeg, which takes a few minutes.
 | --- | --- |
 | `tools/dev.sh lint` | `make lint`: format and file headers, plus clang-tidy on amd64 hosts (`LINT_SKIP_TIDY=1` skips it) |
 | `tools/dev.sh legacy-test` | `make test`: the shared sources' host tests |
+| `tools/dev.sh deps` | what the shared dependency store holds and who uses it; `deps prune` removes what nobody does |
 | `tools/dev.sh shell` | a shell in the container, in the synced tree (`/w/tv`) |
 | `tools/dev.sh help` | every command and variable |
 
@@ -139,6 +140,32 @@ prosperotv-work` (or `docker volume rm`) starts afresh.
 `deploy` runs on the host when it has Python 3 (the container engine's VM may
 not reach the local network), else in the container. By hand:
 `python3 tools/dev/ps5-deploy.py build/dev/PPSA99003 --host <address>`.
+
+### Shared dependencies
+
+Finished third-party dependencies (FFmpeg, HarfBuzz, the UI kit, the baked
+fonts, the SDKs and ports) are built once and kept in a store beside the
+compiler cache, `/w/deps`. Checkouts and build trees link to them from their
+usual `.deps` folders. An entry's name carries a hash of its setup script,
+patches and compiler, so branches with different versions work side by side: a
+change makes a new entry and leaves the old one alone. Several builds may start
+at once: one builds an entry, the others wait for it. An entry that something
+wrote to by mistake is built again and replaced the next time it is asked for.
+
+A checkout that already has a real `.deps` folder keeps using it; delete the
+folder to move to the store. `deps prune` removes entries that no tree links
+to and no build asked for in 7 days (`--days N`; `--dry-run` only tells).
+
+Outside the container, set `PROSPEROTV_DEPS` to a folder of your choice, for
+example `export PROSPEROTV_DEPS=~/.cache/prosperotv-deps`, and look after it
+with `python3 tools/deps_store.py list` or `prune`. Without the variable each
+checkout and build tree fetches and builds its own, as CI does.
+
+To add a dependency, give it a setup script and a recipe in
+`tools/deps_store.py`. The recipe lists every file the script reads: the script
+runs in a folder that holds nothing else. Before the script looks at `.deps` it
+calls `deps_store.py link`, as the others do; without that it could write into
+an entry that other checkouts use.
 
 ## Native Linux
 

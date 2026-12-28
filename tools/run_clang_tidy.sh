@@ -16,7 +16,7 @@ fi
 
 bash "$root/tools/setup-native-dependencies.sh" >/dev/null
 bash "$root/tools/setup-audio-dependencies.sh" >/dev/null
-bash "$root/tools/setup-pacbrew-dependencies.sh" --environment >/dev/null
+bash "$root/tools/setup-pacbrew-dependencies.sh" --all >/dev/null
 sdk="$root/.deps/native/ps5-payload-sdk"
 zlib="$root/.deps/native/zlib/root/usr/include"
 pacbrew="$root/.deps/pacbrew/v0.40.2/sysroot/user/homebrew/include"

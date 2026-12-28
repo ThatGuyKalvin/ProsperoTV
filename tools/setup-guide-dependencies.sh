@@ -14,6 +14,8 @@ source="$cache/expat-$version"
 build="$cache/$target-build"
 prefix="$cache/$target"
 stamp=$(sha256sum "${BASH_SOURCE[0]}" | cut -d' ' -f1)
+# Use the store all checkouts share (tools/deps_store.py is missing where it runs this).
+[[ ! -f $root/tools/deps_store.py ]] || python3 "$root/tools/deps_store.py" link "expat-$target"
 if [[ -f $prefix/.complete && $(<"$prefix/.complete") == "$stamp" ]]; then
     printf '%s\n' "$prefix"
     exit 0

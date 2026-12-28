@@ -76,7 +76,7 @@ if ! (cd "$tv" && ninja -j "${BUILD_JOBS:-4}" -f "$build/build.ninja") > "$build
 fi
 grep -E 'warning' -A5 "$build/build.log" | head -60 >&2 || true
 
-fonts=$(bash "$root/tools/bake-fonts.sh" 2>/dev/null)
+fonts=$(bash "$root/tools/bake-fonts.sh")
 output=${1:-"$root/build/snapshots"}
 mkdir -p "$output"
 cp "$root/ps5/sce_sys/icon0.png" "$output/test-logo.png"

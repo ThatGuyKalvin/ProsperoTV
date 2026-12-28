@@ -15,6 +15,8 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 commit=f8d157532fbfaeda587e826d4cd5b21a49186f7c
 out="$root/.deps/fonts/noto-cjk-$commit"
 base="https://raw.githubusercontent.com/notofonts/noto-cjk/$commit/Sans"
+# Use the store all checkouts share (tools/deps_store.py is missing where it runs this).
+[[ ! -f $root/../tools/deps_store.py ]] || python3 "$root/../tools/deps_store.py" link cjk-fonts
 mkdir -p "$out"
 while read -r hash path; do
     [[ -n $hash ]] || continue

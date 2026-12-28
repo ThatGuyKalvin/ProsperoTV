@@ -7,7 +7,7 @@
 
   Commands, variables and outputs are those of tools/dev.sh: image, doctor,
   test, player-test, build, deploy [--full], all, preview [w h],
-  live [port], compare [revision], lint, legacy-test, shell.
+  live [port], compare [revision], lint, legacy-test, deps [prune], shell.
   Needs Docker Desktop or Podman Desktop; WSL is not used directly.
 #>
 
@@ -134,12 +134,16 @@ switch ($command) {
         Invoke-Deploy $rest
         Write-Host ("==> deploy: {0} s" -f [int]$watch.Elapsed.TotalSeconds)
     }
+    "deps" {
+        Assert-Image
+        Invoke-Inside (@("deps") + $rest)
+    }
     "shell" {
         Assert-Image
         Invoke-Inside @("shell")
     }
     { $_ -in "help", "-h", "--help" } {
-        Get-Content (Join-Path $root "tools/dev.sh") | Select-Object -Skip 5 -First 25 |
+        Get-Content (Join-Path $root "tools/dev.sh") | Select-Object -Skip 5 -First 26 |
             ForEach-Object { $_ -replace "^# ?", "" -replace "tools/dev.sh", ".\tools\dev.ps1" }
     }
     default { Fail "unknown command: $command (.\tools\dev.ps1 help)" }

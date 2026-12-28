@@ -47,6 +47,8 @@ ranlib=$(command -v llvm-ranlib-18 || command -v llvm-ranlib || command -v ranli
     exit 2
 }
 
+# Use the store all checkouts share (tools/deps_store.py is missing where it runs this).
+[[ ! -f $root/tools/deps_store.py ]] || python3 "$root/tools/deps_store.py" link native
 mkdir -p "$cache"
 if ! $skip_sdk && [[ ! -x "$sdk/bin/prospero-lld" ]]; then
     archive="$cache/ps5-payload-sdk.zip"

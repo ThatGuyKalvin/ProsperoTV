@@ -15,6 +15,8 @@ suffix=audio
 build="$root/.deps/ffmpeg-$suffix/build"
 prefix="$root/.deps/ffmpeg-$suffix/root"
 stamp=$(cat "${BASH_SOURCE[0]}" "$root/tools/patch-ffmpeg-hls.py" "$root/tools/patch-ffmpeg-color.py" | sha256sum | cut -d' ' -f1)
+# Use the store all checkouts share (tools/deps_store.py is missing where it runs this).
+[[ ! -f $root/tools/deps_store.py ]] || python3 "$root/tools/deps_store.py" link "ffmpeg-$target"
 if [[ -f $prefix/.complete && $(<"$prefix/.complete") == "$stamp" && -f $prefix/lib/libavformat.a && -f $prefix/lib/libavfilter.a ]]; then
     exit 0
 fi

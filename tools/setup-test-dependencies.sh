@@ -23,6 +23,8 @@ for command in wget sha256sum tar; do
     }
 done
 
+# Use the store all checkouts share (tools/deps_store.py is missing where it runs this).
+[[ ! -f $root/tools/deps_store.py ]] || python3 "$root/tools/deps_store.py" link googletest
 mkdir -p "$directory"
 if [[ -f $archive ]] &&
     ! printf '%s  %s\n' "$hash" "$archive" | sha256sum --check --strict >/dev/null 2>&1; then

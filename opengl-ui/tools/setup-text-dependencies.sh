@@ -6,6 +6,8 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cache="$root/.deps/text-download"
 out="$root/.deps/text-host"
+# Use the store all checkouts share (tools/deps_store.py is missing where it runs this).
+[[ ! -f $root/../tools/deps_store.py ]] || python3 "$root/../tools/deps_store.py" link text-host
 mkdir -p "$cache" "$out"
 fetch() {
     local file=$1 hash=$2 url=$3
