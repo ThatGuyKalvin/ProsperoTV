@@ -1,0 +1,116 @@
+/* ProsperoTV - The live preview's page.
+ * Copyright (C) 2026 ThatGuyKalvin
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+:root {
+  color-scheme: dark;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: #14161a;
+  color: #e6e8eb;
+  font: 14px/1.4 system-ui, sans-serif;
+}
+header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  align-items: baseline;
+  padding: 8px 16px;
+}
+h1 {
+  margin: 0;
+  font-size: 15px;
+}
+#state.off {
+  color: #ffb4a6;
+}
+#speed {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+#pad,
+#speed,
+footer p {
+  color: #a4abb5;
+}
+main {
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  background: #000;
+}
+canvas {
+  display: block;
+  /* As large as fits, never cropped, in the picture's own shape. */
+  max-width: 100%;
+  max-height: calc(100vh - 150px);
+}
+footer {
+  padding: 10px 16px;
+}
+footer p {
+  margin: 8px 0 0;
+}
+#keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+button {
+  padding: 4px 10px;
+  border: 1px solid #3b414a;
+  border-radius: 4px;
+  background: #21252b;
+  color: inherit;
+  font: inherit;
+}
+#keys button {
+  touch-action: none;
+  user-select: none;
+}
+#keys button.down {
+  background: #e6e8eb;
+  color: #14161a;
+}
+kbd {
+  margin-left: 6px;
+  font: 12px ui-monospace, monospace;
+  opacity: 0.75;
+}
+dialog {
+  width: min(560px, 90vw);
+  border: 1px solid #3b414a;
+  border-radius: 8px;
+  background: #21252b;
+  color: inherit;
+}
+dialog::backdrop {
+  background: rgb(0 0 0 / 50%);
+}
+dialog form {
+  display: grid;
+  gap: 12px;
+}
+dialog input {
+  width: 100%;
+  padding: 8px;
+  border: 1px solid #5b636e;
+  border-radius: 4px;
+  background: #14161a;
+  color: inherit;
+  font: inherit;
+  font-size: 16px;
+}
+dialog div {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

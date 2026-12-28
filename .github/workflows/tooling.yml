@@ -7,6 +7,9 @@
 # contentVersion, also publishes: job "release" attaches the ZIP job "app"
 # built, with its checksum, to a GitHub Release. Nothing built anywhere else is
 # ever attached, and a release that already has a ZIP is never changed.
+# Job "player" runs the real player and controller code on the runner, and job
+# "pictures" reports what a pull request changes in the interface's pictures;
+# a release waits for neither.
 # Both builds keep their compiler cache between runs, each its own.
 # Copyright (C) 2026 BlackBearReloaded
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -358,6 +361,94 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
+
+  player:
+    name: Test the player on a PC
+    # Not on a run for the compiler cache snapshots: they are published only when every job passed.
+    if: ${{ !inputs.snapshot }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.deps/ccache
+      CCACHE_MAXSIZE: 200M
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang-18 lld-18 llvm-18 ninja-build cmake make ccache pkg-config curl tar xz-utils bzip2 ffmpeg libssl-dev
+
+      - name: Restore FFmpeg, libcurl and the compiler cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            .deps/ccache
+            .deps/ffmpeg-host
+            .deps/curl-host
+          key: player-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/setup-audio-dependencies.sh', 'tools/patch-ffmpeg-*.py', 'tools/run-player-tests.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            player-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/setup-audio-dependencies.sh', 'tools/patch-ffmpeg-*.py', 'tools/run-player-tests.sh') }}-
+
+      - name: Test the controller code
+        run: HOST_CC=clang-18 HOST_CXX=clang++-18 bash tools/run-input-tests.sh
+
+      # A slower clock than on a desk: the runner has fewer processors.
+      - name: Test the player against a stand-in decoder and server
+        run: HOST_CC=clang-18 HOST_CXX=clang++-18 PLAYER_TEST_SPEED=3 bash tools/run-player-tests.sh
+
+  pictures:
+    name: Compare the interface's pictures
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.deps/ccache
+      CCACHE_MAXSIZE: 200M
+
+    steps:
+      # The merge commit and its parents: the first is the branch the change goes to.
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang-18 lld-18 llvm-18 ninja-build meson cmake make ccache pkg-config curl tar unzip xz-utils bzip2 libsqlite3-dev libpng-dev libjpeg-dev zlib1g-dev libssl-dev libegl-dev libgl-dev libegl-mesa0 libgl1-mesa-dri
+
+      - name: Restore compiler cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .deps/ccache
+          key: ccache-pictures-${{ runner.os }}-${{ runner.arch }}-clang18-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-pictures-${{ runner.os }}-${{ runner.arch }}-clang18-
+
+      # A changed picture is not a failure: the reviewer looks at the report.
+      - name: Draw both revisions and compare them
+        shell: bash
+        run: |
+          status=0
+          HOST_CXX=clang++-18 bash opengl-ui/tools/snapshot-diff.sh HEAD^1 || status=$?
+          report=opengl-ui/build/snapshot-diff/report
+          [[ ! -f $report/summary.md ]] || cat "$report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          [[ $status -ne 1 ]] || echo "::notice title=Interface pictures::Some pictures changed; see the interface-pictures artifact."
+          [[ $status -le 1 ]]
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: interface-pictures
+          path: |
+            opengl-ui/build/snapshot-diff/report
+            opengl-ui/build/snapshot-diff/*.log
+          if-no-files-found: ignore
+          retention-days: 14
 
   release:
     name: GitHub release

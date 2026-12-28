@@ -408,7 +408,8 @@ To build natively on Ubuntu, Debian, or WSL:
 sudo apt update
 sudo apt install clang-18 clang-format-18 clang-tidy-18 curl git lld-18 make \
   pkg-config python3 python3-pip python3-venv tar unzip wget libsqlite3-dev \
-  cmake ninja-build libpng-dev libjpeg-dev zlib1g-dev
+  cmake ninja-build ffmpeg libpng-dev libjpeg-dev zlib1g-dev libssl-dev \
+  libavcodec-dev libswresample-dev
 ```
 
 The build downloads, verifies, and caches the public PS5 Payload SDK, zlib,
@@ -516,7 +517,7 @@ data copied from the console.
 ## Test and quality gates
 
 ```bash
-make test                      # GoogleTest unit suite and Python integration tests
+make test                      # every host test; the first run builds FFmpeg and libcurl
 make lint                      # formatting, static analysis, metadata, and shell checks
 opengl-ui/tools/run-tests.sh   # the interface and its logic, under ASan and UBSan
 ```

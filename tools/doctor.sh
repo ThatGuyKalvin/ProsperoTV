@@ -3,7 +3,7 @@
 # Copyright (C) 2026 BlackBearReloaded
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Reports required and optional host tools without downloading or changing them.
+# Reports the host tools that building and testing need, without downloading or changing them.
 
 set -euo pipefail
 
@@ -18,16 +18,6 @@ required() {
     else
         printf '[MISSING] %-13s %s\n' "$command" "$purpose"
         failed=1
-    fi
-}
-
-optional() {
-    local command=$1
-    local purpose=$2
-    if command -v "$command" >/dev/null; then
-        printf '[OK] %-18s %s\n' "$command" "$purpose"
-    else
-        printf '[OPTIONAL] %-12s %s\n' "$command" "$purpose"
     fi
 }
 
@@ -67,9 +57,11 @@ required unzip 'public SDK extraction'
 required tar 'zlib source extraction'
 required sha256sum 'download and runtime verification'
 required git 'source and optional dependency checkout'
-optional curl 'FTP deployment'
-optional pkg-config 'PacBrew dependency resolution'
-optional ffmpeg 'presentation-audio preparation'
+required curl 'FTP deployment and host test dependencies'
+required pkg-config 'PacBrew dependency resolution and host tests'
+required ffmpeg 'presentation-audio preparation and host player tests'
+required cmake 'host player tests'
+required ninja 'interface and host player tests'
 
 if [[ -f $root/sce_sys/param.json ]]; then
     printf '[OK] %-18s %s\n' 'param.json' 'application metadata found'
@@ -93,4 +85,4 @@ if ((failed)); then
     echo 'One or more required tools are missing. See docs/GETTING_STARTED.md.' >&2
     exit 1
 fi
-echo 'Required Linux/WSL build prerequisites are available.'
+echo 'Required Linux/WSL build and test prerequisites are available.'

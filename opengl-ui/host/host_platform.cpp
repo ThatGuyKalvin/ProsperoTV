@@ -30,7 +30,9 @@ struct Keyboard
     bool pending = false;
     bool has_answer = false;
     std::string answer;
-    std::string title;
+    std::string title, placeholder, initial;
+    unsigned max_characters = 0;
+    bool password = false;
     int requests = 0;
     iptv_ime_result_fn callback = nullptr;
     void *user_data = nullptr;
@@ -71,6 +73,7 @@ Update g_update;
 std::atomic<std::uint64_t> g_unix_time{0};
 std::atomic<std::uint64_t> g_monotonic_us{0};
 std::atomic<std::uint64_t> g_body_stall_us{0};
+host::Clock *g_clock = nullptr;
 
 // A slow reply: the clock moves on once its first bytes are in.
 void stall_body()
@@ -121,12 +124,17 @@ Answer answer_for(const char *url)
     return answer;
 }
 
-void request(const char *title, iptv_ime_result_fn callback, void *user_data)
+void request(const char *initial, const char *title, const char *placeholder,
+             unsigned max_characters, bool password, iptv_ime_result_fn callback, void *user_data)
 {
     if (!g_keyboard.ready || g_keyboard.pending)
         return;
     g_keyboard.pending = true;
     g_keyboard.title = title != nullptr ? title : "";
+    g_keyboard.placeholder = placeholder != nullptr ? placeholder : "";
+    g_keyboard.initial = initial != nullptr ? initial : "";
+    g_keyboard.max_characters = max_characters;
+    g_keyboard.password = password;
     g_keyboard.callback = callback;
     g_keyboard.user_data = user_data;
     ++g_keyboard.requests;
@@ -157,6 +165,15 @@ int keyboard_requests()
 const std::string &keyboard_title()
 {
     return g_keyboard.title;
+}
+
+bool keyboard_prompt(KeyboardPrompt *prompt)
+{
+    if (!g_keyboard.pending)
+        return false;
+    *prompt = {g_keyboard.requests, g_keyboard.title,          g_keyboard.placeholder,
+               g_keyboard.initial,  g_keyboard.max_characters, g_keyboard.password};
+    return true;
 }
 
 void set_keyboard_available(bool available)
@@ -237,6 +254,11 @@ void set_body_stall_us(std::uint64_t microseconds)
     g_body_stall_us.store(microseconds);
 }
 
+void set_clock(Clock *clock)
+{
+    g_clock = clock;
+}
+
 void offer_update(const ptv::platform::UpdateOffer &offer)
 {
     g_update.offer = offer;
@@ -297,21 +319,24 @@ extern "C" bool iptv_ime_init(void)
     return g_keyboard.ready;
 }
 
-extern "C" void iptv_ime_request(const char *, iptv_ime_result_fn callback, void *user_data)
+extern "C" void iptv_ime_request(const char *initial, iptv_ime_result_fn callback, void *user_data)
 {
-    request("Search ProsperoTV", callback, user_data);
+    request(initial, "Search ProsperoTV", "Name, country, language, or category",
+            IPTV_IME_MAX_TEXT_CHARACTERS, false, callback, user_data);
 }
 
-extern "C" void iptv_ime_request_prompt(const char *, const char *title, const char *, unsigned,
+extern "C" void iptv_ime_request_prompt(const char *initial, const char *title,
+                                        const char *placeholder, unsigned max_characters,
                                         iptv_ime_result_fn callback, void *user_data)
 {
-    request(title, callback, user_data);
+    request(initial, title, placeholder, max_characters, false, callback, user_data);
 }
 
-extern "C" void iptv_ime_request_password(const char *title, const char *, unsigned,
-                                          iptv_ime_result_fn callback, void *user_data)
+extern "C" void iptv_ime_request_password(const char *title, const char *placeholder,
+                                          unsigned max_characters, iptv_ime_result_fn callback,
+                                          void *user_data)
 {
-    request(title, callback, user_data);
+    request(nullptr, title, placeholder, max_characters, true, callback, user_data);
 }
 
 extern "C" void iptv_ime_poll(void)
@@ -348,6 +373,8 @@ namespace ptv::platform
 
 void *thread_start(void *(*entry)(void *), void *argument, std::size_t stack_bytes, const char *)
 {
+    if (g_clock != nullptr)
+        return g_clock->thread_start(entry, argument, stack_bytes);
     pthread_attr_t attributes;
     if (pthread_attr_init(&attributes) != 0)
         return nullptr;
@@ -365,6 +392,8 @@ void *thread_start(void *(*entry)(void *), void *argument, std::size_t stack_byt
 
 int thread_join(void *thread)
 {
+    if (g_clock != nullptr)
+        return g_clock->thread_join(thread);
     auto *handle = static_cast<pthread_t *>(thread);
     const int result = pthread_join(*handle, nullptr);
     if (result == 0)
@@ -374,6 +403,8 @@ int thread_join(void *thread)
 
 int thread_detach(void *thread)
 {
+    if (g_clock != nullptr)
+        return g_clock->thread_detach(thread);
     auto *handle = static_cast<pthread_t *>(thread);
     const int result = pthread_detach(*handle);
     delete handle;
@@ -382,6 +413,8 @@ int thread_detach(void *thread)
 
 void sleep_ms(unsigned milliseconds)
 {
+    if (g_clock != nullptr)
+        return g_clock->sleep_ms(milliseconds);
     std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
 }
 
@@ -402,6 +435,8 @@ bool calendar_time(std::uint64_t seconds, bool local, std::tm &result)
 std::uint64_t unix_time()
 {
     const std::uint64_t set = g_unix_time.load();
+    if (set == 0 && g_clock != nullptr)
+        return g_clock->unix_time();
     return set != 0 ? set : static_cast<std::uint64_t>(std::time(nullptr));
 }
 
@@ -415,6 +450,8 @@ std::uint64_t monotonic_us()
     const auto set = g_monotonic_us.load();
     if (set != 0)
         return set;
+    if (g_clock != nullptr)
+        return g_clock->monotonic_us();
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                           std::chrono::steady_clock::now().time_since_epoch())
                                           .count());

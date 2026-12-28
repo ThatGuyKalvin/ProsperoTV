@@ -10,7 +10,9 @@ hardware can prove.
 | `make test-deps` | Fetch and verify the pinned host-only GoogleTest source. |
 | `make test-unit` | Compile and run the host-native GoogleTest application tests. |
 | `make test-integration` | Exercise repository scripts through subprocesses and temporary files. |
-| `make test` | Run both host test suites. |
+| `make test-input` | Run the controller code against a stand-in pad. |
+| `make test-player` | Run the real player against a stand-in decoder and stream server. |
+| `make test` | Run every host test suite of the shared sources. |
 | `make check` | Run linting, all host tests, and a complete folder build. |
 
 GitHub Actions runs `make test-unit` and `make test-integration` as separate
@@ -77,6 +79,28 @@ contact a console.
 
 Each test must clean up its files, avoid shared mutable state, and include the
 failure case that would have caught the associated bug.
+
+## The player on a PC
+
+`tools/run-player-tests.sh` compiles the player, its decoder backend and its
+libcurl HTTP code as the released build does, and runs them against stand-ins
+for the system calls below them (`tests/player/console.cpp`) and a scripted
+server on 127.0.0.1. Use it for reconnects, seeks, pause, failover, track and
+quality choices. The clock runs five times faster than real time
+(`PLAYER_TEST_SPEED`).
+
+Nothing is decoded or drawn: it says nothing about the picture, HDR, sound
+quality, frame rate or a console decoder's own errors. VP9, HEVC, subtitles,
+AC-3, MP2 and TLS have no scenario yet. Tests named `DISABLED_` show defects
+the player still has; enable one with its fix.
+
+## System imports
+
+A function the public SDK lists can still be missing on the console, where
+calling it kills the app (#100). The app build therefore stops at any system
+import that is not in `opengl-ui/ps5/console-imports.txt`. Prefer a function
+the list already has. To add one, make the app call it on a console first, then
+add its line; the file's header explains the statuses.
 
 ## PS5 integration validation
 

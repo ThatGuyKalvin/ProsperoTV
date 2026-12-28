@@ -8,10 +8,15 @@
 #   image               build the development image (once, and after tools/dev/Containerfile changes)
 #   doctor              check the container engine, the image, and the console's FTP server
 #   test [gtest args]   the interface's PC tests (opengl-ui/tools/run-tests.sh)
+#   player-test [args]  the real player against a stand-in decoder and stream server
 #   build               assemble and build the app; the folder lands in build/dev/<TITLE_ID>
 #   deploy [--full]     upload what changed since the last deploy to the PS5 (PS5_HOST)
 #   all                 build, then deploy
 #   preview [w h]       render the interface on the PC; the pictures land in build/snapshots
+#   live [port] [opts]  use the interface in a browser on this computer (default port 8780;
+#                       options: opengl-ui/tools/host-live.sh); Ctrl-C stops it
+#   compare [revision]  what this checkout changes in those pictures; the report lands in
+#                       build/snapshot-diff/report (default: since it left origin/main)
 #   lint                make lint (format, headers, and clang-tidy on amd64 hosts)
 #   legacy-test         make test (the shared sources' host tests)
 #   shell               a shell in the container, in the synced tree
@@ -52,10 +57,12 @@ env_value() {
 }
 
 run() {
-    local tty=()
+    local tty=() publish=()
     [[ ! -t 0 || ! -t 1 ]] || tty=(-it)
+    # Only this computer may open the live preview.
+    [[ -z ${LIVE_PORT:-} ]] || publish=(-p "127.0.0.1:$LIVE_PORT:$LIVE_PORT" -e LIVE_PORT="$LIVE_PORT")
     mkdir -p "$root/build"
-    "$CONTAINER" run --rm ${tty[@]+"${tty[@]}"} \
+    "$CONTAINER" run --rm ${tty[@]+"${tty[@]}"} ${publish[@]+"${publish[@]}"} \
         -v "$root":/src:ro -v "$root/build":/out -v "$VOLUME":/w \
         -e PS5_HOST="$(env_value PS5_HOST)" -e FTP_PORT="$(env_value FTP_PORT)" \
         -e BUILD_JOBS="$(env_value BUILD_JOBS)" -e TREE="${TREE:-/w/app-build}" \
@@ -86,6 +93,19 @@ deploy_app() {
     fi
 }
 
+# The revision to compare with, as an archive the container can read.
+archive_base() {
+    local revision=${1:-}
+    if [[ -z $revision ]]; then
+        revision=$(git -C "$root" merge-base HEAD origin/main 2>/dev/null) || {
+            echo "no common commit with origin/main: run git fetch origin main, or name a revision" >&2
+            return 2
+        }
+    fi
+    mkdir -p "$root/build"
+    git -C "$root" archive -o "$root/build/snapshot-base.tar" "$revision"
+}
+
 timed() {
     local start=$SECONDS status=0
     "$@" || status=$?
@@ -106,9 +126,23 @@ case $command in
             echo "image: missing (run tools/dev.sh image)"
         fi
         ;;
-    test | build | preview | lint | legacy-test)
+    test | player-test | build | preview | lint | legacy-test)
         need_image
         timed run "$command" "$@"
+        ;;
+    live)
+        need_image
+        port=8780
+        if [[ ${1:-} =~ ^[0-9]+$ ]]; then
+            port=$1
+            shift
+        fi
+        LIVE_PORT=$port run live "$@"
+        ;;
+    compare)
+        need_image
+        archive_base "$@"
+        timed run compare
         ;;
     deploy)
         timed deploy_app "$@"
@@ -123,7 +157,7 @@ case $command in
         run shell
         ;;
     help | -h | --help)
-        sed -n '6,25p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '6,30p' "$0" | sed 's/^# \{0,1\}//'
         ;;
     *)
         echo "unknown command: $command (tools/dev.sh help)" >&2

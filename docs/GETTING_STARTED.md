@@ -15,7 +15,7 @@ Install the compiler, linker, Make, Python, and download/archive tools:
 sudo apt update
 sudo apt install clang-18 clang-format-18 clang-tidy-18 curl git lld-18 make \
   pkg-config python3 python3-pip python3-venv tar unzip wget ccache ffmpeg \
-  libsqlite3-dev libavcodec-dev libswresample-dev
+  cmake ninja-build libsqlite3-dev libavcodec-dev libswresample-dev libssl-dev
 ```
 
 Confirm the expected compiler exists:
@@ -170,7 +170,8 @@ make lint
 make
 ```
 
-Only `make` is required for a normal folder build. `make test` runs the C++
+Only `make` is required for a normal folder build. `make test` runs every
+host test, and its first run builds FFmpeg and libcurl for them: the C++
 GoogleTest and host tooling integration suites; use `make test-unit` or
 `make test-integration` to run one layer. The normal build fetches missing native
 dependencies, generates and verifies `runtime/libc.prx`, and builds the root

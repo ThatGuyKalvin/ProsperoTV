@@ -9,16 +9,17 @@
 
 namespace
 {
-std::atomic<bool> enabled{false};
+std::atomic<bool> enabled{false}, moves{true};
 std::atomic<unsigned> starts{0}, stops{0};
 std::atomic<int> probe_kind{-1}, probe_status{0};
 std::atomic<unsigned> probe_delay{0};
 } // namespace
 namespace host
 {
-void set_preview(bool value)
+void set_preview(bool value, bool moving)
 {
     enabled.store(value);
+    moves.store(moving);
     probe_kind.store(-1);
     starts.store(0);
     stops.store(0);
@@ -63,6 +64,7 @@ void preview(const PlayRequest &, const iptv::http::RequestControl &control,
     unsigned frame = 0;
     while (!control.cancelled(control.context))
     {
+        const unsigned shift = moves.load() ? frame : 0;
         if (audio)
         {
             if (audio->requested.load() && audio->claim())
@@ -72,7 +74,7 @@ void preview(const PlayRequest &, const iptv::http::RequestControl &control,
         }
         for (unsigned y = 0; y < 54; ++y)
             for (unsigned x = 0; x < 96; ++x)
-                nv12[y * 96 + x] = static_cast<std::uint8_t>(32 + (x + y + frame) % 190);
+                nv12[y * 96 + x] = static_cast<std::uint8_t>(32 + (x + y + shift) % 190);
         const iptv_native_picture_t p{
             nv12.data(), nv12.size(), 96, 54, 96, 54, 8, std::uint64_t(frame) * 20000, {}};
         picture(context, &p);
