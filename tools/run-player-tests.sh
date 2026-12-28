@@ -17,6 +17,7 @@
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
+source tools/share-ccache.sh "$root"
 build="$root/build/player-tests"
 tree="$build/tree"
 fixtures="$build/fixtures"
@@ -69,10 +70,11 @@ python3 tests/player/patch_player_tree.py "$root" "$tree" > "$build/tree.log"
 
 # ---- build ----
 cache=$(command -v ccache || true)
-sanitize='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
+sanitize="-O1 -g -ffile-prefix-map=$root=. -fsanitize=address,undefined -fno-omit-frame-pointer"
 includes="-I$tree/src -I$tree/include -I$ffmpeg_root/include -I$curl_root/root/include"
 strict='-Wall -Wextra -Wpedantic -Werror'
 {
+    echo "builddir = $build"
     echo "rule cxx"
     echo "  command = $cache ${HOST_CXX:-clang++} -std=c++20 -pthread $sanitize \$flags $includes -MD -MF \$out.d -c \$in -o \$out"
     echo "  depfile = \$out.d"
@@ -114,7 +116,7 @@ strict='-Wall -Wextra -Wpedantic -Werror'
     echo "  libraries = $libraries $curl_root/root/lib/libcurl.a -lssl -lcrypto -lm"
     echo "default $build/player_tests"
 } > "$build/build.ninja"
-if ! ninja -j "${BUILD_JOBS:-4}" -C "$build" > "$build/build.log" 2>&1; then
+if ! ninja -j "${BUILD_JOBS:-4}" -f "$build/build.ninja" > "$build/build.log" 2>&1; then
     grep -E 'error|FAILED|undefined' -A12 "$build/build.log" | head -150 >&2
     exit 1
 fi

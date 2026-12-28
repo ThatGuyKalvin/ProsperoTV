@@ -104,7 +104,7 @@ draw_base() {
     rm -rf -- "$out/before"
     # The same channels for both, newer than the script that would make others.
     cp "$root/build/sample.m3u" "$base/opengl-ui/build/sample.m3u"
-    env -u TV CCACHE_BASEDIR="$base" bash "$base/opengl-ui/tools/host-snapshots.sh" \
+    env -u TV CCACHE_BASEDIR="${CCACHE_BASEDIR:-$base}" bash "$base/opengl-ui/tools/host-snapshots.sh" \
         "$out/before" > "$out/before.log" 2>&1
 }
 note="Before: $name. After: the checkout."

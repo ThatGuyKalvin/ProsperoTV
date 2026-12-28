@@ -9,6 +9,7 @@ import json
 import os
 import platform
 from pathlib import Path
+import re
 import shutil
 import shlex
 import subprocess
@@ -543,6 +544,20 @@ int main() {
         deploy = (ROOT / "tools/deploy.sh").read_text(encoding="utf-8")
         self.assertIn('make -C "$root" --no-print-directory app\n', deploy)
         self.assertNotIn("$format", deploy)
+
+    def test_shared_ci_caches_have_one_key_and_one_writer(self):
+        # A job finds another's entry only under the same path and key; one job saves it.
+        workflow = (ROOT / ".github/workflows/tooling.yml").read_text(encoding="utf-8")
+        for name in ("ffmpeg-host", "baked-fonts"):
+            steps = [step for step in workflow.split("      - name: ") if f"key: {name}-" in step]
+            self.assertEqual(len(steps), 2, name)
+            places = [re.findall(r"^ +(?:path|key): .*$", step, re.M) for step in steps]
+            self.assertEqual(places[0], places[1], name)
+            self.assertEqual(sum("uses: actions/cache@" in step for step in steps), 1, name)
+            self.assertEqual(sum("uses: actions/cache/restore@" in step for step in steps), 1, name)
+        # A release bakes its own fonts.
+        app = workflow.split("\n  app:\n")[1].split("\n  player:\n")[0]
+        self.assertIn("Restore the baked fonts\n        if: github.ref_type != 'tag'\n", app)
 
     def test_release_job_never_replaces_published_files(self):
         workflow = (ROOT / ".github/workflows/tooling.yml").read_text(encoding="utf-8")

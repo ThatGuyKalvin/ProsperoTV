@@ -34,6 +34,7 @@ done
 
 kit=$(bash "$root/tools/fetch-kit.sh")
 tv=$(cd -- "${TV:-$root/..}" && pwd)
+source "$root/../tools/share-ccache.sh" "$tv"
 cxx=$(command -v "${HOST_CXX:-clang++}")
 cache=$(command -v ccache || true)
 expat=$(bash "$tv/tools/setup-guide-dependencies.sh" host | tail -1)
@@ -41,13 +42,14 @@ text=$(bash "$root/tools/setup-text-dependencies.sh")
 sanitize=""
 build="$root/build/live"
 if [[ ${HOST_SANITIZE:-0} == 1 ]]; then
-    sanitize="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
+    sanitize="-fsanitize=address,undefined -fno-omit-frame-pointer -g -ffile-prefix-map=$tv=."
     build="$root/build/live-sanitize"
 fi
 mkdir -p "$build/obj"
 
 includes="-I$root/src -I$root/host -I$kit/src -I$kit/third_party -I$tv/include -I$tv/vendor/qrcodegen -I$expat/include -I$text/include/harfbuzz -I$text/include/fribidi"
 {
+    echo "builddir = $build"
     echo "rule cxx"
     echo "  command = $cache $cxx -std=c++20 -O2 -Wall -Wextra $sanitize \$flags -DGL_GLEXT_PROTOTYPES=1 $includes -MD -MF \$out.d -c \$in -o \$out"
     echo "  depfile = \$out.d"
@@ -86,7 +88,7 @@ includes="-I$root/src -I$root/host -I$kit/src -I$kit/third_party -I$tv/include -
 } > "$build/build.ninja"
 
 echo "building the live preview..."
-if ! ninja -j "${BUILD_JOBS:-4}" -C "$build" > "$build/build.log" 2>&1; then
+if ! (cd "$tv" && ninja -j "${BUILD_JOBS:-4}" -f "$build/build.ninja") > "$build/build.log" 2>&1; then
     grep -E 'error|FAILED' -A8 "$build/build.log" | head -150 >&2
     exit 1
 fi
