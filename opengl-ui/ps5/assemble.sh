@@ -99,16 +99,16 @@ mkdir -p "$out/src/tv"
 cp "$proto"/src/tv/* "$out/src/tv/"
 cp -a "$proto/ps5/src/." "$out/src/"
 # The kit's faces, baked with the alphabets channel names need.
-fonts=$(bash "$proto/tools/bake-fonts.sh" 2>/dev/null)
+fonts=$(bash "$proto/tools/bake-fonts.sh")
 cp "$fonts"/*.huifont "$fonts"/*-LICENSE.txt "$out/assets/fonts/"
 cp -a "$kit/assets/audio/sfx/glass" "$out/assets/audio/sfx/glass"
 
-# ---- caches: what another tree on this machine already fetched ----
+# ---- caches: the store (below), or what another tree on this machine already fetched ----
 mkdir -p "$out/.deps"
 seed() {
     local name=$1
     shift
-    [[ ! -e $out/.deps/$name ]] || return 0
+    [[ -z ${PROSPEROTV_DEPS:-} && ! -e $out/.deps/$name ]] || return 0
     local from
     for from in "$@"; do
         if [[ -d $from/.deps/$name ]]; then
@@ -122,12 +122,16 @@ seed pacbrew "$proto/../../prosperoradio-ui-build" "$tv"
 seed ffmpeg-audio "$tv"
 seed expat "$tv"
 seed lapy "$proto/../../ps5-native-app-boilerplate"
-if [[ ! -e $out/.deps/ps5-opengl && -d $kit/.deps/ps5-opengl ]]; then
+if [[ -z ${PROSPEROTV_DEPS:-} && ! -e $out/.deps/ps5-opengl && -d $kit/.deps/ps5-opengl ]]; then
     mkdir -p "$out/.deps/ps5-opengl"
     for release in "$kit"/.deps/ps5-opengl/ps5-opengl-sdk-*; do
         [[ -d $release ]] && cp -a "$release" "$out/.deps/ps5-opengl/"
     done
 fi
+
+# The setup scripts link only in a checkout, and some of the tree's are the kit's: done for it here.
+USE_CCACHE=${USE_CCACHE:-1} python3 "$proto/../tools/deps_store.py" link --root "$out" \
+    native pacbrew ps5-opengl ffmpeg-ps5 expat-ps5 text-ps5 lapy
 
 python3 "$proto/ps5/patch_tree.py" "$out"
 python3 "$proto/ps5/keep_mtimes.py" restore "$out"

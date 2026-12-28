@@ -19,6 +19,7 @@
 #                       build/snapshot-diff/report (default: since it left origin/main)
 #   lint                make lint (format, headers, and clang-tidy on amd64 hosts)
 #   legacy-test         make test (the shared sources' host tests)
+#   deps [prune]        the dependencies all worktrees share: what is there, or remove the unused
 #   shell               a shell in the container, in the synced tree
 #
 # CONTAINER   podman or docker (default: podman when installed, else docker)
@@ -156,8 +157,12 @@ case $command in
         need_image
         run shell
         ;;
+    deps)
+        need_image
+        run deps "$@"
+        ;;
     help | -h | --help)
-        sed -n '6,30p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '6,31p' "$0" | sed 's/^# \{0,1\}//'
         ;;
     *)
         echo "unknown command: $command (tools/dev.sh help)" >&2

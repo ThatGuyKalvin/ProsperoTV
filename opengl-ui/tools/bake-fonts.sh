@@ -25,6 +25,10 @@ text=$(bash "$root/tools/setup-text-dependencies.sh")
 fallback="$root/.deps/text-host/dejavu-fonts-ttf-2.37"
 tool="$root/build/host/bake_list"
 source="$kit/tools/font-baker/bake_font.cpp"
+# Use the store all checkouts share (tools/deps_store.py is missing where it runs this).
+# What is baked from somebody's own KIT is theirs.
+[[ -n ${KIT:-} || ! -f $root/../tools/deps_store.py ]] ||
+    python3 "$root/../tools/deps_store.py" link baked-fonts
 mkdir -p "$out" "$root/build/host"
 
 cjk=$(bash "$root/tools/fetch-cjk-fonts.sh")

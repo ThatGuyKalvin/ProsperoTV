@@ -3,7 +3,7 @@
 # Copyright (C) 2026 ThatGuyKalvin
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# usage: inside.sh sync|test|player-test|build|preview|live|compare|lint|legacy-test|deploy|doctor|shell [arguments]
+# usage: inside.sh sync|test|player-test|build|preview|live|compare|lint|legacy-test|deps|deploy|doctor|shell [arguments]
 #
 # /src  the checkout (read-only)
 # /out  the checkout's build/ folder (outputs are copied here)
@@ -12,6 +12,8 @@
 # TREE        the app build tree (default /w/app-build)
 # BUILD_JOBS  ninja/make jobs (default: every CPU)
 # PS5_HOST, FTP_PORT  the console, for deploy and doctor
+# PROSPEROTV_DEPS  the finished dependencies all trees share (tools/deps_store.py; default:
+#                  deps/ beside the compiler cache; empty: each tree builds its own)
 
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -19,6 +21,8 @@ tv=/w/tv
 TREE=${TREE:-/w/app-build}
 BUILD_JOBS=${BUILD_JOBS:-$(nproc)}
 export BUILD_JOBS
+# Beside the compiler cache, which is one folder for every worktree wherever /w is per worktree.
+export PROSPEROTV_DEPS=${PROSPEROTV_DEPS-$(dirname "$CCACHE_DIR")/deps}
 mkdir -p "$CCACHE_DIR"
 ccache -M 5G >/dev/null
 
@@ -105,6 +109,9 @@ case $step in
     legacy-test)
         sync_tree
         make -C "$tv" test
+        ;;
+    deps)
+        python3 /src/tools/deps_store.py "${@:-list}"
         ;;
     deploy)
         id=$(title_id)

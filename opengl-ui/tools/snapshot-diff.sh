@@ -80,18 +80,21 @@ bash "$root/tools/host-snapshots.sh" "$out/after" > "$out/after.log" 2>&1 || {
 }
 
 # ---- the base ----
-# A dependency is shared when the scripts that pin and build it are the same in both.
+# A dependency is shared when the scripts that pin and build it are the same in both. Whether they
+# ask the store for it first (tools/deps_store.py) makes no difference to what it is.
 share() {
     local folder=$1 script
     shift
     for script in "$@"; do
-        cmp -s "$tv/$script" "$base/$script" || return 0
+        cmp -s <(grep -v deps_store "$tv/$script") <(grep -v deps_store "$base/$script") || return 0
     done
     [[ -d $tv/$folder ]] || return 0
     mkdir -p "$(dirname -- "$base/$folder")"
     ln -s "$tv/$folder" "$base/$folder"
 }
-share .deps/expat tools/setup-guide-dependencies.sh
+# Expat's stamp is of the whole script: another one would build it again, in this checkout's folder.
+expat=tools/setup-guide-dependencies.sh
+! cmp -s "$tv/$expat" "$base/$expat" || share .deps/expat "$expat"
 share opengl-ui/.deps/ps5-homebrew-ui opengl-ui/tools/fetch-kit.sh opengl-ui/tools/kit-text.patch
 share opengl-ui/.deps/text-download opengl-ui/tools/setup-text-dependencies.sh
 share opengl-ui/.deps/text-host opengl-ui/tools/setup-text-dependencies.sh

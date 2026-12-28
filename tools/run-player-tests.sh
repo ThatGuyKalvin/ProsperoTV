@@ -33,36 +33,10 @@ fi
 ffmpeg_root="$root/.deps/ffmpeg-host/root"
 gtest=$(bash tools/setup-test-dependencies.sh | tail -1)
 
-# ---- libcurl, which the released app uses for every request. Plain HTTP is enough here. ----
-curl_version=8.18.0
-curl_hash=40df79166e74aa20149365e11ee4c798a46ad57c34e4f68fd13100e2c9a91946
 curl_root="$root/.deps/curl-host"
-if [[ ! -f $curl_root/.complete || $(<"$curl_root/.complete") != "$curl_version" ]]; then
-    archive="$root/.deps/curl-$curl_version.tar.xz"
-    if [[ ! -f $archive ]]; then
-        curl --fail --silent --show-error --location --max-time 120 \
-            "https://curl.se/download/curl-$curl_version.tar.xz" -o "$archive.download"
-        printf '%s  %s\n' "$curl_hash" "$archive.download" | sha256sum --check --strict >/dev/null
-        mv "$archive.download" "$archive"
-    fi
-    printf '%s  %s\n' "$curl_hash" "$archive" | sha256sum --check --strict >/dev/null
-    rm -rf -- "$curl_root"
-    mkdir -p "$curl_root/source"
-    tar -xJf "$archive" -C "$curl_root/source" --strip-components=1
-    if ! { cmake -S "$curl_root/source" -B "$curl_root/build" -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON \
-        -DCMAKE_INSTALL_PREFIX="$curl_root/root" -DCMAKE_INSTALL_LIBDIR=lib \
-        -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF -DBUILD_LIBCURL_DOCS=OFF \
-        -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF -DHTTP_ONLY=ON \
-        -DCURL_ENABLE_SSL=OFF -DCURL_USE_LIBPSL=OFF -DCURL_ZSTD=OFF -DCURL_BROTLI=OFF \
-        -DCURL_ZLIB=OFF -DUSE_NGHTTP2=OFF -DUSE_LIBIDN2=OFF -DCURL_USE_LIBSSH2=OFF &&
-        cmake --build "$curl_root/build" --parallel "${BUILD_JOBS:-4}" &&
-        cmake --install "$curl_root/build"; } > "$build/curl.log" 2>&1; then
-        tail -60 "$build/curl.log" >&2
-        exit 1
-    fi
-    rm -rf -- "$curl_root/source" "$curl_root/build"
-    printf '%s\n' "$curl_version" > "$curl_root/.complete"
+if ! BUILD_JOBS="${BUILD_JOBS:-4}" bash tools/setup-curl-host.sh > "$build/curl.log" 2>&1; then
+    tail -60 "$build/curl.log" >&2
+    exit 1
 fi
 
 bash tests/player/make-fixtures.sh "$fixtures"

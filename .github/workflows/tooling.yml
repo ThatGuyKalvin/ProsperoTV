@@ -415,12 +415,12 @@ jobs:
           path: .deps/ffmpeg-host/root
           key: ffmpeg-host-ubuntu24.04-${{ runner.arch }}-${{ hashFiles('tools/setup-audio-dependencies.sh', 'tools/patch-ffmpeg-*.py') }}
 
-      # run-player-tests.sh builds it, and says how.
+      # setup-curl-host.sh builds it, and says how.
       - name: Restore libcurl for the PC tests
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .deps/curl-host
-          key: curl-host-ubuntu24.04-${{ runner.arch }}-${{ hashFiles('tools/run-player-tests.sh') }}
+          key: curl-host-ubuntu24.04-${{ runner.arch }}-${{ hashFiles('tools/setup-curl-host.sh') }}
 
       - name: Test the controller code
         run: HOST_CC=clang-18 HOST_CXX=clang++-18 bash tools/run-input-tests.sh

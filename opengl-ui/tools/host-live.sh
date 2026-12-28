@@ -94,7 +94,7 @@ if ! (cd "$tv" && ninja -j "${BUILD_JOBS:-4}" -f "$build/build.ninja") > "$build
 fi
 grep -E 'warning' -A5 "$build/build.log" | head -60 >&2 || true
 
-fonts=$(bash "$root/tools/bake-fonts.sh" 2>/dev/null)
+fonts=$(bash "$root/tools/bake-fonts.sh")
 playlist="$root/build/sample.m3u"
 [[ -f $playlist ]] || python3 "$root/tools/make-sample-playlist.py" "$playlist"
 # exec: Ctrl-C and a container's stop signal reach the program itself. The software GL driver

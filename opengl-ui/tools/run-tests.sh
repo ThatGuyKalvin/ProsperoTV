@@ -83,6 +83,7 @@ if ! (cd "$tv" && ninja -j "${BUILD_JOBS:-4}" -f "$build/build.ninja") > "$build
 fi
 grep -E 'warning' -A5 "$build/build.log" | head -60 >&2 || true
 
-KIT_FONTS=$(bash "$root/tools/bake-fonts.sh" 2>/dev/null) ASAN_OPTIONS=detect_leaks=1 \
+fonts=$(bash "$root/tools/bake-fonts.sh")
+KIT_FONTS=$fonts ASAN_OPTIONS=detect_leaks=1 \
     UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
     "$build/tv_tests" "$@"

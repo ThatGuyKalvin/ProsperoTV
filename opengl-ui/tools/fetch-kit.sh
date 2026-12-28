@@ -23,6 +23,8 @@ if [[ -n ${KIT:-} ]]; then
 fi
 pin=dbf8286661224c7d8b01fdea62052251eec43eca
 kit="$root/.deps/ps5-homebrew-ui"
+# Use the store all checkouts share (tools/deps_store.py is missing where it runs this).
+[[ ! -f $root/../tools/deps_store.py ]] || python3 "$root/../tools/deps_store.py" link kit
 if [[ $(git -C "$kit" rev-parse HEAD 2>/dev/null || true) != "$pin" ]]; then
     rm -rf -- "$kit"
     mkdir -p "$kit"

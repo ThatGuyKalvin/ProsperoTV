@@ -58,6 +58,8 @@ for module in "${modules[@]}"; do
     }
 done
 
+# Use the store all checkouts share (tools/deps_store.py is missing where it runs this).
+[[ ! -f $root/tools/deps_store.py ]] || python3 "$root/tools/deps_store.py" link pacbrew
 mkdir -p "$cache"
 marker="$release/.complete"
 expected_marker="$version $hash"
