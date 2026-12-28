@@ -5,6 +5,7 @@
 #
 # Exercises identity initialization and deployment resolution without a console.
 
+import hashlib
 import json
 import os
 import platform
@@ -558,6 +559,42 @@ int main() {
         # A release bakes its own fonts.
         app = workflow.split("\n  app:\n")[1].split("\n  player:\n")[0]
         self.assertIn("Restore the baked fonts\n        if: github.ref_type != 'tag'\n", app)
+
+    def test_zlib_comes_from_a_second_address_when_the_first_is_wrong(self):
+        # Stand-ins for wget and zlib itself; the script is the real one with their checksum.
+        source = (ROOT / "tools/setup-native-dependencies.sh").read_text(encoding="utf-8")
+        for good, status in (("github.com", 0), ("zlib.net", 0), ("nowhere", 1)):
+            with self.subTest(good=good), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                zlib = root / "zlib-1.3.2"
+                zlib.mkdir()
+                (zlib / "configure").write_text("#!/bin/sh\n", encoding="utf-8")
+                (zlib / "configure").chmod(0o755)
+                (zlib / "Makefile").write_text(
+                    "all:\ninstall:\n\tmkdir -p $(DESTDIR)/usr/include $(DESTDIR)/usr/lib\n"
+                    "\ttouch $(DESTDIR)/usr/include/zlib.h $(DESTDIR)/usr/lib/libz.a\n",
+                    encoding="utf-8")
+                subprocess.run(["tar", "-czf", "good.tar.gz", "zlib-1.3.2"], cwd=root, check=True)
+                digest = hashlib.sha256((root / "good.tar.gz").read_bytes()).hexdigest()
+                (root / "tools").mkdir()
+                (root / "bin").mkdir()
+                script, count = re.subn(r'zlib_hash="[0-9a-f]{64}"', f'zlib_hash="{digest}"', source)
+                self.assertEqual(count, 1)
+                (root / "tools/setup.sh").write_text(script, encoding="utf-8")
+                wget = root / "bin/wget"
+                wget.write_text(
+                    "#!/usr/bin/env bash\nout=${@: -1}\n"
+                    f'if [[ $* == *{good}* ]]; then cp "{root}/good.tar.gz" "$out"\n'
+                    'else echo "<html>busy</html>" > "$out"; fi\n', encoding="utf-8")
+                wget.chmod(0o755)
+                done = subprocess.run(
+                    ["bash", "tools/setup.sh", "--skip-sdk"], cwd=root, text=True,
+                    env={**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}"},
+                    capture_output=True, check=False)
+                self.assertEqual(done.returncode, status, done.stderr)
+                made = root / ".deps/native/zlib/root/usr/lib/libz.a"
+                self.assertEqual(made.is_file(), status == 0)
+                self.assertEqual("<html>busy</html>" in done.stderr, good != "github.com", done.stderr)
 
     def test_release_job_never_replaces_published_files(self):
         workflow = (ROOT / ".github/workflows/tooling.yml").read_text(encoding="utf-8")
