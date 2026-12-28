@@ -7,6 +7,7 @@
 #include "iptv_native_agc_present.h"
 #include "iptv_fields.h"
 #include "iptv_hdr_shader.h"
+#include "iptv_scaling_shader.h"
 
 #include <limits.h>
 #include <stdatomic.h>
@@ -997,6 +998,11 @@ static int render_frame(int video, int buffer_index, void *target, uint8_t *memo
     ((uint32_t *)pixel_cb)[3] = presenter.source_transfer == 2 ? (presenter.hdr ? 2u : 3u)
                                 : presenter.source_transfer    ? (presenter.hdr ? 4u : 1u)
                                                                : 0u;
+    /* For NV12, s55 selects bilinear sampling only on scaled video draws.
+     * Screen planes keep their own zero-initialized constants. */
+    if (!presenter.main10)
+        ((uint32_t *)pixel_cb)[3] =
+            picture_width != (float)visible_width || picture_height != (float)visible_height;
     ((uint32_t *)pixel_cb)[12] = float_bits((float)visible_width);
     ((uint32_t *)pixel_cb)[13] = float_bits((float)visible_height);
     ((uint32_t *)pixel_cb)[14] = pitch;
@@ -1071,6 +1077,8 @@ static int render_frame(int video, int buffer_index, void *target, uint8_t *memo
         }
         uint8_t *black_cb = memory + 0xd200;
         memcpy(black_cb, pixel_cb, 64);
+        if (!presenter.main10)
+            ((uint32_t *)black_cb)[3] = 0;
         ((uint32_t *)black_cb)[12] = float_bits((float)BLACK_WIDTH);
         ((uint32_t *)black_cb)[13] = float_bits((float)BLACK_HEIGHT);
         ((uint32_t *)black_cb)[14] = BLACK_WIDTH;
@@ -1340,6 +1348,22 @@ static int32_t initialize_presenter(const void *source, size_t source_bytes, uin
             goto fail;
         }
         memcpy(tail, iptv_hdr_shader, sizeof(iptv_hdr_shader));
+    }
+    else
+    {
+        /* Keep the point path for unscaled draws and the existing SDR export. */
+        _Static_assert(IPTV_SCALE_OFFSET + sizeof(iptv_scaling_shader) <= IPTV_SCALE_END,
+                       "NV12 filter overlaps the pixel export");
+        uint8_t *code = presenter.shader_memory + 0x2000;
+        const uint32_t branch = IPTV_SCALE_BRANCH;
+        if (*(uint32_t *)(code + IPTV_SCALE_ENTRY) != 0x1008043cu ||
+            *(uint32_t *)(code + IPTV_SCALE_END) != 0x200202f9u)
+        {
+            result = -3;
+            goto fail;
+        }
+        memcpy(code + IPTV_SCALE_ENTRY, &branch, sizeof(branch));
+        memcpy(code + IPTV_SCALE_OFFSET, iptv_scaling_shader, sizeof(iptv_scaling_shader));
     }
 
     result = sceAgcCreateShader(&presenter.vertex_shader, presenter.shader_memory,
