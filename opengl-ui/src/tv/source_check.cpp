@@ -50,6 +50,11 @@ std::uint64_t check_fingerprint(const iptv::ChannelView &channel)
     add(channel.http_user_agent);
     add(channel.http_referrer);
     add(channel.portal_command);
+    if (!channel.manifest_headers.empty() || !channel.stream_headers.empty())
+    {
+        add(channel.manifest_headers);
+        add(channel.stream_headers);
+    }
     return hash;
 }
 CheckStore::~CheckStore()

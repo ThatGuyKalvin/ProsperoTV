@@ -321,11 +321,8 @@ void watch(std::string url, const PlayRequest &request, const std::string &crede
     auto decoder = std::make_unique<Decoder>(control, picture, context, audio, request.channel_id);
     decoder->probe = probe;
     const auto poll = [&] { decoder->sync_audio(); };
-    iptv::http::RequestHeaders headers{request.user_agent.c_str(), request.referrer.c_str()};
-    headers.extra_headers = request.extra_headers.c_str();
-    headers.authorization = request.authorization.c_str();
     const std::string origin = credential_origin.empty() ? url : credential_origin;
-    headers.credential_origin = origin.c_str();
+    const auto headers = request.headers_for(origin);
     bool first = true, have_sequence = false;
     std::uint64_t next_sequence = 0;
     unsigned masters = 0;
@@ -333,8 +330,10 @@ void watch(std::string url, const PlayRequest &request, const std::string &crede
     {
         std::string manifest, effective;
         bool transport = false;
+        auto entry_headers = headers;
+        entry_headers.manifest_request = !first || iptv::http::IsHlsUrl(url);
         const bool ok = download(
-            url, headers, control,
+            url, entry_headers, control,
             [&](const char *bytes, std::size_t count)
             {
                 if (transport)

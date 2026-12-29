@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "iptv_catalog.h"
+#include "iptv_http.h"
 
 #include <algorithm>
 #include <array>
@@ -609,6 +610,8 @@ ChannelView Catalog::operator[](std::size_t index) const
         view.catchup_source = archive->second[1];
         view.catchup_days = archive->second[2];
         view.portal_command = archive->second[3];
+        view.manifest_headers = archive->second[4];
+        view.stream_headers = archive->second[5];
     }
     view.adult = record.adult != 0;
     view.media_kind = static_cast<MediaKind>(record.media_kind);
@@ -667,6 +670,8 @@ bool Catalog::Add(const ChannelView &channel)
         channel.catchup_source,
         channel.catchup_days,
         channel.portal_command,
+        channel.manifest_headers,
+        channel.stream_headers,
     };
     for (const std::string_view text : texts)
         if (text.size() > kMaxTextBytes)
@@ -926,6 +931,7 @@ ChannelView::ChannelView(const Channel &channel)
       http_referrer(channel.http_referrer), channel_number(channel.channel_number),
       catchup(channel.catchup), catchup_source(channel.catchup_source),
       catchup_days(channel.catchup_days), portal_command(channel.portal_command),
+      manifest_headers(channel.manifest_headers), stream_headers(channel.stream_headers),
       adult(channel.adult), media_kind(channel.media_kind), source_line(channel.source_line),
       playback_status(channel.playback_status), playback_result(channel.playback_result),
       playback_checked_unix(channel.playback_checked_unix)
@@ -954,6 +960,8 @@ Channel ChannelView::Copy() const
     channel.catchup_source = catchup_source;
     channel.catchup_days = catchup_days;
     channel.portal_command = portal_command;
+    channel.manifest_headers = manifest_headers;
+    channel.stream_headers = stream_headers;
     channel.adult = adult;
     channel.media_kind = media_kind;
     channel.source_line = source_line;
@@ -996,6 +1004,7 @@ struct EntryMetadata
     std::string tvg_language;
     std::string http_user_agent;
     std::string http_referrer;
+    std::string common_headers, manifest_headers, stream_headers;
     std::string catchup, catchup_source, catchup_days, guide_urls;
     bool adult = false;
     MediaKind media_kind = MediaKind::live;
@@ -1112,10 +1121,12 @@ void SetAttribute(std::string_view key, std::string &&value, EntryMetadata *meta
 
 bool SetHttpOption(std::string_view line, std::size_t max_field_bytes, EntryMetadata *metadata)
 {
-    static constexpr std::string_view prefix = "#EXTVLCOPT:";
-    if (!StartsWithInsensitive(line, prefix))
+    constexpr std::string_view kodi = "#KODIPROP:inputstream.adaptive.";
+    constexpr std::string_view vlc = "#EXTVLCOPT:";
+    const bool adaptive = StartsWithInsensitive(line, kodi);
+    if (!adaptive && !StartsWithInsensitive(line, vlc))
         return false;
-    line.remove_prefix(prefix.size());
+    line.remove_prefix(adaptive ? kodi.size() : vlc.size());
     const std::size_t separator = line.find('=');
     if (separator == std::string_view::npos)
         return true;
@@ -1128,7 +1139,16 @@ bool SetHttpOption(std::string_view line, std::size_t max_field_bytes, EntryMeta
         if (IsControl(byte) && byte != '\t')
             return true;
     }
-    if (key == "http-user-agent")
+    if (adaptive)
+    {
+        if (key == "common_headers")
+            metadata->common_headers = value;
+        else if (key == "manifest_headers")
+            metadata->manifest_headers = value;
+        else if (key == "stream_headers")
+            metadata->stream_headers = value;
+    }
+    else if (key == "http-user-agent")
     {
         metadata->http_user_agent.assign(value);
     }
@@ -1552,17 +1572,33 @@ struct M3uParser::State
         }
 
         const EntryMetadata &metadata = entry.metadata;
+        const auto manifest =
+            http::PlaylistHeaderLines(metadata.common_headers, metadata.manifest_headers);
+        const auto stream =
+            http::PlaylistHeaderLines(metadata.common_headers, metadata.stream_headers);
         const MediaKind media_kind = ClassifyMedia(metadata, canonical_url);
         const std::string kind_prefix = media_kind == MediaKind::movie     ? "movie:"
                                         : media_kind == MediaKind::episode ? "episode:"
                                                                            : "";
-        const std::string normalized_tvg_id =
+        std::string normalized_tvg_id =
             media_kind == MediaKind::live ? LowerTrimmed(metadata.tvg_id) : "";
         const std::uint64_t tvg_key = KeyOf(kind_prefix + normalized_tvg_id);
         const std::uint64_t url_key = KeyOf(kind_prefix + canonical_url);
         std::uint32_t existing = kNone;
         if (!normalized_tvg_id.empty())
             existing = by_tvg_id.Find(tvg_key);
+        if (existing != kNone)
+        {
+            // A shared guide id does not entitle another URL to this entry's headers.
+            const auto first = (*catalog)[existing];
+            if (first.url != canonical_url &&
+                (!manifest.empty() || !stream.empty() || !first.manifest_headers.empty() ||
+                 !first.stream_headers.empty()))
+            {
+                existing = kNone;
+                normalized_tvg_id.clear();
+            }
+        }
         existing = std::min(existing, by_url.Find(url_key));
 
         if (existing != kNone)
@@ -1596,6 +1632,8 @@ struct M3uParser::State
         channel.tvg_language = metadata.tvg_language;
         channel.http_user_agent = metadata.http_user_agent;
         channel.http_referrer = metadata.http_referrer;
+        channel.manifest_headers = manifest;
+        channel.stream_headers = stream;
         channel.catchup = metadata.catchup;
         channel.catchup_source = metadata.catchup_source;
         channel.catchup_days = metadata.catchup_days;

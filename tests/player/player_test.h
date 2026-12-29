@@ -4,6 +4,7 @@
 #pragma once
 
 #include "console.h"
+#include "iptv_http.h"
 #include "iptv_player.h"
 #include "stream_server.h"
 
@@ -45,6 +46,7 @@ class PlayerTest : public testing::Test
         bool reconnect = false; // what the app passes for live channels
         std::uint64_t start_us = 0;
         std::string authorization;
+        iptv::http::PlaylistHeaders playlist_headers;
     };
 
     void SetUp() override;

@@ -306,7 +306,7 @@ int main() {
         waiting = runner.split("    bool SeekWaiting() const", 1)[1].split("    bool NetworkWaitEnds()", 1)[0]
         self.assertIn("!media_seek_pending_", waiting)
         self.assertIn("TakesSeekInline()", waiting)
-        replay = player.split("static int RunPlayer(", 1)[1]
+        replay = player.split("int iptv::run_player(", 1)[1]
         self.assertLess(replay.index("gMediaSeekRequest.exchange(-1"), replay.index("gMediaSeekReopen.store(false"))
 
     def test_input_ring_empty_does_not_restart_startup_buffering(self):

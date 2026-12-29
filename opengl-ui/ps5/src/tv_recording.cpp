@@ -49,6 +49,11 @@ struct Resource
         headers.credential_origin = owner.input.credential_origin.empty()
                                         ? owner.input.url.c_str()
                                         : owner.input.credential_origin.c_str();
+        if (!owner.input.playlist_headers.origin.empty())
+        {
+            headers.playlist = &owner.input.playlist_headers;
+            headers.manifest_request = iptv::http::IsHlsUrl(canonical);
+        }
         headers.byte_offset = begin > 0 ? begin : -1;
         const auto scoped =
             iptv::http::HeadersForUrl(owner.input.url.c_str(), canonical.c_str(), headers);

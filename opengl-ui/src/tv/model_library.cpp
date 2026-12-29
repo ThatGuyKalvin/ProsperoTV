@@ -456,8 +456,11 @@ bool Model::refresh_needed() const
     return !catalog_loaded_ || refresh_due(schedule_, saved_unix_, platform::unix_time());
 }
 
-void Model::apply_source_http(PlayRequest &request) const
+void Model::apply_source_http(PlayRequest &request, const iptv::ChannelView &channel) const
 {
+    request.user_agent = channel.http_user_agent;
+    request.referrer = channel.http_referrer;
+    request.playlist_headers = {channel.url, channel.manifest_headers, channel.stream_headers};
     if (const auto *source = saved_source(selected_source_id_))
     {
         request.extra_headers = source->extra_headers;
@@ -1071,9 +1074,7 @@ bool Model::queue_vod(const iptv::ChannelView &item, const std::string &series, 
         if (!url.empty())
             play_request_.urls.emplace_back(url);
     play_request_.source_id = item.source_id;
-    play_request_.user_agent = item.http_user_agent;
-    play_request_.referrer = item.http_referrer;
-    apply_source_http(play_request_);
+    apply_source_http(play_request_, item);
     play_request_.record_channel_result = false;
     play_request_.on_demand = true;
     play_request_.start_position_us = library_.playback_progress(item.id).first;

@@ -67,6 +67,52 @@ TEST(IptvHttpTest, PlaylistSegmentCredentialsStayOnTheConfiguredServer)
     EXPECT_EQ(port.authorization, nullptr);
 }
 
+TEST(IptvHttpTest, PlaylistAndSourceHeadersStayOnTheirOwnOrigins)
+{
+    using namespace iptv::http;
+    const PlaylistHeaders entry{"https://CDN.example:443/index.m3u8", "Origin: list",
+                                "Host: video.example\nOrigin: video"};
+    RequestHeaders headers;
+    headers.credential_origin = "https://source.example/catalog";
+    headers.extra_headers = "X-Source: secret";
+    headers.playlist = &entry;
+    const auto for_url = [&](const char *target)
+    { return HeadersForUrl("https://cdn.example/index.m3u8", target, headers); };
+    std::vector<NamedHeader> fields;
+    ASSERT_TRUE(ExtraHeadersForRequest(for_url("https://cdn.example/segment.ts"), &fields));
+    ASSERT_EQ(fields.size(), 2u);
+    EXPECT_EQ(fields[0].name, "Host");
+    EXPECT_EQ(fields[1].value, "video");
+    headers.manifest_request = true;
+    ASSERT_TRUE(ExtraHeadersForRequest(for_url("https://cdn.example/variant"), &fields));
+    ASSERT_EQ(fields.size(), 1u);
+    EXPECT_EQ(fields[0].value, "list");
+    for (const auto *other :
+         {"http://cdn.example/x", "https://cdn.example:8443/x", "https://other.example/x"})
+    {
+        ASSERT_TRUE(ExtraHeadersForRequest(for_url(other), &fields));
+        EXPECT_TRUE(fields.empty());
+    }
+    headers.credential_origin = "https://cdn.example";
+    headers.extra_headers = "origin: source\nX-Source: keep";
+    ASSERT_TRUE(ExtraHeadersForRequest(for_url("https://cdn.example/list"), &fields));
+    ASSERT_EQ(fields.size(), 2u);
+    EXPECT_EQ(fields[0].value, "list");
+    EXPECT_EQ(fields[1].value, "keep");
+}
+
+TEST(IptvHttpTest, RejectsInvalidPlaylistPropertiesWithoutRelaxingSourceSettings)
+{
+    using namespace iptv::http;
+    EXPECT_FALSE(ParseExtraHeaders("Host: video.example"));
+    for (const auto *bad : {"Origin=x%0d%0aInjected%3A1", "X=a%00b", "Host=bad/path", "X:Y=z",
+                            "Connection=close", "Range=bytes%3D1-", "Content-Length=2"})
+        EXPECT_EQ(PlaylistHeaderLines("X-Common=ok", bad), "X-Common: ok");
+    EXPECT_EQ(PlaylistHeaderLines("X-Token=aa==", "x-token=bb==&X-Other=100%"),
+              "x-token: bb==\nX-Other: 100%");
+    EXPECT_TRUE(PlaylistHeaderLines({}, "X=" + std::string(1025, 'x')).empty());
+}
+
 TEST(IptvHttpTest, DoesNotGuessThatEveryForbiddenResponseIsGeographic)
 {
     EXPECT_EQ(Describe(iptv::http::Status::http_status_error, 403, 0, "Forbidden"),

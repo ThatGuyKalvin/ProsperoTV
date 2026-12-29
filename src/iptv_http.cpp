@@ -498,62 +498,188 @@ bool IsSupportedPlaylistUrl(const char *url)
     return IsSupportedUrl(url);
 }
 
-bool ParseExtraHeaders(std::string_view text, std::vector<NamedHeader> *fields)
+namespace
 {
-    if (fields)
-        fields->clear();
-    if (text.size() > 4096)
+// Keep the same field and transport restrictions for both input formats.
+// A playlist can set a virtual host, but only as an authority, never a URL.
+bool AddHeader(std::vector<NamedHeader> &fields, std::string_view name, std::string_view value,
+               bool playlist)
+{
+    if (name.empty() || name.size() > 64)
         return false;
-    std::vector<NamedHeader> parsed;
-    std::vector<std::string> names;
+    std::string lower;
+    for (unsigned char c : name)
+    {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos))
+            return false;
+        lower += LowerAscii(c);
+    }
+    for (const auto forbidden :
+         {"content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection",
+          "proxy-authenticate", "proxy-authorization", "te", "trailer", "upgrade", "range"})
+        if (lower == forbidden)
+            return false;
+    while (!value.empty() && value.front() == ' ')
+        value.remove_prefix(1);
+    while (!value.empty() && value.back() == ' ')
+        value.remove_suffix(1);
+    if (value.empty() || value.size() > 1024)
+        return false;
+    for (unsigned char c : value)
+        if (c < 32 || c == 127)
+            return false;
+    if (lower == "host" &&
+        (!playlist || value.size() > 255 ||
+         value.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                 "0123456789.:-[]") != value.npos ||
+         !IsSupportedUrl(("https://" + std::string(value)).c_str())))
+        return false;
+    for (auto &field : fields)
+    {
+        if (field.name.size() == lower.size() &&
+            EqualsAsciiInsensitive(field.name.data(), lower.data(), lower.size()))
+        {
+            if (!playlist)
+                return false;
+            field = {std::string(name), std::string(value)};
+            return true;
+        }
+    }
+    fields.push_back({std::string(name), std::string(value)});
+    return true;
+}
+
+bool ReadLines(std::string_view text, std::vector<NamedHeader> &fields, bool playlist)
+{
+    if (text.size() > (playlist ? 8193u : 4096u))
+        return false;
+    unsigned count = 0;
     while (!text.empty())
     {
         const auto end = text.find('\n');
         const auto line = text.substr(0, end);
         const auto colon = line.find(':');
-        if (colon == std::string_view::npos || colon == 0 || colon > 64 || parsed.size() == 16)
+        if (colon == line.npos || ++count > (playlist ? 32u : 16u) ||
+            !AddHeader(fields, line.substr(0, colon), line.substr(colon + 1), playlist))
             return false;
-        std::string name(line.substr(0, colon)), lower;
-        for (unsigned char c : name)
-        {
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                  std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos))
-                return false;
-            lower += LowerAscii(c);
-        }
-        for (const auto forbidden : {"host", "content-length", "transfer-encoding", "connection",
-                                     "keep-alive", "proxy-connection", "proxy-authenticate",
-                                     "proxy-authorization", "te", "trailer", "upgrade", "range"})
-            if (lower == forbidden)
-                return false;
-        for (const auto &seen : names)
-            if (seen == lower)
-                return false;
-        auto value = line.substr(colon + 1);
-        while (!value.empty() && value.front() == ' ')
-            value.remove_prefix(1);
-        while (!value.empty() && value.back() == ' ')
-            value.remove_suffix(1);
-        if (value.empty() || value.size() > 1024)
-            return false;
-        for (unsigned char c : value)
-            if (c < 32 || c == 127)
-                return false;
-        names.push_back(std::move(lower));
-        parsed.push_back({std::move(name), std::string(value)});
-        if (end == std::string_view::npos)
+        if (end == text.npos)
             break;
         text.remove_prefix(end + 1);
     }
-    if (fields)
-        *fields = std::move(parsed);
     return true;
+}
+
+// Split before decoding: %26 and %3D are part of a value. A literal plus is %2B.
+std::string DecodeValue(std::string_view value)
+{
+    std::string decoded;
+    for (std::size_t i = 0; i < value.size(); ++i)
+    {
+        char c = value[i];
+        if (c == '+')
+            c = ' ';
+        else if (c == '%' && value.size() - i >= 3)
+        {
+            unsigned byte = 0;
+            const char *end = value.data() + i + 3;
+            const auto hex = std::from_chars(end - 2, end, byte, 16);
+            if (hex.ec == std::errc{} && hex.ptr == end)
+            {
+                c = static_cast<char>(byte);
+                i += 2;
+            }
+        }
+        decoded += c;
+    }
+    return decoded;
+}
+
+std::vector<NamedHeader> ReadProperty(std::string_view text)
+{
+    if (text.size() > 4096)
+        return {};
+    std::vector<NamedHeader> fields;
+    while (!text.empty())
+    {
+        const auto end = text.find('&');
+        const auto pair = text.substr(0, end);
+        const auto equal = pair.find('=');
+        if (equal != pair.npos)
+        {
+            auto value = pair.substr(equal + 1);
+            while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+                value.remove_prefix(1);
+            while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+                value.remove_suffix(1);
+            if (!AddHeader(fields, pair.substr(0, equal), DecodeValue(value), true) ||
+                fields.size() > 16)
+                return {};
+        }
+        if (end == text.npos)
+            break;
+        text.remove_prefix(end + 1);
+    }
+    return fields;
+}
+} // namespace
+
+bool ParseExtraHeaders(std::string_view text, std::vector<NamedHeader> *fields)
+{
+    std::vector<NamedHeader> parsed;
+    const bool ok = ReadLines(text, parsed, false);
+    if (fields)
+    {
+        fields->clear();
+        if (ok)
+            *fields = std::move(parsed);
+    }
+    return ok;
+}
+
+PlaylistHeaders::PlaylistHeaders(std::string_view url, std::string_view manifests,
+                                 std::string_view streams)
+    : manifest(manifests), stream(streams)
+{
+    if (!manifest.empty() || !stream.empty())
+        origin = RequestOrigin(std::string(url).c_str());
+}
+
+bool IsHlsUrl(std::string_view url)
+{
+    url = url.substr(0, url.find_first_of("?#"));
+    for (auto at = url.find('.'); at != url.npos; at = url.find('.', at + 1))
+        if (url.size() - at >= 5 && EqualsAsciiInsensitive(url.data() + at, ".m3u8", 5))
+            return true;
+    return false;
+}
+
+std::string PlaylistHeaderLines(std::string_view common, std::string_view specific)
+{
+    auto fields = ReadProperty(common);
+    for (const auto &field : ReadProperty(specific))
+        AddHeader(fields, field.name, field.value, true);
+    std::string lines;
+    for (const auto &field : fields)
+    {
+        if (!lines.empty())
+            lines += '\n';
+        lines += field.name + ": " + field.value;
+    }
+    return lines.size() <= 8193 ? lines : std::string{};
 }
 
 bool ExtraHeadersForRequest(const RequestHeaders &headers, std::vector<NamedHeader> *fields)
 {
     if (!fields || !ParseExtraHeaders(headers.extra_headers ? headers.extra_headers : "", fields))
         return false;
+    if (headers.playlist)
+    {
+        const auto &lines =
+            headers.manifest_request ? headers.playlist->manifest : headers.playlist->stream;
+        if (!ReadLines(lines, *fields, true))
+            return false;
+    }
     for (auto field = fields->begin(); field != fields->end();)
     {
         auto name = field->name;
@@ -572,31 +698,36 @@ bool ExtraHeadersForRequest(const RequestHeaders &headers, std::vector<NamedHead
     return true;
 }
 
+std::string RequestOrigin(const char *url)
+{
+    if (!IsSupportedUrl(url))
+        return {};
+    const std::string_view value(url);
+    const auto start = value.find("://") + 3;
+    auto authority = std::string(value.substr(0, value.find_first_of("/?#", start)));
+    for (char &c : authority)
+        c = LowerAscii(c);
+    const std::string_view port = authority.starts_with("https:") ? ":443" : ":80";
+    if (authority.ends_with(port))
+        authority.resize(authority.size() - port.size());
+    return authority;
+}
+
 RequestHeaders HeadersForUrl(const char *original, const char *target,
                              const RequestHeaders &headers)
 {
-    const auto origin = [](const char *url) -> std::string
-    {
-        if (!IsSupportedUrl(url))
-            return {};
-        const std::string_view value(url);
-        const auto start = value.find("://") + 3;
-        auto authority = std::string(value.substr(0, value.find_first_of("/?#", start)));
-        for (char &c : authority)
-            c = LowerAscii(c);
-        const std::string_view port = authority.starts_with("https:") ? ":443" : ":80";
-        if (authority.ends_with(port))
-            authority.resize(authority.size() - port.size());
-        return authority;
-    };
     RequestHeaders result = headers;
-    const auto from = origin(headers.credential_origin ? headers.credential_origin : original);
-    if (from.empty() || from != origin(target))
+    const auto from =
+        RequestOrigin(headers.credential_origin ? headers.credential_origin : original);
+    if (from.empty() || from != RequestOrigin(target))
     {
         result.cookie = nullptr;
         result.authorization = nullptr;
         result.extra_headers = nullptr;
     }
+    if (headers.playlist &&
+        (headers.playlist->origin.empty() || headers.playlist->origin != RequestOrigin(target)))
+        result.playlist = nullptr;
     return result;
 }
 

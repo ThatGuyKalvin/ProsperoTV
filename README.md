@@ -89,6 +89,23 @@
   Channel user agents/referrers and built-in authentication take precedence.
   Custom headers stay on the source's HTTP origin and are removed on redirects
   to another origin. USB playlists use each initial stream URL as their origin.
+- For per-channel HTTP headers, place Kodi InputStream Adaptive properties
+  between `#EXTINF` and the stream URL. Use `common_headers` for all requests,
+  `manifest_headers` for HLS playlists and `stream_headers` for media requests.
+
+  ```m3u
+  #EXTINF:-1,Example
+  #KODIPROP:inputstream.adaptive.common_headers=Origin=https%3A%2F%2Fwatch.example
+  #KODIPROP:inputstream.adaptive.manifest_headers=X-Client=TV+Player
+  #KODIPROP:inputstream.adaptive.stream_headers=Host=media.example&X-Client=TV
+  https://cdn.example/live.m3u8
+  ```
+
+  Join fields with `&` and URL-encode values. Request-specific fields override
+  common fields. Headers stay on the stream URL's original scheme, host and
+  port. A custom `Host` changes the HTTP authority while DNS and certificate
+  checks use the URL. ProsperoTV keeps these headers in memory and refreshes
+  the playlist when it reopens a cached source that uses them.
 - In Sources, Triangle then Server addresses lists an Xtream account's addresses
   with their health. Add, edit, reorder, turn off or check an address without
   re-entering the sign-in; when the address in use stops answering, the next one

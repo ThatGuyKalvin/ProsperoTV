@@ -136,6 +136,8 @@ bool Model::queue_home_vod(ResumeItem item)
                 item.channel.alternate_urls = copy.alternate_urls;
                 item.channel.http_user_agent = copy.http_user_agent;
                 item.channel.http_referrer = copy.http_referrer;
+                item.channel.manifest_headers = copy.manifest_headers;
+                item.channel.stream_headers = copy.stream_headers;
                 stream_updated = true;
             }
         }

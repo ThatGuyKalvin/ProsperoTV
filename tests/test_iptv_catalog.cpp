@@ -26,6 +26,25 @@ bool HasIssue(const iptv::ParseReport &report, iptv::ParseIssueCode code)
                        { return diagnostic.code == code; });
 }
 
+TEST(IptvCatalogTest, PlaylistHeadersFollowOneEntryAndPreserveDistinctGuideMatches)
+{
+    const auto list = iptv::ParseExtendedM3u(
+        "#EXTM3U\n#EXTINF:-1 tvg-id=\"same\",One\n"
+        "#KODIPROP:inputstream.adaptive.stream_headers=Host=media.example&origin=video\n"
+        "#KODIPROP:inputstream.adaptive.manifest_headers=X-Token=a%26b%3Dc%2B1\n"
+        "#KODIPROP:inputstream.adaptive.common_headers=Origin=watch&X-Client=TV+Player\n"
+        "https://media.example/a.m3u8\n"
+        "#EXTINF:-1 tvg-id=\"same\",Two\nhttps://media.example/b.m3u8\n",
+        kSourceId);
+    ASSERT_EQ(list.size(), 2u);
+    const auto first = list[0].Copy();
+    EXPECT_EQ(first.manifest_headers, "Origin: watch\nX-Client: TV Player\nX-Token: a&b=c+1");
+    EXPECT_EQ(first.stream_headers, "origin: video\nX-Client: TV Player\nHost: media.example");
+    EXPECT_TRUE(list[0].alternate_urls.empty());
+    EXPECT_TRUE(list[1].manifest_headers.empty());
+    EXPECT_TRUE(list[1].stream_headers.empty());
+}
+
 TEST(IptvCatalogTest, PreservesProviderNumbersAcrossViewsAndCatalogCopies)
 {
     for (const auto &attribute : {"tvg-chno", "channel-number"})

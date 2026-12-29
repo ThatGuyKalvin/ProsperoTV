@@ -78,6 +78,16 @@ struct StreamRequest
     char error_response[kMaxErrorResponseBytes + 1u] = {};
 };
 
+// Properties on a single M3U entry, owned by the playback request.
+// The channel and the saved playlist may have different HTTP origins.
+struct PlaylistHeaders
+{
+    std::string origin, manifest, stream;
+    PlaylistHeaders() = default;
+    PlaylistHeaders(std::string_view url, std::string_view manifests, std::string_view streams);
+    bool operator==(const PlaylistHeaders &) const = default;
+};
+
 struct RequestHeaders
 {
     const char *user_agent = nullptr;
@@ -89,6 +99,8 @@ struct RequestHeaders
     // points its segments or streams at another host.
     const char *credential_origin = nullptr;
     const char *extra_headers = nullptr; // bounded LF-separated Name: value lines; origin-scoped
+    const PlaylistHeaders *playlist = nullptr;
+    bool manifest_request = false;
 };
 
 struct NamedHeader
@@ -97,6 +109,10 @@ struct NamedHeader
 };
 // Reject transport-controlled fields, duplicate names and control characters.
 bool ParseExtraHeaders(std::string_view text, std::vector<NamedHeader> *fields = nullptr);
+// A channel URL may include a query or fragment after the playlist name.
+bool IsHlsUrl(std::string_view url);
+// Normalize InputStream Adaptive key=value pairs. Specific fields win over common ones.
+std::string PlaylistHeaderLines(std::string_view common, std::string_view specific);
 // Built-in fields take precedence; callers must scope headers with HeadersForUrl first.
 bool ExtraHeadersForRequest(const RequestHeaders &headers, std::vector<NamedHeader> *fields);
 
@@ -116,6 +132,9 @@ struct RequestControl
     // Who may have the request aborted (CancelActivePlaylistRequest); null for nobody.
     const void *owner = nullptr;
 };
+
+// Normalized scheme, host and port only. Empty for an invalid URL.
+std::string RequestOrigin(const char *url);
 
 // Input policy only; it performs no network access.
 bool IsSupportedPlaylistUrl(const char *url);

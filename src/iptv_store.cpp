@@ -274,10 +274,12 @@ bool InsertCatalog(sqlite3 *database, const Catalog &catalog, const StoreLimits 
                  SQLITE_OK &&
              sqlite3_step(meta_statement) == SQLITE_DONE;
     }
+    bool needs_headers = false;
     const std::size_t count = catalog.size();
     for (std::size_t index = 0; ok && index < count; ++index)
     {
         const ChannelView channel = catalog[index];
+        needs_headers |= !channel.manifest_headers.empty() || !channel.stream_headers.empty();
         if (Cancelled(limits) || !ValidChannel(channel, limits))
         {
             ok = false;
@@ -317,6 +319,9 @@ bool InsertCatalog(sqlite3 *database, const Catalog &catalog, const StoreLimits 
     sqlite3_finalize(url_statement);
     sqlite3_finalize(group_statement);
     sqlite3_finalize(meta_statement);
+    // Cookies and other credentials must be read from the playlist on the next launch.
+    if (ok && needs_headers)
+        ok = Execute(database, "INSERT INTO metadata(key,value) VALUES('playlist_headers',1)");
     sqlite3_stmt *guide_statement = nullptr;
     ok = ok && catalog.guide_urls.size() <= 8 &&
          Prepare(database, "INSERT INTO guide_urls(url) VALUES(?)", &guide_statement);
@@ -352,6 +357,7 @@ void SetReport(StoreReport *report, StoreStatus status, std::size_t records, std
     report->bytes = bytes;
     report->saved_unix = saved_unix;
     report->catalog_version = 0;
+    report->requires_playlist_reload = false;
 }
 
 // What a failed step says: SQLite's own reason, or that the catalog itself
@@ -490,6 +496,16 @@ StoreStatus SaveCatalog(const std::string &path, const Catalog &catalog, const S
 
 namespace
 {
+
+bool NeedsPlaylistHeaders(sqlite3 *database)
+{
+    sqlite3_stmt *statement = nullptr;
+    const bool found =
+        Prepare(database, "SELECT 1 FROM metadata WHERE key='playlist_headers'", &statement) &&
+        sqlite3_step(statement) == SQLITE_ROW;
+    sqlite3_finalize(statement);
+    return found;
+}
 
 // A channel's other addresses or categories, from either version of the file:
 // version 2 names the channel by its place, version 1 by its id.
@@ -730,6 +746,7 @@ static StoreStatus LoadCatalogFile(const std::string &path, Catalog *catalog,
     }
     ok = ok && LoadAlternates(database, version, true, limits, &loaded) &&
          LoadAlternates(database, version, false, limits, &loaded);
+    const bool needs_headers = ok && report && NeedsPlaylistHeaders(database);
     if (ok && limits.quick_check)
         ok = QuickCheck(database);
     result = ok ? SQLITE_OK : sqlite3_errcode(database);
@@ -750,7 +767,10 @@ static StoreStatus LoadCatalogFile(const std::string &path, Catalog *catalog,
     *catalog = std::move(loaded);
     SetReport(report, StoreStatus::ok, catalog->size(), bytes, saved_unix);
     if (report)
+    {
         report->catalog_version = static_cast<unsigned>(version);
+        report->requires_playlist_reload = needs_headers;
+    }
     return StoreStatus::ok;
 }
 
@@ -846,6 +866,7 @@ static StoreStatus InspectCatalogFile(const std::string &path, StoreReport *repo
     if (ok)
         count = static_cast<std::size_t>(sqlite3_column_int64(statement, 0));
     sqlite3_finalize(statement);
+    const bool needs_headers = ok && report && NeedsPlaylistHeaders(database);
     sqlite3_close_v2(database);
     if (!ok)
     {
@@ -854,7 +875,10 @@ static StoreStatus InspectCatalogFile(const std::string &path, StoreReport *repo
     }
     SetReport(report, StoreStatus::ok, count, bytes, saved_unix);
     if (report)
+    {
         report->catalog_version = static_cast<unsigned>(version);
+        report->requires_playlist_reload = needs_headers;
+    }
     if (source_id)
         *source_id = source;
     return StoreStatus::ok;
