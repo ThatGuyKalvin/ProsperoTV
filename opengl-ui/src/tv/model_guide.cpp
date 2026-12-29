@@ -72,7 +72,10 @@ void Model::stop_guide()
         return;
     if (guide_job_->done.load(std::memory_order_acquire))
     {
-        platform::thread_join(guide_job_->thread);
+        {
+            const jobs::KnownStall known("stop_guide join");
+            platform::thread_join(guide_job_->thread);
+        }
         const auto job = std::move(guide_job_);
         apply_guide(*job);
         return;
@@ -90,7 +93,10 @@ bool Model::reap_guide()
         guide_retired_->cancel_request();
         return false;
     }
-    platform::thread_join(guide_retired_->thread);
+    {
+        const jobs::KnownStall known("reap_guide join");
+        platform::thread_join(guide_retired_->thread);
+    }
     const auto job = std::move(guide_retired_);
     apply_guide(*job); // only one past stopping has anything
     if (job->guide.count() > 5000)
@@ -121,7 +127,11 @@ void Model::load_guide()
     guide_load_due_ = !cache_gate_.try_acquire(file);
     if (guide_load_due_)
         return;
-    (void)guide_.load(file, guide_source_id());
+    const jobs::KnownStall known("load_guide");
+    {
+        const jobs::DiskScope disk(jobs::Disk::bulk, "guide load");
+        (void)guide_.load(file, guide_source_id());
+    }
     cache_gate_.release(file);
     (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);
 }
@@ -131,7 +141,10 @@ void Model::poll_guide()
     const auto now = platform::unix_time();
     if (guide_job_ && guide_job_->done.load(std::memory_order_acquire))
     {
-        platform::thread_join(guide_job_->thread);
+        {
+            const jobs::KnownStall known("poll_guide join");
+            platform::thread_join(guide_job_->thread);
+        }
         const auto job = std::move(guide_job_);
         apply_guide(*job);
         if (!job->ok)

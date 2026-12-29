@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/portal.hpp"
 #include "tv/platform.hpp"
+#include "tv/workers.hpp"
 #include "tv/source_identity.hpp"
 #include "iptv_json.h"
 #include "iptv_source_state.h"
@@ -441,6 +442,7 @@ void PortalResolveJob::cancel()
 {
     if (!thread_)
         return;
+    const jobs::KnownStall known("PortalResolveJob::cancel");
     stop_.store(true);
     while (!done_.load())
     {

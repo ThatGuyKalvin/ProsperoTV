@@ -4,6 +4,7 @@
 #include "tv/recording.hpp"
 #include "tv/platform.hpp"
 #include "tv/portal.hpp"
+#include "tv/workers.hpp"
 #include <sqlite3.h>
 #include <algorithm>
 #include <cerrno>
@@ -51,6 +52,7 @@ bool ProgrammeJobs::open(const std::string &path)
 }
 std::vector<ProgrammeJob> ProgrammeJobs::list() const
 {
+    const jobs::DiskScope disk(jobs::Disk::small, "ProgrammeJobs::list");
     std::vector<ProgrammeJob> rows;
     sqlite3_stmt *s = nullptr;
     if (sqlite3_prepare_v2(db_,
@@ -117,6 +119,7 @@ bool ProgrammeJobs::save(ProgrammeJob &j)
 }
 bool ProgrammeJobs::finish(std::int64_t id, int state, const std::string &result)
 {
+    const jobs::DiskScope disk(jobs::Disk::small, "ProgrammeJobs::finish");
     if (state < 1 || state > 4 || result.size() > 4096)
         return false;
     sqlite3_stmt *s = nullptr;
@@ -142,6 +145,7 @@ bool ProgrammeJobs::remove(std::int64_t id)
 }
 Recorder::~Recorder()
 {
+    const jobs::AllowBlocking teardown("~Recorder");
     cancel();
     join();
 }

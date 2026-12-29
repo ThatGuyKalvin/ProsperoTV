@@ -5,6 +5,7 @@
 #include "tv/category_path.hpp"
 #include "tv/channel_text.hpp"
 #include "host_platform.hpp"
+#include "ui_thread_check.hpp"
 #include "large_list.hpp"
 #include "tv/model.hpp"
 #include "tv/source_identity.hpp"
@@ -13,6 +14,7 @@
 #include "iptv_input.h"
 
 #include <gtest/gtest.h>
+#include <type_traits>
 
 #include <chrono>
 #include <cstdio>
@@ -68,7 +70,7 @@ constexpr const char *kPlaylist =
     "group-title=\"General\",Linden Plus (720p)\n"
     "https://streams.example.invalid/linden/index.m3u8\n";
 
-class ModelTest : public ::testing::Test
+class ModelTest : public UiThreadChecked
 {
   protected:
     void SetUp() override
@@ -1297,6 +1299,8 @@ TEST(ChannelText, MonogramsPlacesAndNumbers)
     EXPECT_EQ(ptv::group_digits(1234567), "1,234,567");
 }
 
+// The suite fails a test whose UI thread waits (ui_thread_check.hpp).
+static_assert(std::is_base_of_v<UiThreadChecked, ModelTest>);
 } // namespace
 
 TEST(ChannelText, DecorativeLettersReadAsPlainOnes)
@@ -1392,6 +1396,7 @@ TEST_F(ModelTest, PlaybackPictureModesDoNotSelectTracksOrChannels)
 
 TEST_F(ModelTest, ChannelHistoryPersistsFirstObservationAndSourceScopedWatchCounts)
 {
+    const ptv::jobs::AllowBlocking test("test"); // the library itself, read here on purpose
     const auto first = iptv::ParseExtendedM3u("#EXTM3U\n#EXTINF:-1,Alpha\nhttps://host/a.ts\n", 1);
     const auto expanded = iptv::ParseExtendedM3u(
         "#EXTM3U\n#EXTINF:-1,Alpha\nhttps://host/a.ts\n#EXTINF:-1,Beta\nhttps://host/b.ts\n", 1);

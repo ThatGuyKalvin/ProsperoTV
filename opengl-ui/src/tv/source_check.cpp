@@ -4,6 +4,7 @@
 #include "tv/source_check.hpp"
 #include "tv/preview.hpp"
 #include "tv/platform.hpp"
+#include "tv/workers.hpp"
 #include <sqlite3.h>
 #include <chrono>
 #include <sys/stat.h>
@@ -256,6 +257,7 @@ void CheckStore::apply(const std::string &path, iptv::Catalog &catalog, std::uin
 }
 SourceCheck::~SourceCheck()
 {
+    const jobs::AllowBlocking teardown("~SourceCheck");
     stop();
 }
 bool SourceCheck::start(const PlayRequest &request)
@@ -274,7 +276,10 @@ void SourceCheck::stop()
 {
     cancel_.store(true);
     if (thread_)
+    {
+        const jobs::KnownStall known("SourceCheck::stop");
         platform::thread_join(thread_);
+    }
     thread_ = nullptr;
     request_.reset();
 }
@@ -282,7 +287,10 @@ bool SourceCheck::take(ProbeResult &result)
 {
     if (!thread_ || !done_.load())
         return false;
-    platform::thread_join(thread_);
+    {
+        const jobs::KnownStall known("SourceCheck::take join");
+        platform::thread_join(thread_);
+    }
     thread_ = nullptr;
     request_.reset();
     result = result_;

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/images.hpp"
 #include "tv/platform.hpp"
+#include "tv/workers.hpp"
 
 #include <algorithm>
 #include <csetjmp>
@@ -173,7 +174,10 @@ void ImageCache::clear()
 {
     stop_.store(true);
     if (thread_ != nullptr)
+    {
+        const jobs::KnownStall known("ImageCache::clear");
         platform::thread_join(thread_);
+    }
     thread_ = nullptr;
     for (const auto &[url, entry] : entries_)
         if (entry.texture.id != 0 && release_)
@@ -204,7 +208,10 @@ void ImageCache::update(const std::vector<std::string> &urls)
     const auto now = platform::unix_time();
     if (thread_ != nullptr && done_.load())
     {
-        platform::thread_join(thread_);
+        {
+            const jobs::KnownStall known("ImageCache join");
+            platform::thread_join(thread_);
+        }
         thread_ = nullptr;
         auto &entry = entries_[fetching_];
         if (!pending_.rgba.empty())

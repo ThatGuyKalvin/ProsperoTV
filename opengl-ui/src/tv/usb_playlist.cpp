@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/usb_playlist.hpp"
 #include "tv/backup.hpp"
+#include "tv/workers.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -30,6 +31,7 @@ bool usb_playlist_path(std::string_view path)
 }
 std::vector<std::string> usb_playlists(const std::string &mount_root)
 {
+    const jobs::DiskScope disk(jobs::Disk::bulk, "usb_playlists");
     std::vector<std::string> out;
     for (const auto &drive : usb_drives(mount_root))
     {

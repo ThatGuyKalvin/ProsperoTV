@@ -5,6 +5,7 @@
 #include "tv/library.hpp"
 #include "tv/usb_playlist.hpp"
 #include "tv/source_identity.hpp"
+#include "tv/workers.hpp"
 
 #include "iptv_catalog.h"
 #include "iptv_xtream.h"
@@ -45,6 +46,8 @@ namespace
 {
 class Statement
 {
+    jobs::DiskScope disk_{jobs::Disk::small, "Library statement"}; // first: times it all
+
   public:
     Statement(sqlite3 *db, const char *sql)
     {
@@ -542,6 +545,7 @@ bool Library::open(const std::string &path)
 {
     if (db_ != nullptr)
         return true;
+    const jobs::DiskScope disk(jobs::Disk::small, "Library::open");
     sqlite3 *db = nullptr;
     if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) !=
         SQLITE_OK)

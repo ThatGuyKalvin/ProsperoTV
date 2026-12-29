@@ -34,7 +34,8 @@ includes="-I$root/src -I$root/ps5/src -I$root/host -I$kit/src -I$kit/third_party
     echo "  deps = gcc"
     echo "  description = CXX \$in"
     echo "rule link"
-    echo "  command = $cxx $sanitize \$in $expat/lib/libexpat.a $text/lib/libharfbuzz.a $text/lib/libfribidi.a -lpng -ljpeg -lz -lsqlite3 -lssl -lcrypto -lpthread -lm -o \$out"
+    # -rdynamic: a UI-thread wait names its callers (ptv::jobs, Mode::record).
+    echo "  command = $cxx $sanitize -rdynamic \$in $expat/lib/libexpat.a $text/lib/libharfbuzz.a $text/lib/libfribidi.a -lpng -ljpeg -lz -lsqlite3 -lssl -lcrypto -lpthread -lm -o \$out"
     echo "  description = LINK \$out"
     objects=()
     edge() {
@@ -73,7 +74,6 @@ includes="-I$root/src -I$root/ps5/src -I$root/host -I$kit/src -I$kit/third_party
         edge "$tv/src/$name.cpp" "-Wall -Wextra"
     done
     edge "$gtest/googletest/src/gtest-all.cc" "-isystem $gtest/googletest/include -I$gtest/googletest"
-    edge "$gtest/googletest/src/gtest_main.cc" "-isystem $gtest/googletest/include -I$gtest/googletest"
     echo "build $build/tv_tests: link ${objects[*]}"
     echo "default $build/tv_tests"
 } > "$build/build.ninja"

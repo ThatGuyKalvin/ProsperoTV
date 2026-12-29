@@ -711,6 +711,7 @@ struct VodJob
 VodLibrary::VodLibrary() = default;
 VodLibrary::~VodLibrary()
 {
+    const jobs::AllowBlocking teardown("~VodLibrary");
     shutdown();
 }
 std::uint32_t VodLibrary::added(unsigned index) const
@@ -1317,7 +1318,10 @@ bool VodLibrary::settle_retired()
 }
 void VodLibrary::reap(std::unique_ptr<VodJob> job)
 {
-    platform::thread_join(job->thread);
+    {
+        const jobs::KnownStall known("VodLibrary::reap join");
+        platform::thread_join(job->thread);
+    }
     note_saved(*job);
     if (job->what == VodJob::What::details)
         apply_details(*job);
@@ -1600,7 +1604,10 @@ void VodLibrary::adopt(VodJob &job)
 }
 void VodLibrary::finish_read(std::unique_ptr<VodJob> job)
 {
-    platform::thread_join(job->thread);
+    {
+        const jobs::KnownStall known("VodLibrary::finish_read join");
+        platform::thread_join(job->thread);
+    }
     ++revision_;
     if (job->what == VodJob::What::counts && !light_)
         load_pending_ = true; // the list itself is wanted since
@@ -1634,7 +1641,10 @@ void VodLibrary::finish_read(std::unique_ptr<VodJob> job)
 }
 void VodLibrary::finish_details(std::unique_ptr<VodJob> job)
 {
-    platform::thread_join(job->thread);
+    {
+        const jobs::KnownStall known("VodLibrary::finish_details join");
+        platform::thread_join(job->thread);
+    }
     note_saved(*job);
     ++revision_;
     if (job->what == VodJob::What::flush)
@@ -1646,7 +1656,10 @@ void VodLibrary::finish_details(std::unique_ptr<VodJob> job)
 }
 void VodLibrary::finish_download(std::unique_ptr<VodJob> job)
 {
-    platform::thread_join(job->thread);
+    {
+        const jobs::KnownStall known("VodLibrary::finish_download join");
+        platform::thread_join(job->thread);
+    }
     note_saved(*job);
     ++revision_;
     if (!job->ok)

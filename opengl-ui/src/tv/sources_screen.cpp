@@ -8,6 +8,7 @@
 #include "tv/draw.hpp"
 #include "tv/stream_sniff.hpp"
 #include "tv/platform.hpp"
+#include "tv/workers.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -285,7 +286,10 @@ void SourcesScreen::sync()
     rows.push_back(std::move(usb));
     ids_.push_back(-6);
     if (!model.checking_source())
+    {
+        const jobs::KnownStall known("usb_playlists list");
         usb_files_ = usb_playlists(model.usb_root());
+    }
     for (std::size_t i = 0; i < usb_files_.size(); ++i)
     {
         ui::ListItem row;
@@ -490,7 +494,10 @@ void SourcesScreen::handle(const InputFrame &input, ui::Feedback &feedback)
         }
         else if (id == -6)
         {
-            usb_files_ = usb_playlists(model.usb_root());
+            {
+                const jobs::KnownStall known("usb_playlists find");
+                usb_files_ = usb_playlists(model.usb_root());
+            }
             sync();
             model.announce(Level::ready,
                            usb_files_.empty() ? tr("No USB playlists found")

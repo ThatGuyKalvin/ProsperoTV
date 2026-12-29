@@ -9,7 +9,9 @@
 #include "iptv_origin.h"
 #include "iptv_source_state.h"
 #include "tv/platform.hpp"
+#include "tv/workers.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <chrono>
@@ -84,26 +86,103 @@ std::atomic<std::uint64_t> g_monotonic_us{0};
 std::atomic<std::uint64_t> g_body_stall_us{0};
 host::Clock *g_clock = nullptr;
 
-struct Hold
+// Holds by job, point and instance: several at once, each let go on its own.
+struct Armed
+{
+    host::Hold spec;
+    unsigned number = 0;
+    bool legacy = false; // hold_worker(): replaced by the next one until it holds
+    bool holding = false, released = false;
+    unsigned passes = 0;
+};
+struct Holds
 {
     std::mutex mutex;
     std::condition_variable changed;
-    std::string name;
-    host::HoldAt at = host::HoldAt::start;
-    bool armed = false, held = false;
+    std::vector<Armed> holds;
+    unsigned next = 1;
 };
-Hold g_hold;
+Holds g_holds;
 thread_local std::string t_worker;
+
+const char *point_of(host::HoldAt at)
+{
+    switch (at)
+    {
+    case host::HoldAt::start:
+        return "start";
+    case host::HoldAt::transfer:
+        return "network.transfer";
+    case host::HoldAt::silent:
+        return "network.silent";
+    case host::HoldAt::network_end:
+        return "network.end";
+    case host::HoldAt::network_left:
+        return "network.left";
+    case host::HoldAt::saving:
+        return "save.begin";
+    }
+    return "";
+}
+
+Armed *find_hold(unsigned number)
+{
+    for (auto &hold : g_holds.holds)
+        if (hold.number == number)
+            return &hold;
+    return nullptr;
+}
+
+// The test's checkpoint hook: the first hold armed for this pass holds the worker here until it
+// is let go. An until_cancelled hold also ends when its owner cancels, or after five seconds, for
+// the test to fail instead of hanging.
+void pass_checkpoint(const char *job, const char *point, std::uint64_t id,
+                     const std::atomic<bool> *cancelled)
+{
+    std::unique_lock lock(g_holds.mutex);
+    unsigned number = 0;
+    for (auto &hold : g_holds.holds)
+    {
+        if (hold.holding || hold.released || hold.spec.job != job || hold.spec.point != point ||
+            (hold.spec.id != 0 && hold.spec.id != id))
+            continue;
+        if (hold.passes++ < hold.spec.skip)
+            continue;
+        hold.holding = true;
+        number = hold.number;
+        break;
+    }
+    if (number == 0)
+        return;
+    const Armed *hold = find_hold(number);
+    const bool until_cancelled = hold->spec.until_cancelled;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;)
+    {
+        hold = find_hold(number);
+        if (hold == nullptr || hold->released)
+            break;
+        if (until_cancelled && ((cancelled != nullptr && cancelled->load()) ||
+                                std::chrono::steady_clock::now() >= until))
+            break;
+        if (until_cancelled)
+            g_holds.changed.wait_for(lock, std::chrono::milliseconds(2));
+        else
+            g_holds.changed.wait(lock);
+    }
+    if (auto *ended = find_hold(number))
+    {
+        ended->holding = false;
+        ended->released = true;
+    }
+}
 
 void pass_hold(host::HoldAt at)
 {
-    std::unique_lock lock(g_hold.mutex);
-    if (!g_hold.armed || g_hold.at != at || g_hold.name != t_worker)
-        return;
-    g_hold.armed = false;
-    g_hold.held = true;
-    g_hold.changed.wait(lock, [] { return !g_hold.held; });
+    ptv::jobs::checkpoint(t_worker.c_str(), point_of(at));
 }
+
+[[maybe_unused]] const bool g_hooked = (ptv::jobs::set_checkpoint_hook(pass_checkpoint), true);
 
 std::atomic<unsigned> g_cancels{0};
 std::atomic<unsigned> g_networks{0}, g_most_networks{0};
@@ -157,15 +236,7 @@ struct Active
 // a missing abort ends it after five seconds, for the test to fail instead of hanging.
 void pass_blocked(const ActiveRequest &request)
 {
-    std::unique_lock lock(g_hold.mutex);
-    if (!g_hold.armed || g_hold.at != host::HoldAt::silent || g_hold.name != t_worker)
-        return;
-    g_hold.armed = false;
-    g_hold.held = true;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (g_hold.held && !request.aborted.load() && std::chrono::steady_clock::now() < until)
-        g_hold.changed.wait_for(lock, std::chrono::milliseconds(2));
-    g_hold.held = false;
+    ptv::jobs::checkpoint(t_worker.c_str(), point_of(host::HoldAt::silent), 0, &request.aborted);
 }
 
 struct Worker
@@ -367,25 +438,54 @@ void set_clock(Clock *clock)
     g_clock = clock;
 }
 
+unsigned hold(const Hold &spec)
+{
+    const std::lock_guard lock(g_holds.mutex);
+    const unsigned number = g_holds.next++;
+    g_holds.holds.push_back({spec, number});
+    return number;
+}
+
+bool held(unsigned number)
+{
+    const std::lock_guard lock(g_holds.mutex);
+    const auto *hold = find_hold(number);
+    return hold != nullptr && hold->holding && !hold->released;
+}
+
+void release(unsigned number)
+{
+    const std::lock_guard lock(g_holds.mutex);
+    if (auto *hold = find_hold(number))
+        hold->released = true;
+    g_holds.changed.notify_all();
+}
+
 void hold_worker(const std::string &name, HoldAt at)
 {
-    const std::lock_guard lock(g_hold.mutex);
-    g_hold.name = name;
-    g_hold.at = at;
-    g_hold.armed = true;
+    const std::lock_guard lock(g_holds.mutex);
+    std::erase_if(g_holds.holds,
+                  [](const Armed &hold) { return hold.legacy && !hold.holding && !hold.released; });
+    Hold spec{name, point_of(at)};
+    spec.until_cancelled = at == HoldAt::silent;
+    g_holds.holds.push_back({spec, g_holds.next++, true});
 }
 
 bool worker_held()
 {
-    const std::lock_guard lock(g_hold.mutex);
-    return g_hold.held;
+    const std::lock_guard lock(g_holds.mutex);
+    return std::any_of(g_holds.holds.begin(), g_holds.holds.end(),
+                       [](const Armed &hold) { return hold.holding && !hold.released; });
 }
 
 void release_workers()
 {
-    const std::lock_guard lock(g_hold.mutex);
-    g_hold.armed = g_hold.held = false;
-    g_hold.changed.notify_all();
+    const std::lock_guard lock(g_holds.mutex);
+    // A held worker still looks for its hold; it finds it let go.
+    std::erase_if(g_holds.holds, [](const Armed &hold) { return !hold.holding; });
+    for (auto &hold : g_holds.holds)
+        hold.released = true;
+    g_holds.changed.notify_all();
 }
 
 unsigned cancels()
@@ -552,6 +652,7 @@ void *thread_start(void *(*entry)(void *), void *argument, std::size_t stack_byt
 
 int thread_join(void *thread)
 {
+    ptv::jobs::blocking(ptv::jobs::Block::join, "thread_join");
     if (g_clock != nullptr)
         return g_clock->thread_join(thread);
     auto *handle = static_cast<pthread_t *>(thread);
@@ -573,9 +674,27 @@ int thread_detach(void *thread)
 
 void sleep_ms(unsigned milliseconds)
 {
+    ptv::jobs::blocking(ptv::jobs::Block::sleep, "sleep_ms");
     if (g_clock != nullptr)
         return g_clock->sleep_ms(milliseconds);
     std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+}
+
+std::uintptr_t current_thread()
+{
+    static_assert(sizeof(pthread_t) <= sizeof(std::uintptr_t));
+    const pthread_t self = pthread_self();
+    std::uintptr_t id = 0;
+    std::memcpy(&id, &self, sizeof(self));
+    return id;
+}
+
+bool same_thread(std::uintptr_t first, std::uintptr_t second)
+{
+    pthread_t one{}, other{};
+    std::memcpy(&one, &first, sizeof(one));
+    std::memcpy(&other, &second, sizeof(other));
+    return pthread_equal(one, other) != 0;
 }
 
 bool calendar_time(std::uint64_t seconds, bool local, std::tm &result)

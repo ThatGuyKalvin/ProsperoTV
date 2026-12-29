@@ -7,6 +7,7 @@
 
 #include "tv/diag.hpp"
 #include "tv/draw.hpp"
+#include "tv/workers.hpp"
 #include "iptv_ime.h"
 #include "ui/components/overlay.hpp"
 #include "qrcodegen.h"
@@ -376,7 +377,10 @@ void App::open_storage(StorageAction action, ui::Feedback &feedback)
 {
     if (action != StorageAction::report && !shared_.model.require_parent())
         return;
-    usb_drives_ = usb_drives(usb_root_);
+    {
+        const jobs::KnownStall known("usb_drives storage");
+        usb_drives_ = usb_drives(usb_root_);
+    }
     if (usb_drives_.empty())
     {
         remote_notice(tr("Connect a readable USB drive, then try again."));

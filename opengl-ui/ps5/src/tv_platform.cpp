@@ -3,10 +3,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "tv/platform.hpp"
+#include "tv/workers.hpp"
 
 extern "C" void hui_heap_stats(std::size_t *live_bytes, std::size_t *peak_bytes,
                                std::size_t *blocks, std::size_t *failures);
 
+#include <cstring>
 #include <ctime>
 #include <limits>
 #include <mutex>
@@ -37,6 +39,7 @@ void *thread_start(void *(*entry)(void *), void *argument, std::size_t stack_byt
 
 int thread_join(void *thread)
 {
+    jobs::blocking(jobs::Block::join, "thread_join");
     void *result = nullptr;
     return scePthreadJoin(thread, &result);
 }
@@ -48,7 +51,25 @@ int thread_detach(void *thread)
 
 void sleep_ms(unsigned milliseconds)
 {
+    jobs::blocking(jobs::Block::sleep, "sleep_ms");
     sceKernelUsleep(milliseconds * 1000u);
+}
+
+std::uintptr_t current_thread()
+{
+    static_assert(sizeof(pthread_t) <= sizeof(std::uintptr_t));
+    const pthread_t self = pthread_self();
+    std::uintptr_t id = 0;
+    std::memcpy(&id, &self, sizeof(self));
+    return id;
+}
+
+bool same_thread(std::uintptr_t first, std::uintptr_t second)
+{
+    pthread_t one{}, other{};
+    std::memcpy(&one, &first, sizeof(one));
+    std::memcpy(&other, &second, sizeof(other));
+    return pthread_equal(one, other) != 0;
 }
 
 bool calendar_time(std::uint64_t seconds, bool local, std::tm &result)

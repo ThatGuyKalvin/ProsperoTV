@@ -2,6 +2,7 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/library.hpp"
+#include "tv/workers.hpp"
 #include "iptv_catalog.h"
 #include <sqlite3.h>
 #include <algorithm>
@@ -36,6 +37,7 @@ bool completed_watch(std::string_view receipt, std::int64_t seconds, int result)
 }
 bool Library::observe_channels(std::int64_t source, const iptv::Catalog &catalog, std::int64_t now)
 {
+    const jobs::DiskScope disk(jobs::Disk::bulk, "observe_channels");
     if (!db_ || source <= 0 || now <= 0 ||
         sqlite3_exec(db_, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK)
         return false;
@@ -66,6 +68,7 @@ bool Library::observe_channels(std::int64_t source, const iptv::Catalog &catalog
 std::vector<ChannelHistory> Library::channel_history(std::int64_t source,
                                                      const iptv::Catalog &catalog) const
 {
+    const jobs::DiskScope disk(jobs::Disk::bulk, "channel_history");
     std::vector<ChannelHistory> result(catalog.size());
     sqlite3_stmt *stmt = nullptr;
     if (db_ &&

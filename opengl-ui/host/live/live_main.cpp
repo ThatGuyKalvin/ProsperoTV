@@ -20,6 +20,7 @@
 #include "tv/diag.hpp"
 #include "tv/i18n.hpp"
 #include "tv/platform.hpp"
+#include "tv/workers.hpp"
 
 #include <GL/glcorearb.h>
 
@@ -912,6 +913,9 @@ int main(int argc, char **argv)
     std::fflush(stdout);
     // The lines the console keeps in its app log ([slow] frames, [stall]s).
     ptv::diag::set_log([](const char *line) { std::fprintf(stderr, "%s\n", line); });
+    // A wait on the frame thread outside the known ones stops the preview.
+    ptv::jobs::mark_ui_thread();
+    ptv::jobs::set_mode(ptv::jobs::Mode::abort);
 
     bool ok = true;
     {
