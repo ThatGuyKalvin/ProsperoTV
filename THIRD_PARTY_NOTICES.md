@@ -102,8 +102,14 @@ The interface in `opengl-ui/` is not part of a release yet. Its build adds:
 - [miniz](https://github.com/richgel999/miniz) 3.0.2, MIT, in
   `opengl-ui/ps5/third_party/miniz/` with its license and the hashes of its
   files: the self-update helper unpacks releases with it.
-- [curl](https://curl.se/) (curl license), [OpenSSL](https://www.openssl.org/)
-  (Apache-2.0), [libpsl](https://github.com/rockdaboot/libpsl) (MIT),
+- [curl](https://curl.se/) 8.24.0 (curl license),
+  [nghttp2](https://github.com/nghttp2/nghttp2) 1.72.0 (MIT),
+  [nghttp3](https://github.com/ngtcp2/nghttp3) 1.20.0 (MIT) and
+  [ngtcp2](https://github.com/ngtcp2/ngtcp2) 1.27.0 (MIT) provide the PS5 HTTP
+  client. `opengl-ui/tools/setup-curl-ps5.sh` verifies the source archives
+  and packages their licenses in `assets/licenses/`.
+- [OpenSSL](https://www.openssl.org/) (Apache-2.0),
+  [libpsl](https://github.com/rockdaboot/libpsl) (MIT),
   [zlib](https://zlib.net/) (zlib license) and
   [Zstandard](https://github.com/facebook/zstd) (BSD-3-Clause), linked from
   the PacBrew prefix described below: every request the interface makes, and

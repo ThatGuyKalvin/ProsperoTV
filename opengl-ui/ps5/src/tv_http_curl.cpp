@@ -2,12 +2,14 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Adapted from ProsperoRadio's radio_http_curl.cpp. A connection owns a
-// libcurl multi handle and a request is one transfer on it, driven by the
-// thread that reads it; nothing here starts a thread of its own.
+// Adapted from ProsperoRadio's radio_http_curl.cpp. Readers on the same
+// network session drive one curl multi handle. Each transfer owns its response
+// and the reader that opened it decides when to consume or cancel it.
 
 #include "tv_http.h"
 
+#include "iptv_http.h"
+#include "tv_http_version.hpp"
 #include "update_kit/console_curl.h"
 
 #include <curl/curl.h>
@@ -16,6 +18,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <poll.h>
 #include <pthread.h>
 #include <string>
 #include <strings.h>
@@ -47,30 +52,50 @@ struct Settings
     bool redirect = false;
 };
 
+// The template lasts across playlist refreshes, segments and seeks. Protect
+// curl and its callbacks together, never while waiting for network I/O.
+struct Session
+{
+    std::mutex lock;
+    tv::http::Versions versions;
+    CURLM *multi = curl_multi_init();
+
+    ~Session()
+    {
+        if (multi)
+            curl_multi_cleanup(multi);
+    }
+};
+
 struct Template
 {
     Settings settings;
+    std::shared_ptr<Session> session = std::make_shared<Session>();
 };
 
 struct Connection
 {
     Settings settings;
-    CURLM *multi = nullptr;
+    std::shared_ptr<Session> session;
 };
 
 struct Request
 {
     Settings settings;
-    Connection *connection = nullptr;
+    std::shared_ptr<Session> session;
     CURL *easy = nullptr;
     curl_slist *header_list = nullptr;
     std::vector<std::pair<std::string, std::string>> headers;
     std::string url;
+    std::string origin;
     std::string response_headers;
     std::string body; // received, not yet read: from `taken` on
     std::size_t taken = 0;
     long status = 0;
     CURLcode result = CURLE_OK;
+    long version = 0;
+    std::int64_t deadline = 0;
+    std::size_t high_water = kHighWater;
     bool sent = false;
     bool headers_done = false;
     bool done = false;
@@ -163,6 +188,10 @@ std::size_t on_header(char *data, std::size_t size, std::size_t count, void *use
 {
     Request *request = static_cast<Request *>(user);
     const std::size_t total = size * count;
+    // A sibling stream may drive curl after we returned the final headers.
+    // Ignore trailers so the caller's view of that response remains valid.
+    if (request->headers_done)
+        return total;
     // A status line opens a new response: what a redirect said is dropped.
     if (total >= 5 && (std::memcmp(data, "HTTP/", 5) == 0 || std::memcmp(data, "ICY ", 4) == 0))
         request->response_headers.clear();
@@ -185,7 +214,8 @@ std::size_t on_header(char *data, std::size_t size, std::size_t count, void *use
 std::size_t on_body(char *data, std::size_t size, std::size_t count, void *user)
 {
     Request *request = static_cast<Request *>(user);
-    if (request->body.size() - request->taken >= kHighWater)
+    const auto available = request->body.size() - request->taken;
+    if (available + size * count > request->high_water)
     {
         request->paused = true;
         return CURL_WRITEFUNC_PAUSE;
@@ -195,48 +225,89 @@ std::size_t on_body(char *data, std::size_t size, std::size_t count, void *user)
     return size * count;
 }
 
-// Moves the request's transfer along for up to wait_ms.
-void drive(Request *request, int wait_ms)
+// The controls belong to the player thread. A callback can itself stop a
+// request, so invoke it outside both the table lock and the session lock.
+bool interrupted()
 {
-    CURLM *multi = request->connection->multi;
-    const std::size_t before = request->body.size();
-    const bool had_headers = request->headers_done;
+    bool (*asked)(void *);
+    void *context;
+    {
+        Guard guard;
+        if (!g_interrupt || !pthread_equal(pthread_self(), g_interrupt_thread))
+            return false;
+        const auto now = now_ms();
+        if (now - g_interrupt_asked_ms < 10)
+            return false;
+        g_interrupt_asked_ms = now;
+        asked = g_interrupt;
+        context = g_interrupt_context;
+    }
+    return asked(context);
+}
+
+// Any reader can advance all the streams. Route every completion to its
+// owner, including a transfer which finished before its reader asked for it.
+bool perform(CURLM *multi)
+{
     int running = 0;
-    curl_multi_perform(multi, &running);
+    if (curl_multi_perform(multi, &running) != CURLM_OK)
+        return false;
     int queued = 0;
     while (CURLMsg *message = curl_multi_info_read(multi, &queued))
     {
-        if (message->msg == CURLMSG_DONE && message->easy_handle == request->easy)
-        {
-            request->done = true;
-            request->result = message->data.result;
-            if (request->status == 0)
-                curl_easy_getinfo(request->easy, CURLINFO_RESPONSE_CODE, &request->status);
-        }
+        Request *owner = nullptr;
+        if (message->msg != CURLMSG_DONE ||
+            curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &owner) != CURLE_OK || !owner)
+            continue;
+        owner->done = true;
+        owner->result = message->data.result;
+        if (owner->status == 0)
+            curl_easy_getinfo(owner->easy, CURLINFO_RESPONSE_CODE, &owner->status);
     }
-    // Wait only when that pass brought nothing. On the console the wait does
-    // not end early when the socket has more to give, so waiting after every
-    // pass would hold a download to one buffer per wait.
-    const bool progressed =
-        request->body.size() != before || request->headers_done != had_headers || request->done;
-    if (!progressed && wait_ms > 0)
-    {
-        int ready = 0;
-        curl_multi_poll(multi, nullptr, 0, wait_ms, &ready);
-    }
+    return true;
 }
 
-// True when the waiting thread's owner wants the wait to end. Asked at most
-// every 10 ms, so a waiting seek ends the read quickly.
-bool interrupted()
+// Snapshot curl's descriptors before unlocking. A slow channel must not hold
+// up another reader or prevent it from adding/removing a stream. The wait is
+// only a hint: curl checks the current sockets again on the next pass.
+bool drive(Request *request, std::unique_lock<std::mutex> &lock)
 {
-    if (g_interrupt == nullptr || !pthread_equal(pthread_self(), g_interrupt_thread))
-        return false;
-    const std::int64_t now = now_ms();
-    if (now - g_interrupt_asked_ms < 10)
-        return false;
-    g_interrupt_asked_ms = now;
-    return g_interrupt(g_interrupt_context);
+    CURLM *multi = request->session->multi;
+    const auto before = request->body.size();
+    const bool had_headers = request->headers_done;
+    if (!perform(multi))
+    {
+        request->result = CURLE_RECV_ERROR;
+        request->done = true;
+    }
+    if (request->done || request->body.size() != before || request->headers_done != had_headers)
+        return true;
+
+    curl_waitfd sockets[2 * kSlots];
+    pollfd descriptors[2 * kSlots];
+    unsigned count = 0;
+    if (curl_multi_waitfds(multi, sockets, 2 * kSlots, &count) != CURLM_OK)
+        count = 0;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        const auto &socket = sockets[i];
+        short events = 0;
+        if (socket.events & CURL_WAIT_POLLIN)
+            events |= POLLIN;
+        if (socket.events & CURL_WAIT_POLLOUT)
+            events |= POLLOUT;
+        if (socket.events & CURL_WAIT_POLLPRI)
+            events |= POLLPRI;
+        descriptors[i] = {socket.fd, events, 0};
+    }
+    long timeout = -1;
+    curl_multi_timeout(multi, &timeout);
+    lock.unlock();
+    const bool stop = request->aborted.load() || interrupted();
+    if (!stop)
+        poll(descriptors, count, timeout >= 0 && timeout < 10 ? static_cast<int>(timeout) : 10);
+    lock.lock();
+    return !stop && !request->aborted.load();
 }
 
 // The console gives a socket a 64 KB receive buffer. A sender may have that
@@ -271,6 +342,46 @@ int on_socket(void *, curl_socket_t socket, curlsocktype)
 int failure(CURLcode code)
 {
     return -(kErrorBase + static_cast<int>(code));
+}
+
+int enqueue(Request *request)
+{
+    const auto setup = curl_easy_setopt(request->easy, CURLOPT_HTTP_VERSION, request->version);
+    if (setup != CURLE_OK)
+        return failure(setup);
+    if (curl_multi_add_handle(request->session->multi, request->easy) != CURLM_OK)
+        return failure(CURLE_FAILED_INIT);
+    return 0;
+}
+
+int receive_headers(Request *request, std::unique_lock<std::mutex> &lock)
+{
+    while (!request->headers_done && !request->done)
+    {
+        if (request->aborted.load())
+            return failure(CURLE_ABORTED_BY_CALLBACK);
+        if (now_ms() > request->deadline)
+            return failure(CURLE_OPERATION_TIMEDOUT);
+        if (!drive(request, lock))
+            return failure(CURLE_ABORTED_BY_CALLBACK);
+    }
+    if (request->aborted.load())
+        return failure(CURLE_ABORTED_BY_CALLBACK);
+    if (request->result == CURLE_OK)
+        return 0;
+    // When both attempts fail, curl can report the first QUIC error
+    // even though the TCP fallback failed certificate verification.
+    long verify = 0;
+    if (request->result == CURLE_COULDNT_CONNECT &&
+        curl_easy_getinfo(request->easy, CURLINFO_SSL_VERIFYRESULT, &verify) == CURLE_OK &&
+        verify > 1) // OpenSSL starts at 1 before it has checked the certificate.
+        request->result = CURLE_PEER_FAILED_VERIFICATION;
+    // Neither the URL nor libcurl's own text, which may name the host.
+    char line[160];
+    std::snprintf(line, sizeof(line), "[ProsperoTV][http] request failed: %d (%s)\n",
+                  static_cast<int>(request->result), curl_easy_strerror(request->result));
+    say(line);
+    return failure(request->result);
 }
 
 long to_ms(std::uint32_t usec)
@@ -314,6 +425,14 @@ int tv_http_term(int)
 int tv_http_create_template(int, const char *user_agent, int, int)
 {
     Template *model = new Template;
+    CURLM *multi = model->session->multi;
+    if (!multi)
+    {
+        delete model;
+        return failure(CURLE_FAILED_INIT);
+    }
+    curl_multi_setopt(multi, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+    curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, 8L);
     model->settings.user_agent = user_agent != nullptr ? user_agent : "";
     const int id = put(g_templates, kTemplateBase, model);
     if (id < 0)
@@ -334,15 +453,10 @@ int tv_http_create_connection(int template_id, const char *, int)
         return -1;
     Connection *connection = new Connection;
     connection->settings = model->settings;
-    connection->multi = curl_multi_init();
-    const int id =
-        connection->multi != nullptr ? put(g_connections, kConnectionBase, connection) : -1;
+    connection->session = model->session;
+    const int id = put(g_connections, kConnectionBase, connection);
     if (id < 0)
-    {
-        if (connection->multi != nullptr)
-            curl_multi_cleanup(connection->multi);
         delete connection;
-    }
     return id;
 }
 
@@ -351,7 +465,6 @@ int tv_http_delete_connection(int id)
     Connection *connection = take(g_connections, kConnectionBase, id);
     if (connection == nullptr)
         return -1;
-    curl_multi_cleanup(connection->multi);
     delete connection;
     return 0;
 }
@@ -363,8 +476,9 @@ int tv_http_create_request(int connection_id, int, const char *url, std::uint64_
         return -1;
     Request *request = new Request;
     request->settings = connection->settings;
-    request->connection = connection;
+    request->session = connection->session;
     request->url = url;
+    request->origin = iptv::http::RequestOrigin(url);
     const int id = put(g_requests, kRequestBase, request);
     if (id < 0)
         delete request;
@@ -379,7 +493,8 @@ int tv_http_delete_request(int id)
         return -1;
     if (request->easy != nullptr)
     {
-        curl_multi_remove_handle(request->connection->multi, request->easy);
+        const std::lock_guard lock(request->session->lock);
+        curl_multi_remove_handle(request->session->multi, request->easy);
         curl_easy_cleanup(request->easy);
     }
     curl_slist_free_all(request->header_list);
@@ -387,7 +502,7 @@ int tv_http_delete_request(int id)
     return 0;
 }
 
-int tv_http_add_header(int id, const char *name, const char *value, int)
+int tv_http_add_header(int id, const char *name, const char *value, std::uint32_t)
 {
     Request *request = get(g_requests, kRequestBase, id);
     if (request == nullptr || name == nullptr || value == nullptr || request->sent)
@@ -450,12 +565,19 @@ int tv_http_set_block_size(int id, std::uint32_t)
     return settings_of(id) != nullptr ? 0 : -1;
 }
 
-int tv_http_send(int id, const void *, std::size_t)
+int tv_http_multiplexed(int id)
 {
     Request *request = get(g_requests, kRequestBase, id);
-    if (request == nullptr || request->sent)
-        return -1;
-    request->sent = true;
+    if (!request || !request->sent)
+        return 0;
+    const std::lock_guard lock(request->session->lock);
+    long version = 0;
+    curl_easy_getinfo(request->easy, CURLINFO_HTTP_VERSION, &version);
+    return version == CURL_HTTP_VERSION_2_0 || version == CURL_HTTP_VERSION_3;
+}
+
+static int prepare(Request *request)
+{
     request->easy = curl_easy_init();
     if (request->easy == nullptr)
         return failure(CURLE_FAILED_INIT);
@@ -463,14 +585,20 @@ int tv_http_send(int id, const void *, std::size_t)
     // No signals, the console's list of authorities, non-blocking sockets.
     console_curl_setup(easy);
     curl_easy_setopt(easy, CURLOPT_SOCKOPTFUNCTION, on_socket);
+    curl_easy_setopt(easy, CURLOPT_PRIVATE, request);
+    curl_easy_setopt(easy, CURLOPT_PIPEWAIT, 1L);
     for (const auto &header : request->headers)
-        request->header_list =
+    {
+        auto *list =
             curl_slist_append(request->header_list, (header.first + ": " + header.second).c_str());
+        if (!list)
+            return failure(CURLE_OUT_OF_MEMORY);
+        request->header_list = list;
+    }
     // The name lookup counts toward libcurl's connection limit.
     const long connect_ms = request->settings.resolve_ms + request->settings.connect_ms;
     curl_easy_setopt(easy, CURLOPT_URL, request->url.c_str());
     curl_easy_setopt(easy, CURLOPT_USERAGENT, request->settings.user_agent.c_str());
-    curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, request->settings.redirect ? 1L : 0L);
     curl_easy_setopt(easy, CURLOPT_MAXREDIRS, 8L);
     curl_easy_setopt(easy, CURLOPT_BUFFERSIZE, 256L * 1024L);
@@ -482,29 +610,84 @@ int tv_http_send(int id, const void *, std::size_t)
     curl_easy_setopt(easy, CURLOPT_HEADERDATA, request);
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, on_body);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, request);
-    if (curl_multi_add_handle(request->connection->multi, easy) != CURLM_OK)
-        return failure(CURLE_FAILED_INIT);
 
-    // Until the response's headers are in: the connection, then one receive.
-    const std::int64_t deadline = now_ms() + connect_ms + request->settings.receive_ms;
-    while (!request->headers_done && !request->done)
+    const auto start = now_ms();
+    request->deadline = start + connect_ms + request->settings.receive_ms;
+    request->version = request->session->versions.choose(
+        request->origin, curl_version_info(CURLVERSION_NOW)->features, start);
+    return enqueue(request);
+}
+
+int tv_http_queue(int id)
+{
+    Request *request = get(g_requests, kRequestBase, id);
+    if (!request || request->easy)
+        return -1;
+    const std::lock_guard lock(request->session->lock);
+    // Limit lookahead to the start of the next segment. The active reader
+    // drives both transfers, so no download thread or extra poll loop.
+    request->high_water = 256 * 1024;
+    const int result = prepare(request);
+    if (!result && !perform(request->session->multi))
+        return failure(CURLE_RECV_ERROR);
+    return result;
+}
+
+int tv_http_send(int id, const void *, std::size_t)
+{
+    Request *request = get(g_requests, kRequestBase, id);
+    if (!request || request->sent)
+        return -1;
+    request->sent = true;
+    std::unique_lock lock(request->session->lock);
+    if (!request->easy)
     {
-        if (request->aborted.load() || interrupted())
-            return failure(CURLE_ABORTED_BY_CALLBACK);
-        if (now_ms() > deadline)
-            return failure(CURLE_OPERATION_TIMEDOUT);
-        drive(request, 10);
+        const int result = prepare(request);
+        if (result < 0)
+            return result;
     }
-    if (request->done && request->result != CURLE_OK)
+    request->high_water = kHighWater;
+    CURL *easy = request->easy;
+    auto &version = request->version;
+    const auto &origin = request->origin;
+    int result = receive_headers(request, lock);
+    long actual = 0;
+    curl_easy_getinfo(easy, CURLINFO_HTTP_VERSION, &actual);
+    // Try negotiation again if a remembered transport no longer connects.
+    // A 1.0 response to a 1.1 GET already works. Only send a second GET
+    // when the server explicitly rejects the version.
+    const long preferred =
+        tv::http::preferred(origin, curl_version_info(CURLVERSION_NOW)->features);
+    const bool stale = result == failure(CURLE_COULDNT_CONNECT) && version != preferred;
+    const bool rejected = !result && request->status == 505 && version != CURL_HTTP_VERSION_1_0;
+    if ((stale || rejected) && !request->settings.redirect)
     {
-        // Neither the URL nor libcurl's own text, which may name the host.
-        char line[160];
-        std::snprintf(line, sizeof(line), "[ProsperoTV][http] request failed: %d (%s)\n",
-                      static_cast<int>(request->result), curl_easy_strerror(request->result));
-        say(line);
-        return failure(request->result);
+        if (curl_multi_remove_handle(request->session->multi, easy) != CURLM_OK)
+            return failure(CURLE_FAILED_INIT);
+        curl_easy_setopt(easy, CURLOPT_FRESH_CONNECT, 1L);
+        request->status = 0;
+        request->result = CURLE_OK;
+        request->response_headers.clear();
+        request->body.clear();
+        request->done = request->headers_done = request->paused = false;
+        if (stale)
+            version = preferred;
+        else if (actual == CURL_HTTP_VERSION_3 || actual == CURL_HTTP_VERSION_2_0)
+            version = CURL_HTTP_VERSION_1_1;
+        else
+            version = CURL_HTTP_VERSION_1_0;
+        result = enqueue(request);
+        if (!result)
+            result = receive_headers(request, lock);
+        curl_easy_getinfo(easy, CURLINFO_HTTP_VERSION, &actual);
     }
-    return 0;
+    if (!result && request->status >= 200 && request->status < 300 && !request->settings.redirect)
+    {
+        // Some legacy servers accept only a 1.0 request but reply with 1.1.
+        request->session->versions.remember(
+            origin, version == CURL_HTTP_VERSION_1_0 ? version : actual, now_ms());
+    }
+    return result;
 }
 
 int tv_http_status(int id, int *status)
@@ -512,6 +695,7 @@ int tv_http_status(int id, int *status)
     Request *request = get(g_requests, kRequestBase, id);
     if (request == nullptr || status == nullptr || !request->sent)
         return -1;
+    const std::lock_guard lock(request->session->lock);
     *status = static_cast<int>(request->status);
     return 0;
 }
@@ -521,6 +705,7 @@ int tv_http_headers(int id, char **headers, std::size_t *size)
     Request *request = get(g_requests, kRequestBase, id);
     if (request == nullptr || headers == nullptr || size == nullptr || !request->sent)
         return -1;
+    const std::lock_guard lock(request->session->lock);
     *headers = request->response_headers.data();
     *size = request->response_headers.size();
     return 0;
@@ -533,6 +718,7 @@ int tv_http_read(int id, void *data, std::size_t size)
         return -1;
     if (size == 0)
         return 0;
+    std::unique_lock lock(request->session->lock);
     std::int64_t quiet_since = now_ms();
     for (;;)
     {
@@ -554,7 +740,7 @@ int tv_http_read(int id, void *data, std::size_t size)
                 request->body.erase(0, request->taken);
                 request->taken = 0;
             }
-            if (request->paused && request->body.size() - request->taken < kHighWater / 2)
+            if (request->paused && request->body.size() - request->taken < request->high_water / 2)
             {
                 request->paused = false;
                 curl_easy_pause(request->easy, CURLPAUSE_CONT);
@@ -565,16 +751,15 @@ int tv_http_read(int id, void *data, std::size_t size)
             return request->result == CURLE_OK ? 0 : failure(request->result);
         if (now_ms() - quiet_since > request->settings.receive_ms)
             return failure(CURLE_OPERATION_TIMEDOUT);
-        if (interrupted())
+        if (!drive(request, lock))
             return failure(CURLE_ABORTED_BY_CALLBACK);
-        drive(request, 10);
     }
 }
 
 // The calling thread's network waits ask `asked` whether to stop (nullptr: no longer).
 void tv_http_set_interrupt(bool (*asked)(void *), void *context)
 {
-    g_interrupt = nullptr;
+    Guard guard;
     g_interrupt_context = context;
     g_interrupt_thread = pthread_self();
     g_interrupt_asked_ms = 0;
@@ -583,15 +768,13 @@ void tv_http_set_interrupt(bool (*asked)(void *), void *context)
 
 int tv_http_abort(int id)
 {
-    // Under the lock, so the request cannot be deleted while it is woken.
+    // The owner checks this within the bounded poll interval.
     Guard guard;
     if (id < kRequestBase || id >= kRequestBase + kSlots ||
         g_requests[id - kRequestBase] == nullptr)
         return -1;
     Request *request = g_requests[id - kRequestBase];
     request->aborted.store(true);
-    if (request->connection != nullptr && request->connection->multi != nullptr)
-        curl_multi_wakeup(request->connection->multi);
     return 0;
 }
 

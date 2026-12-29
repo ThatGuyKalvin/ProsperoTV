@@ -158,6 +158,18 @@ has filesystem access, so the catalog and the player use libcurl with OpenSSL
 certificate authorities. The system modules the app needs later (the video and
 audio decoders, the keyboard) are loaded before access is asked for.
 
+For HTTPS, the player lets curl try HTTP/3 alongside a delayed TCP connection
+that negotiates HTTP/2 or HTTP/1.1. Plain HTTP starts at 1.1. The player accepts
+1.0 replies and retries a GET once with an older version if the server rejects
+the requested version (505). It reuses connections between segments and
+remembers fallback versions per origin for one minute.
+
+On HTTP/2 and HTTP/3 the player can start the next MPEG-TS segment in an HLS
+playlist while the current segment is arriving. It queues one segment from
+the same origin, stops at discontinuities and feeds the demuxer in order.
+The console build fetches and verifies curl and its HTTP/2 and HTTP/3
+libraries through `tools/setup-curl-ps5.sh`.
+
 ## Updates
 
 Once per launch the app asks prosperostore.net whether a newer ProsperoTV is
