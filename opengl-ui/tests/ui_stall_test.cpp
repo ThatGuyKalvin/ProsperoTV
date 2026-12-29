@@ -222,6 +222,25 @@ TEST_F(UiStall, OpeningSearchDoesNotWaitForTheCountsToBeSaved)
     model.close();
 }
 
+// The player brings the network up and down on its own; a download still running keeps it.
+TEST_F(UiStall, APlayerShutdownLeavesARunningDownloadConnected)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::transfer);
+    model.set_vod_overview(true);
+    ASSERT_TRUE(hold(model));
+    {
+        const host::NetworkScope player;
+    }
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(model.counts().movies, 2u);
+    expect_both_lists(model);
+    model.close();
+}
+
 TEST_F(UiStall, OpeningSearchDoesNotWaitForTheBackgroundRefetch)
 {
     small_lists();
@@ -1434,6 +1453,7 @@ TEST_F(UiRetired, AnAbortLeavesAnotherOwnersRequestAlone)
         std::atomic<bool> *done;
         iptv::http::FetchResult *answer;
     } request{url, &recording, &done, &answer};
+    const host::NetworkScope network;
     host::hold_worker("other", host::HoldAt::silent);
     void *thread = ptv::platform::thread_start(
         [](void *self) -> void *
@@ -1458,6 +1478,42 @@ TEST_F(UiRetired, AnAbortLeavesAnotherOwnersRequestAlone)
     host::release_workers();
     ptv::platform::thread_join(thread);
     EXPECT_NE(answer.status, iptv::http::Status::ok);
+}
+
+// As on the console: with no network user, a request fails before it is made.
+TEST_F(UiRetired, AFetchWithNoNetworkUserIsNotInitialized)
+{
+    small_lists();
+    std::string url;
+    ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, "get_series", &url));
+    std::vector<char> buffer(1u << 20);
+    std::string got;
+    const iptv::http::ListSink sink{[](void *to, const char *data, std::size_t bytes)
+                                    {
+                                        static_cast<std::string *>(to)->append(data, bytes);
+                                        return true;
+                                    },
+                                    &got};
+    const auto fetch = [&]
+    {
+        return ptv::platform::fetch(url.c_str(), buffer.data(), buffer.size(), buffer.size() - 1,
+                                    nullptr)
+            .status;
+    };
+    const auto fetch_list = [&] {
+        return ptv::platform::fetch_list(url.c_str(), sink, iptv::http::kMaxListBytes, nullptr)
+            .status;
+    };
+    EXPECT_EQ(fetch(), iptv::http::Status::not_initialized);
+    EXPECT_EQ(fetch_list(), iptv::http::Status::not_initialized);
+    {
+        const host::NetworkScope network;
+        EXPECT_EQ(fetch(), iptv::http::Status::ok);
+        EXPECT_EQ(fetch_list(), iptv::http::Status::ok);
+    }
+    EXPECT_FALSE(got.empty());
+    EXPECT_EQ(fetch(), iptv::http::Status::not_initialized);
+    EXPECT_EQ(fetch_list(), iptv::http::Status::not_initialized);
 }
 
 TEST_F(UiRetired, SwitchingSourceDoesNotWaitForAnAddressCheck)

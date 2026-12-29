@@ -548,6 +548,7 @@ bool keep_text(void *context, const char *data, std::size_t bytes)
 
 TEST_F(SourceHostsTest, AReplyThatHasBegunIsNeverCutByTheAddressCap)
 {
+    const host::NetworkScope network; // as the worker brings it up
     const std::string body = R"([{"stream_id":7,"name":"Seven","category_id":1}])";
     const auto list = action_url(kA, "get_live_streams");
     ptv::HostRoutes routes;
@@ -575,6 +576,7 @@ TEST_F(SourceHostsTest, AReplyThatHasBegunIsNeverCutByTheAddressCap)
 
 TEST_F(SourceHostsTest, TheSameEmptyListFromEveryAddressBlamesNoAddress)
 {
+    const host::NetworkScope network; // as the worker brings it up
     const auto list = action_url(kA, "get_vod_streams");
     ptv::HostRoutes routes;
     std::vector<ptv::SourceHost> hosts(2);

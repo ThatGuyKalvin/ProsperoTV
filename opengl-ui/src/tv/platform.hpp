@@ -37,7 +37,8 @@ bool calendar_time(std::uint64_t seconds, bool local, std::tm &result);
 
 // The network, as the catalog worker uses it. Always called from that thread,
 // except network_cancel(), which the frame loop calls: it ends the requests whose control names
-// this owner, and no other.
+// this owner, and no other. Counted: the network stays up until the last successful
+// network_init() has its network_shutdown(), whoever else (the player) uses it meanwhile.
 iptv::http::Status network_init();
 void network_shutdown();
 void network_cancel(const void *owner);

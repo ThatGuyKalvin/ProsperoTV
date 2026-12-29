@@ -263,7 +263,7 @@ int main() {
 
     def test_http_receive_block_is_configured_on_template(self):
         http = (ROOT / "src/iptv_http.cpp").read_text()
-        init = http.split("Status NetworkInit()", 1)[1].split("void NetworkShutdown()", 1)[0]
+        init = http.split("Status InitContext()\n", 1)[1].split("void TermContext()\n", 1)[0]
         self.assertIn("sceHttpSetRecvBlockSize(g_http_template, 64u * 1024u) < 0", init)
 
     def test_direct_probe_separates_network_and_queue_waits(self):
