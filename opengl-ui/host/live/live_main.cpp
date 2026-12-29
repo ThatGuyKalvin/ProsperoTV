@@ -17,6 +17,7 @@
 #include "host_platform.hpp"
 #include "host_preview.hpp"
 #include "tv/app.hpp"
+#include "tv/diag.hpp"
 #include "tv/i18n.hpp"
 #include "tv/platform.hpp"
 
@@ -482,6 +483,10 @@ class Preview
 
     bool frame(float dt)
     {
+        // The menu's frames, as on the console; the stand-in player's are not.
+        const bool browsing = !player_;
+        if (browsing)
+            timer_.begin();
         read_viewers();
         std::vector<hui::PadSample> samples = controllers_.take();
         // While the keyboard is up the system has the controller, as on the console.
@@ -503,8 +508,14 @@ class Preview
             input.nav = hui::Direction::none;
         if (input.held != 0 || input.released != 0 || input.nav != hui::Direction::none)
             touched_ = Clock::now();
+        timer_.mark(ptv::diag::FramePhase::input);
         const bool ok = player_ ? play(input, samples, dt) : browse(input, dt);
         announce();
+        if (browsing)
+        {
+            timer_.end(++frames_);
+            timer_.discard(); // the wait for the next frame is the preview's own pacing
+        }
         return ok;
     }
 
@@ -568,6 +579,7 @@ class Preview
     {
         feedback_.clear();
         app_->update(input, dt, feedback_);
+        timer_.mark(ptv::diag::FramePhase::update);
         if (app_->take_pair_phone_requested() || app_->take_forget_phones_requested())
             app_->remote_notice("The phone remote is not part of the live preview");
         if (app_->take_settings_changed())
@@ -587,8 +599,10 @@ class Preview
             start(std::move(request));
             return true;
         }
+        timer_.mark(ptv::diag::FramePhase::other);
         app_->draw(frame_);
         draw(false);
+        timer_.mark(ptv::diag::FramePhase::draw);
         return true;
     }
 
@@ -627,6 +641,7 @@ class Preview
     // The console's hand-over: the tuning screen comes in, then the player opens behind it.
     void start(ptv::PlayRequest request)
     {
+        timer_.discard(); // the hand-over takes its time on purpose
         app_->stop_preview();
         for (int step = 1; step <= 40 && g_stop == 0; ++step)
         {
@@ -704,6 +719,7 @@ class Preview
     // Backup and restore, into the data folder's own "USB drive".
     bool store(const ptv::StorageRequest &request)
     {
+        timer_.discard(); // the console does this on a thread of its own
         const std::string archive = request.drive + "/ProsperoTV-backup.sqlite3";
         std::string error;
         bool ok = model_->close_for_storage();
@@ -762,6 +778,8 @@ class Preview
     std::uint64_t drawn_ = 0;
     float drawn_time_ = 0;
     Clock::time_point drawn_at_, touched_;
+    ptv::diag::FrameTimer timer_{ptv::platform::monotonic_us};
+    std::uint64_t frames_ = 0;
 };
 
 bool number(const char *text, int low, int high, int *value)
@@ -892,6 +910,8 @@ int main(int argc, char **argv)
                     "only: -p 127.0.0.1:%d:%d\n",
                     options.server.address.c_str(), options.server.port, options.server.port);
     std::fflush(stdout);
+    // The lines the console keeps in its app log ([slow] frames, [stall]s).
+    ptv::diag::set_log([](const char *line) { std::fprintf(stderr, "%s\n", line); });
 
     bool ok = true;
     {
