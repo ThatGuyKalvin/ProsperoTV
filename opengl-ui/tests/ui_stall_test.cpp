@@ -2553,6 +2553,424 @@ TEST_F(UiRetired, EveryWorkerWaitsForItsFile)
     model.close();
 }
 
+// ---- the on-demand libraries' jobs ----
+
+// Queued at once, they are let in one at a time in the network's order: Home's episodes, On
+// Demand, then a search's films and its shows.
+TEST_F(UiRetired, HomeEpisodesThenOnDemandThenFilmsThenShows)
+{
+    small_lists();
+    std::string home, other;
+    ASSERT_TRUE(iptv::BuildXtreamSeriesUrl(account, "20", &home));
+    ASSERT_TRUE(iptv::BuildXtreamSeriesUrl(account, "21", &other));
+    reply(
+        home,
+        R"({"info":{"name":"Title three"},"episodes":{"1":[{"id":200,"title":"First","episode_num":1,"container_extension":"mp4"}]}})");
+    reply(
+        other,
+        R"({"info":{"name":"Other"},"episodes":{"1":[{"id":210,"title":"Other one","episode_num":1,"container_extension":"mp4"}]}})");
+    std::string id;
+    {
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        model.vod().select(ptv::VodKind::episodes, "20");
+        ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+        ASSERT_TRUE(model.play_vod(0));
+        ptv::PlayRequest request;
+        ASSERT_TRUE(model.take_play_request(&request));
+        id = request.channel_id;
+        model.finish_vod(request, 12000000, 100000000, false);
+        model.close();
+    }
+    ASSERT_TRUE(std::filesystem::remove(dir + "/prosperotv-xtream-catalog.sqlite3.vod-2-" +
+                                        std::to_string(iptv::CustomSourceId("20")) + ".sqlite3"));
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_NO_FATAL_FAILURE(check_held(model)); // the network is the check's until released
+    const auto asked_before = host::requests().size();
+    const auto passed_before = host::checkpoints_passed().size();
+    // Asked for in the opposite order.
+    model.begin_search();
+    model.vod().select(ptv::VodKind::episodes, "21");
+    EXPECT_TRUE(model.play_home(id, true));
+    polls(model);
+    EXPECT_TRUE(model.vod().requested());
+    EXPECT_FALSE(model.vod().on_network());
+    EXPECT_TRUE(model.search_loading());
+    EXPECT_EQ(host::requests().size(), asked_before); // nothing downloads yet
+    host::release_workers();
+    // While each saves its list, off the network, the next still waits its turn. Each save
+    // passes "save.begin" twice, its own and the host's as it reads the clock: the next hold,
+    // armed before this one lets go, skips the second.
+    auto saving = host::hold({"ptv-vod", "save.begin"});
+    for (int i = 0; i < 4; ++i)
+    {
+        ASSERT_TRUE(poll_until(model, [&] { return host::held(saving); })) << i;
+        const auto asked = host::requests().size();
+        polls(model);
+        EXPECT_EQ(host::requests().size(), asked) << i;
+        const auto next = i < 3 ? host::hold({"ptv-vod", "save.begin", 0, 1}) : 0u;
+        host::release(saving);
+        saving = next;
+    }
+    ptv::PlayRequest request;
+    ASSERT_TRUE(poll_until(model, [&] { return model.take_play_request(&request); }));
+    EXPECT_EQ(request.channel_id, id);
+    ASSERT_TRUE(poll_until(
+        model,
+        [&] { return model.vod().loaded() && !model.vod().busy() && !model.search_loading(); }));
+    // What each download asked first, in the order they asked.
+    const auto requests = host::requests();
+    const auto first = [&](const std::string &part)
+    {
+        for (std::size_t i = asked_before; i < requests.size(); ++i)
+            if (requests[i].url.find(part) != std::string::npos)
+                return i;
+        return requests.size();
+    };
+    const auto home_at = first("series_id=20"), other_at = first("series_id=21"),
+               films_at = first("action=get_vod_"),
+               shows_at = first("action=get_series_categories");
+    ASSERT_LT(shows_at, requests.size());
+    EXPECT_LT(home_at, other_at);
+    EXPECT_LT(other_at, films_at);
+    EXPECT_LT(films_at, shows_at);
+    // Each began only once the one before had parsed its list and left the network.
+    std::vector<std::uint64_t> downloads;
+    const auto passed = host::checkpoints_passed();
+    for (auto pass = passed.begin() + static_cast<std::ptrdiff_t>(passed_before);
+         pass != passed.end(); ++pass)
+        if (pass->job == "ptv-vod" && pass->point == "parse")
+            downloads.push_back(pass->id);
+    ASSERT_EQ(downloads.size(), 4u);
+    const auto at = [&](std::uint64_t job, const std::string &point)
+    {
+        for (std::size_t i = passed_before; i < passed.size(); ++i)
+            if (passed[i].id == job && passed[i].point == point)
+                return i;
+        return passed.size();
+    };
+    for (std::size_t i = 1; i < downloads.size(); ++i)
+        EXPECT_GT(at(downloads[i], "start"), at(downloads[i - 1], "parse")) << i;
+    model.end_search();
+    model.close();
+}
+
+// A list that waits for the network is still asked for: what yields to it goes on yielding,
+// and it holds no network turn while it waits.
+TEST_F(UiRetired, AQueuedListCountsAsRequested)
+{
+    small_lists();
+    guide_reply();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_NO_FATAL_FAILURE(check_held(model));
+    const auto vod_threads = threads_named("ptv-vod");
+    const auto guides = threads_named("iptv-guide");
+    model.vod().select(ptv::VodKind::movies);
+    polls(model);
+    EXPECT_TRUE(model.releasing());                       // let go for it, and still on the network
+    EXPECT_EQ(threads_named("ptv-vod"), vod_threads + 1); // the read alone
+    EXPECT_TRUE(model.vod().requested());
+    EXPECT_FALSE(model.vod().on_network());
+    EXPECT_GE(model.job_stats().queued, 1u);
+    model.refresh_guide(); // refused while a list is asked for
+    polls(model);
+    EXPECT_FALSE(model.guide_refreshing());
+    EXPECT_FALSE(model.probe_busy());
+    host::release_workers();
+    ASSERT_TRUE(
+        poll_until(model, [&] { return idle(model) && model.vod().catalog().size() == 2u; }));
+    EXPECT_EQ(threads_named("ptv-vod"), vod_threads + 2);
+    EXPECT_EQ(threads_named("iptv-guide"), guides);
+    model.close();
+}
+
+// Two libraries queued at once: neither counts as on the network, nor as busy, for the other.
+TEST_F(UiRetired, TwoQueuedLibrariesDoNotBlockEachOther)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_NO_FATAL_FAILURE(check_held(model));
+    model.begin_search(); // its films and shows queue first
+    polls(model);
+    model.vod().select(ptv::VodKind::movies); // then On Demand, which goes ahead of them
+    polls(model);
+    EXPECT_TRUE(model.vod().requested());
+    EXPECT_FALSE(model.vod().on_network());
+    EXPECT_FALSE(model.vod().busy());
+    EXPECT_TRUE(model.search_loading());
+    EXPECT_GE(model.job_stats().queued, 2u);
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model,
+                           [&] {
+                               return model.vod().catalog().size() == 2u && !model.vod().busy() &&
+                                      !model.search_loading();
+                           }));
+    EXPECT_EQ(model.search_results("Title").size(), 3u);
+    EXPECT_EQ(host::most_networks(), 1u);
+    model.end_search();
+    model.close();
+}
+
+// P-M4: while the free worker frees what the last one left, no list is read or downloaded.
+TEST_F(UiRetired, NoSecondLongListWhileTheFreeWorkerRuns)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto ending = host::hold({"iptv-catalog", "end"});
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(ending); }));
+    const auto freeing = host::hold({"ptv-free", "start"});
+    host::release(ending);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(freeing); }));
+    const auto vod_threads = threads_named("ptv-vod");
+    model.vod().select(ptv::VodKind::movies);
+    polls(model);
+    EXPECT_TRUE(model.vod().loading());
+    EXPECT_FALSE(model.vod().loaded());
+    EXPECT_EQ(threads_named("ptv-vod"), vod_threads);
+    EXPECT_EQ(model.job_stats().queued, 0u); // not even queued: it waits in the library
+    host::release(freeing);
+    ASSERT_TRUE(
+        poll_until(model, [&] { return idle(model) && model.vod().catalog().size() == 2u; }));
+    EXPECT_GT(threads_named("ptv-vod"), vod_threads);
+    model.close();
+}
+
+// The refetch lets go when On Demand asks for another list, and goes on for the one it fetches.
+TEST_F(UiRetired, TheRefetchYieldsToOnDemandExceptForTheListItAsksFor)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    host::set_unix_time(static_cast<std::uint64_t>(std::time(nullptr)) + 60);
+    const auto silent = host::hold({"ptv-vod", "network.silent", 0, 0, true});
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(silent); }));
+    ASSERT_TRUE(model.refetching_on_demand());
+    const auto films = asked("get_vod_streams");
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    polls(model, 40);
+    EXPECT_TRUE(model.vod().list_requested());
+    EXPECT_TRUE(host::held(silent)); // the films the refetch fetches: it goes on
+    model.vod().select(ptv::VodKind::series, {}, true);
+    ASSERT_TRUE(poll_until(model, [&] { return !host::held(silent); })); // let go: cancelled
+    EXPECT_TRUE(model.refetching_on_demand());                           // and queued again
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model) && !model.vod().retiring(); }));
+    EXPECT_EQ(model.vod().kind(), ptv::VodKind::series);
+    EXPECT_GT(asked("get_vod_streams"), films);
+    model.close();
+}
+
+// A read held as it opens its file, and again amid its rows: the frame loop goes on.
+TEST_F(UiRetired, HoldInsideTheRowReadReturnsTheUi)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto opening = host::hold({"ptv-vod", "read.open"});
+    const auto rows = host::hold({"ptv-vod", "read.rows"});
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(opening); }));
+    EXPECT_TRUE(returns_while_held(
+        [&]
+        {
+            model.begin_search();
+            polls(model, 5);
+            model.end_search();
+        }));
+    host::release(opening);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(rows); }));
+    EXPECT_TRUE(model.vod().loading());
+    EXPECT_TRUE(returns_while_held(
+        [&]
+        {
+            model.vod().select(ptv::VodKind::series);
+            polls(model, 5);
+        }));
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model) && !model.vod().retiring(); }));
+    ASSERT_EQ(model.vod().catalog().size(), 1u);
+    EXPECT_EQ(model.vod().catalog()[0].name, "Title three");
+    model.close();
+}
+
+// A download held once its list is parsed, and again as its save swaps the file in: the frame
+// loop goes on, and the list is saved whole.
+TEST_F(UiRetired, HoldInsideTheParseReturnsTheUi)
+{
+    small_lists();
+    save_lists();
+    response("get_vod_streams", R"([{"stream_id":10,"name":"Title one","category_id":1},
+                                    {"stream_id":11,"name":"Title two","category_id":1},
+                                    {"stream_id":12,"name":"Title four","category_id":1}])");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto file = model.vod().cache_file(ptv::VodKind::movies);
+    const auto parsed = host::hold({"ptv-vod", "parse"});
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(parsed); }));
+    EXPECT_TRUE(model.vod().downloading());
+    EXPECT_TRUE(returns_while_held(
+        [&]
+        {
+            model.begin_search();
+            model.set_query("Title");
+            polls(model, 5);
+            model.end_search();
+        }));
+    const auto swap = host::hold({"ptv-vod", "save.swap"});
+    host::release(parsed);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(swap); }));
+    EXPECT_EQ(titles_in(file), 2u); // the old list, until the swap
+    EXPECT_TRUE(returns_while_held(
+        [&]
+        {
+            model.vod().select(ptv::VodKind::series);
+            polls(model, 5);
+        }));
+    host::release(swap);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model) && !model.vod().retiring(); }));
+    EXPECT_EQ(titles_in(file), 3u); // let go while saving: saved whole all the same
+    model.close();
+}
+
+// A long list freed between the libraries' turns and the scheduler's: no download is let in
+// while it is still in memory.
+TEST_F(UiRetired, NoDownloadIsLetInWhileAListTakenInIsFreed)
+{
+    small_lists();
+    many_films(6000, account);
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.begin_search();
+    auto &films = model.search_library(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model) && films.catalog().size() == 6000u; }));
+    polls(model);
+    const auto parsed = host::hold({"ptv-vod", "parse"});
+    model.set_vod_overview(true, true); // the search's films downloaded again, the old ones held
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(parsed); }));
+    ASSERT_TRUE(films.downloading());
+    model.vod().select(ptv::VodKind::series, {}, true);
+    polls(model);
+    EXPECT_TRUE(model.vod().requested()); // waits for the network
+    const auto shows = asked("get_series");
+    const auto freeing = host::hold({"ptv-free", "start"});
+    host::release(parsed);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(freeing); }, 30));
+    polls(model);
+    EXPECT_EQ(asked("get_series"), shows);
+    EXPECT_FALSE(model.vod().downloading());
+    EXPECT_TRUE(model.vod().requested());
+    host::release(freeing);
+    ASSERT_TRUE(
+        poll_until(model, [&] { return !model.vod().requested() && !model.vod().busy(); }, 30));
+    EXPECT_GT(asked("get_series"), shows);
+    EXPECT_EQ(model.vod().kind(), ptv::VodKind::series);
+    EXPECT_TRUE(model.vod().loaded());
+    model.set_vod_overview(false);
+    model.end_search();
+    model.close();
+}
+
+// A search's details wait behind an On Demand list asked for first, even while that list
+// itself waits for another library's save.
+TEST_F(UiRetired, SearchDetailsWaitBehindAWantedOnDemandList)
+{
+    small_lists();
+    save_lists();
+    std::string info;
+    ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, "get_vod_info", &info));
+    for (const char *id : {"10", "11"})
+        reply(info + "&vod_id=" + id, R"({"info":{"plot":"More of it"}})");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    // The shows are downloaded, and held as they are saved, off the network.
+    ASSERT_TRUE(std::filesystem::remove(model.vod().cache_file(ptv::VodKind::series)));
+    const auto saving = host::hold({"ptv-vod", "save.begin"});
+    model.begin_search();
+    auto &films = model.search_library(ptv::VodKind::movies);
+    ASSERT_TRUE(
+        poll_until(model, [&] { return host::held(saving) && films.catalog().size() == 2u; }));
+    const auto asked_before = host::requests().size();
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.vod().loading(); }));
+    polls(model);
+    EXPECT_TRUE(model.vod().requested()); // waits for the save
+    EXPECT_EQ(asked("get_vod_streams"), 1u);
+    films.request_details(0);
+    polls(model);
+    EXPECT_EQ(asked("get_vod_info"), 0u);
+    host::release(saving);
+    ASSERT_TRUE(poll_until(model,
+                           [&] {
+                               return asked("get_vod_info") == 1u && !films.busy() &&
+                                      !films.requested() && idle(model);
+                           }));
+    const auto requests = host::requests();
+    const auto first = [&](const std::string &part)
+    {
+        for (std::size_t i = asked_before; i < requests.size(); ++i)
+            if (requests[i].url.find(part) != std::string::npos)
+                return i;
+        return requests.size();
+    };
+    EXPECT_LT(first("action=get_vod_streams"), first("action=get_vod_info"));
+    model.end_search();
+    model.close();
+}
+
+// A library job the scheduler lets go as it ends has its results freed: it is reaped, never
+// taken in as an empty list.
+TEST_F(UiRetired, ALibraryJobTheSchedulerLetGoIsNotTakenIn)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto ending = host::hold({"ptv-vod", "end", 0, 0, true});
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(ending); }));
+    model.shutdown(); // lets every job go, and waits for them
+    polls(model);
+    EXPECT_FALSE(model.vod().loaded());
+    EXPECT_FALSE(model.vod().busy());
+}
+
+// The selected source cannot be removed while its channel list updates: the update is not
+// ended, and is saved.
+TEST_F(UiRetired, TheSelectedSourceIsNotRemovedDuringItsUpdate)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto saving = host::hold({"iptv-catalog", "save.begin"});
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(saving); }));
+    EXPECT_FALSE(model.remove_source(3));
+    polls(model);
+    host::release(saving);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.refreshing(); }));
+    EXPECT_EQ(model.status(), "Up to date");
+    EXPECT_TRUE(std::filesystem::exists(dir + "/prosperotv-xtream-catalog.sqlite3"));
+    model.close();
+}
+
 // ---- how long, with long lists (opt-in: --gtest_also_run_disabled_tests) ----
 
 class UiStallBench : public UiStall

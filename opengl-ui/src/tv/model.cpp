@@ -159,7 +159,10 @@ Model::Model(std::string data_dir, std::string cache_dir)
         cache_dir_ = data_dir_;
     health_.fill(SourceHealth::empty);
     for (auto *library : {&vod_, &home_series_, &search_movies_, &search_shows_})
-        library->set_shared(&routes_, &cache_gate_, &disposer_, &interrupted_saves_);
+        library->set_shared(&routes_, &cache_gate_, &jobs_, &interrupted_saves_);
+    home_series_.set_job_class(jobs::JobClass::home_episode);
+    search_movies_.set_job_class(jobs::JobClass::search);
+    search_shows_.set_job_class(jobs::JobClass::search);
 }
 
 Model::~Model()
@@ -512,12 +515,7 @@ void Model::poll()
 // asks for a cache file's turn (CacheGate), so a long save keeps nobody off the network.
 bool Model::network_free(const VodLibrary *except) const
 {
-    if (refreshing() || !jobs_.view().network_free())
-        return false;
-    for (const auto *library : {&vod_, &home_series_, &search_movies_, &search_shows_})
-        if (library != except && library->on_network())
-            return false;
-    return true;
+    return !refreshing() && jobs_.view().network_free(except); // a library's jobs carry it as tag
 }
 VodWait Model::waiting_for() const
 {
@@ -543,19 +541,12 @@ void Model::poll_libraries()
                       : guide_job_ && (guide_job_->running() || guide_job_->ran())
                           ? VodWait::guide
                           : VodWait::download;
-    const auto poll = [&](VodLibrary &library, bool turn)
+    // Each queues what is due; Model::admit lets it in at its turn (library_turn).
+    for (auto *library : {&vod_, &search_movies_, &search_shows_})
     {
-        library.set_wait(wait);
-        const bool free = network_free(&library);
-        library.poll(turn && free && lists_idle(&library), turn && free);
-    };
-    poll(vod_, !home_waiting_);
-    const bool behind = home_waiting_ || vod_.requested();
-    const bool refetch_movies = vod_refetching_ == static_cast<int>(VodKind::movies);
-    const bool refetch_shows = vod_refetching_ == static_cast<int>(VodKind::series);
-    poll(search_movies_, !behind && (searching_ || vod_overview_ || refetch_movies));
-    poll(search_shows_,
-         !behind && !search_movies_.requested() && (searching_ || vod_overview_ || refetch_shows));
+        library->set_wait(wait);
+        library->poll();
+    }
     take_saved_lists();
     tell_libraries();
 }
@@ -577,7 +568,7 @@ unsigned Model::long_lists() const
 }
 bool Model::reap_workers()
 {
-    bool clear = !disposer_.busy();
+    bool clear = !jobs_.freeing();
     for (auto *library : {&vod_, &home_series_, &search_movies_, &search_shows_})
         clear &= library->settle_retired();
     clear &= reap_guide();
@@ -597,14 +588,7 @@ void Model::release_workers()
 // Ends the reads and saves of files whose name begins so; what was saved before stays.
 void Model::interrupt_files(const std::string &prefix)
 {
-    for (auto *library : {&vod_, &home_series_, &search_movies_, &search_shows_})
-        library->interrupt(prefix);
-    std::vector<std::shared_ptr<GuideJob>> guides = guide_retired_;
-    if (guide_job_)
-        guides.push_back(guide_job_);
-    for (const auto &job : guides)
-        if (!job->files().empty() && job->files().front().starts_with(prefix))
-            jobs_.interrupt_one(job);
+    jobs_.interrupt(prefix); // the libraries', the guide's and the channel list's, queued or not
 }
 void Model::wait_for_workers()
 {

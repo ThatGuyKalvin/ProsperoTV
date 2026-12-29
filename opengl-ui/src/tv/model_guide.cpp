@@ -129,7 +129,7 @@ void Model::apply_guide(GuideJob &job)
     if (!job.ok || job.file != guide_path() || job.source != guide_source_id())
         return;
     if (guide_.count() > 5000)
-        disposer_.add(std::make_shared<const Guide>(std::move(guide_)));
+        jobs_.dispose(std::make_shared<const Guide>(std::move(guide_)));
     guide_ = std::move(job.guide);
     guide_load_due_ = guide_status_due_ = false;
     (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);

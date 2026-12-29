@@ -346,7 +346,7 @@ class Scheduler
     // to the free worker.
     void cancel(const std::shared_ptr<Job> &job);
     void cancel_class(JobClass job_class, std::int64_t source = 0);
-    // Jobs with a file that starts so; empty: all.
+    // Jobs with a file that starts so; empty: all with a file. Queued ones too.
     void interrupt(std::string_view prefix = {});
     // This job alone: its saves end early.
     void interrupt_one(const std::shared_ptr<Job> &job);
@@ -356,7 +356,7 @@ class Scheduler
     // once before it was a job. Never waits. It skips the queue's order, so it is only for a
     // class that would come first anyway (rank 0), or one whose admission rules out every job
     // ranked before it.
-    void admit_now(const std::shared_ptr<Job> &job);
+    void admit_now(std::shared_ptr<Job> job); // by value: the owner's slot may move meanwhile
     // network_cancel() again for each job let go and still on the network.
     void resend_cancels();
     // OnClose for each running job; nothing is admitted until open(). Returns at once.
@@ -391,8 +391,8 @@ class Scheduler
 
   private:
     friend class View;
-    void launch(const std::shared_ptr<Job> &job);
-    void admit_one(const std::shared_ptr<Job> &job);
+    void launch(std::shared_ptr<Job> job);
+    void admit_one(std::shared_ptr<Job> job);
     void unqueue(const Job &job);
     // Copies the UI thread holds for a moment. A copy left the last owner, because the job's
     // thread let go of it meanwhile, is freed on the free worker: ~Job never runs on the UI thread.
@@ -509,27 +509,5 @@ class CacheTurn
     CacheGate *gate_;
     std::string path_;
     bool held_;
-};
-
-// Frees long lists away from the frame loop, on the scheduler's free worker.
-class Disposer
-{
-  public:
-    explicit Disposer(jobs::Scheduler &jobs) : jobs_(jobs)
-    {
-    }
-    void add(std::shared_ptr<const void> item)
-    {
-        if (item)
-            jobs_.dispose(std::move(item));
-    }
-    // Something is still in memory: a new long list waits for it.
-    bool busy() const
-    {
-        return jobs_.freeing();
-    }
-
-  private:
-    jobs::Scheduler &jobs_;
 };
 } // namespace ptv

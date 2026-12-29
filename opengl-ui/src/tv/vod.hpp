@@ -100,9 +100,12 @@ struct SavedVodList
 // Lists whose download was ended before it was saved, by file, and how often in a row.
 using InterruptedLists = std::map<std::string, unsigned>;
 struct VodJob;
+// A download that brings a long list: Model::admit lets it in only while no other library's is
+// on its way.
+bool vod_needs_idle_lists(const jobs::Job &job);
 
-// Shares the app's network time with live-list and programme-guide downloads.
-// The Model grants that time through poll(can_download).
+// Shares the app's network time with live-list and programme-guide downloads. Its work runs as
+// jobs, which the Model's admission lets in (Model::admit); on its own, poll(can_download) does.
 class VodLibrary
 {
   public:
@@ -118,13 +121,22 @@ class VodLibrary
     void configure_playlist(const iptv::Catalog *playlist);
     // Shared with the other workers and outliving them all (the Model's); null does without.
     // A list in `interrupted` is due, however new its saved copy.
-    void set_shared(HostRoutes *routes, CacheGate *gate, Disposer *disposer,
+    void set_shared(HostRoutes *routes, CacheGate *gate, jobs::Scheduler *jobs,
                     const InterruptedLists *interrupted = nullptr)
     {
         interrupted_ = interrupted;
         routes_ = routes;
         gate_ = gate;
-        disposer_ = disposer;
+        jobs_ = jobs;
+    }
+    // The class of its list downloads, for their rank: Home's, On Demand's or a search's.
+    void set_job_class(jobs::JobClass job_class)
+    {
+        job_class_ = job_class;
+    }
+    jobs::JobClass job_class() const
+    {
+        return job_class_;
     }
     void set_routes(HostRoutes *routes)
     {
@@ -162,8 +174,11 @@ class VodLibrary
     void select(VodKind kind, std::string series = {}, bool force = false);
     // The counts only: the summary from the cache, or a download that leaves just that.
     void select_counts(VodKind kind, bool force = false);
-    // can_fetch: the network is free, for one title's details, which go ahead of a list, and
-    // for episodes, which are few. can_download: no other long list is in memory either.
+    // Takes in what ended and queues what is due: a title's details ahead of a list. Shared
+    // jobs are let in by the Model's admission.
+    void poll();
+    // On its own: can_fetch, the network is free, for one title's details and for episodes,
+    // which are few; can_download, no other long list is in memory either.
     void poll(bool can_download, bool can_fetch = true);
     // Lets go of whatever is on its way, without waiting for it: see retiring().
     void stop();
@@ -205,10 +220,12 @@ class VodLibrary
     }
     // What the download let go is doing, for whoever waits for it.
     VodWait retired_wait() const;
-    // A worker of this library, wanted or let go, has the app's network time. A save has not.
+    // A worker of this library, wanted or let go, has the app's network time. A save has not,
+    // nor one queued.
     bool on_network() const;
     // The list chosen now is being downloaded.
     bool downloading() const;
+    // True too while its download or details wait in the queue: asked for until let in.
     bool requested() const
     {
         return requested_ || !wanted_id_.empty();
@@ -256,24 +273,35 @@ class VodLibrary
     }
 
   private:
+    friend struct VodJob;
+    struct Standalone;
+    jobs::Scheduler &jobs();
+    bool freeing() const;
+    void put_away(std::shared_ptr<VodJob> &&job);
     std::string file() const;
     std::uint64_t source_id() const;
     void note_scripts();
     void settle_status(bool force);
     bool same_source(const VodLibrary &other) const;
-    // A job for the list chosen now, with copies of everything it reads.
-    std::unique_ptr<VodJob> prepare() const;
-    void launch(std::unique_ptr<VodJob> job);
+    // Copies of everything a job for the list chosen now reads.
+    void prepare(VodJob &job) const;
+    // A read or a flush, started at once.
+    void launch(int what);
+    // A download or details (VodJob::What), queued until admitted; begin() makes its copies.
+    void queue(int what);
+    void unqueue();
+    bool begin(VodJob &job);
+    bool drop_unstarted(std::shared_ptr<VodJob> &slot);
     void start_load();
-    void start_download();
-    void start_details();
+    void start_download(VodJob &job);
+    void start_details(VodJob &job);
     void start_flush();
-    void retire(std::unique_ptr<VodJob> &slot);
-    void reap(std::unique_ptr<VodJob> job);
+    void retire(std::shared_ptr<VodJob> &slot);
+    void reap(std::shared_ptr<VodJob> job);
     void take_finished();
-    void finish_read(std::unique_ptr<VodJob> job);
-    void finish_download(std::unique_ptr<VodJob> job);
-    void finish_details(std::unique_ptr<VodJob> job);
+    void finish_read(VodJob &job);
+    void finish_download(VodJob &job);
+    void finish_details(VodJob &job);
     void adopt(VodJob &job);
     void note_saved(const VodJob &job);
     void apply_details(VodJob &job);
@@ -297,16 +325,20 @@ class VodLibrary
         bool truncated = false, east_asian = false, korean = false;
     };
     Parked parked_;
+    // A scheduler of its own when no Model shares one; before the jobs, so it outlives them.
+    std::unique_ptr<Standalone> own_;
     // At work for the list chosen now: its download, the read of its saved copy, which may go
     // on beside it, and one title's details; and those let go. A job owns all it touches; the
-    // frame loop looks at its results only once it is done.
-    std::unique_ptr<VodJob> job_, read_, detail_;
-    std::vector<std::unique_ptr<VodJob>> retired_;
+    // frame loop looks at its results only once it has ended. queued_: a download or details
+    // waiting to be let in, with nothing copied yet.
+    std::shared_ptr<VodJob> job_, read_, detail_, queued_;
+    std::vector<std::shared_ptr<VodJob>> retired_;
     std::vector<SavedVodList> saved_lists_, interrupted_lists_;
     const InterruptedLists *interrupted_ = nullptr;
     HostRoutes *routes_ = nullptr;
     CacheGate *gate_ = nullptr;
-    Disposer *disposer_ = nullptr;
+    jobs::Scheduler *jobs_ = nullptr; // the Model's
+    jobs::JobClass job_class_ = jobs::JobClass::on_demand;
     iptv::XtreamCredentials account_;
     std::uint64_t fingerprint_ = 0;
     std::int64_t source_row_ = 0;

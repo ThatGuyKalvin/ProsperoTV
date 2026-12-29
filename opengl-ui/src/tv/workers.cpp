@@ -645,8 +645,7 @@ void Scheduler::interrupt(std::string_view prefix)
     auto all = started();
     all.jobs.insert(all.jobs.end(), queue_.begin(), queue_.end());
     for (const auto &job : all.jobs)
-        if (prefix.empty() ||
-            std::any_of(job->files_.begin(), job->files_.end(),
+        if (std::any_of(job->files_.begin(), job->files_.end(),
                         [&](const std::string &file) { return file.starts_with(prefix); }))
             job->interrupted_.store(true, std::memory_order_release);
 }
@@ -691,12 +690,12 @@ void Scheduler::poll()
     for (const auto &job : waiting)
         admit_one(job);
 }
-void Scheduler::admit_now(const std::shared_ptr<Job> &job)
+void Scheduler::admit_now(std::shared_ptr<Job> job)
 {
     if (job && !closed_ && !held_)
         admit_one(job);
 }
-void Scheduler::admit_one(const std::shared_ptr<Job> &job)
+void Scheduler::admit_one(std::shared_ptr<Job> job)
 {
     if (!job->queued())
         return;
@@ -715,7 +714,7 @@ void Scheduler::admit_one(const std::shared_ptr<Job> &job)
     launch(job);
 }
 
-void Scheduler::launch(const std::shared_ptr<Job> &job)
+void Scheduler::launch(std::shared_ptr<Job> job)
 {
     if (!job->admitted())
     {

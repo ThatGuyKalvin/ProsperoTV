@@ -569,7 +569,8 @@ void merge_vod_details(VodMetadata &metadata, std::size_t &bytes, const VodMetad
 }
 
 // One worker's run. It owns or shares, unchanging, all it touches: no library, no Model.
-struct VodJob
+// Its owner is the UI thread's, for admitted() alone.
+struct VodJob final : jobs::Job
 {
     enum class What
     {
@@ -586,7 +587,14 @@ struct VodJob
         downloading,
         saving
     };
-    What what = What::list;
+    VodJob(jobs::JobClass job_class, std::int64_t row, VodLibrary *library, What what)
+        : Job(job_class, row, library), what(what), owner(library)
+    {
+    }
+    const What what;
+    VodLibrary *const owner;
+    bool idle_lists = false; // a long list: no other library's is on its way meanwhile
+    bool prepared = false;   // admitted, with its copies made
     // ---- copies made by the frame loop, not changed once the worker runs ----
     std::string key, path, cache, series, user_agent, referrer, extra_headers;
     VodKind kind = VodKind::movies;
@@ -603,25 +611,9 @@ struct VodJob
     HostRoutes *routes = nullptr; // locks for itself, outlives every job
     CacheGate *gate = nullptr;    // the same
     // ---- between the two ----
-    // Whichever comes first of letting go and beginning to save; the other then does not happen.
-    enum class Stage
-    {
-        running,
-        saving,
-        cancelled
-    };
-    std::atomic<Stage> stage{Stage::running};
     std::atomic<Phase> phase{Phase::waiting};
-    std::atomic<bool> dropped{false}, interrupted{false}, left_network{false}, done{false};
-    // A save past stopping ends for interrupt() alone.
-    const iptv::StoreControl ending{[](void *self)
-                                    {
-                                        const auto &job = *static_cast<const VodJob *>(self);
-                                        return job.interrupted.load() || job.cancelled();
-                                    },
-                                    this};
     std::atomic<unsigned> titles{0};
-    // ---- the answer, read once done ----
+    // ---- the answer, read once ended ----
     // deferred: a list being saved had the file; unsaved_written: the details it lacked are in.
     bool ok = false, saved_ok = false, deferred = false, unsaved_written = false, truncated = false,
          east_asian = false, korean = false;
@@ -632,40 +624,20 @@ struct VodJob
     std::uint64_t saved = 0;
     unsigned saved_titles = 0, catalog_ms = 0, details_ms = 0;
     std::string error;
-    void *thread = nullptr;
 
-    bool on_network() const
-    {
-        return (what == What::download || what == What::details) && !left_network.load();
-    }
     bool reads() const
     {
         return what == What::list || what == What::counts;
     }
-    bool cancelled() const
+    bool admitted() override
     {
-        return stage.load() == Stage::cancelled;
+        return owner->begin(*this);
     }
-    void let_go()
+    // Let go: what nobody will look at is freed here, not in the frame loop.
+    void release_results() override
     {
-        dropped.store(true);
-        auto expected = Stage::running;
-        (void)stage.compare_exchange_strong(expected, Stage::cancelled);
-        cancel_request();
-    }
-    // Ends this job's own request and no other: a recording or a preview may have one too.
-    void cancel_request() const
-    {
-        if (cancelled() && on_network())
-            platform::network_cancel(this);
-    }
-    bool begin_save()
-    {
-        auto expected = Stage::running;
-        if (!stage.compare_exchange_strong(expected, Stage::saving))
-            return false;
-        phase.store(Phase::saving);
-        return true;
+        catalog.Clear();
+        metadata = {};
     }
     void measure()
     {
@@ -700,11 +672,35 @@ struct VodJob
     void fetch_details(const iptv::http::RequestControl &control,
                        iptv::http::RequestHeaders headers);
     void save_details();
-    void run();
-    static void *work(void *self)
+    void run() override;
+};
+
+bool vod_needs_idle_lists(const jobs::Job &job)
+{
+    return static_cast<const VodJob &>(job).idle_lists;
+}
+
+// A library on its own: its jobs on a scheduler of its own, let in by the last poll()'s answer.
+struct VodLibrary::Standalone final : jobs::Policy
+{
+    bool can_download = false, can_fetch = false;
+    jobs::Scheduler jobs{this};
+    jobs::Admit admit(const jobs::Job &job, const jobs::View &) override
     {
-        static_cast<VodJob *>(self)->run();
-        return nullptr;
+        using jobs::JobClass;
+        const bool may =
+            job.job_class() == JobClass::list_read || job.job_class() == JobClass::flush ||
+            (job.job_class() == JobClass::details || !vod_needs_idle_lists(job) ? can_fetch
+                                                                                : can_download);
+        return may ? jobs::Admit::start : jobs::Admit::wait;
+    }
+    bool cancel_running(const jobs::Job &, const jobs::View &) override
+    {
+        return false;
+    }
+    std::uint32_t order(const jobs::Job &) const override
+    {
+        return 0;
     }
 };
 
@@ -713,6 +709,32 @@ VodLibrary::~VodLibrary()
 {
     const jobs::AllowBlocking teardown("~VodLibrary");
     shutdown();
+}
+jobs::Scheduler &VodLibrary::jobs()
+{
+    if (jobs_)
+        return *jobs_;
+    if (!own_)
+        own_ = std::make_unique<Standalone>();
+    return own_->jobs;
+}
+bool VodLibrary::freeing() const
+{
+    return jobs_ && jobs_->freeing();
+}
+// Done with a job that ended or never began. One let go freed its answer on its thread (or the
+// free worker has it); what is left of one taken in goes to the free worker only when long, as
+// the lists do, so the free worker holds nothing back for a small one.
+void VodLibrary::put_away(std::shared_ptr<VodJob> &&job)
+{
+    if (!job)
+        return;
+    if (!job->ended())
+        jobs().cancel(job); // queued: ended at once, unrun
+    else if (jobs_ && !job->let_go() &&
+             (job->catalog.size() > kFreedInPlace || job->metadata.size() > kFreedInPlace))
+        jobs_->dispose(std::move(job));
+    job.reset();
 }
 std::uint32_t VodLibrary::added(unsigned index) const
 {
@@ -862,14 +884,14 @@ std::vector<SavedVodList> VodLibrary::take_interrupted()
 }
 void VodLibrary::dispose(iptv::Catalog &&catalog)
 {
-    if (disposer_ && catalog.size() > kFreedInPlace)
-        disposer_->add(std::make_shared<const iptv::Catalog>(std::move(catalog)));
+    if (jobs_ && catalog.size() > kFreedInPlace)
+        jobs_->dispose(std::make_shared<const iptv::Catalog>(std::move(catalog)));
     catalog.Clear();
 }
 void VodLibrary::dispose(std::shared_ptr<const VodMetadata> &&metadata)
 {
-    if (disposer_ && metadata && metadata->size() > kFreedInPlace)
-        disposer_->add(std::move(metadata));
+    if (jobs_ && metadata && metadata->size() > kFreedInPlace)
+        jobs_->dispose(std::move(metadata));
     metadata.reset();
 }
 void VodLibrary::drop_details()
@@ -972,7 +994,7 @@ void VodLibrary::configure_like(const VodLibrary &source, bool reload)
               source.referrer_, source.extra_headers_, source.fingerprint_, source.source_row_);
     routes_ = source.routes_;
     gate_ = source.gate_;
-    disposer_ = source.disposer_;
+    jobs_ = source.jobs_;
     interrupted_ = source.interrupted_;
     catalog_saved_ = source.catalog_saved_;
     if (source.playlist_)
@@ -1306,22 +1328,20 @@ void VodLibrary::select_counts(VodKind kind, bool force)
 bool VodLibrary::settle_retired()
 {
     for (std::size_t i = 0; i < retired_.size();)
-        if (retired_[i]->done.load())
+        if (retired_[i]->ended())
         {
             auto job = std::move(retired_[i]);
             retired_.erase(retired_.begin() + static_cast<std::ptrdiff_t>(i));
             reap(std::move(job));
         }
-        else // the first may have come before the request, or between two
-            retired_[i++]->cancel_request();
+        else // its cancel is sent again by the scheduler's poll
+            ++i;
     return !retiring();
 }
-void VodLibrary::reap(std::unique_ptr<VodJob> job)
+// A job let go has ended. What it read was freed on its thread, or is on the free worker: only
+// what it did to its file is looked at.
+void VodLibrary::reap(std::shared_ptr<VodJob> job)
 {
-    {
-        const jobs::KnownStall known("VodLibrary::reap join");
-        platform::thread_join(job->thread);
-    }
     note_saved(*job);
     if (job->what == VodJob::What::details)
         apply_details(*job);
@@ -1337,46 +1357,90 @@ void VodLibrary::reap(std::unique_ptr<VodJob> job)
         else if (job->kind != VodKind::episodes)
             invalidate(job->kind);
     }
-    // Let go after its worker had looked: what is left is freed elsewhere all the same.
-    dispose(std::move(job->catalog));
-    dispose(std::make_shared<const VodMetadata>(std::move(job->metadata)));
+    put_away(std::move(job));
+}
+// Admitted, or ended with no thread: what the slot holds then.
+bool VodLibrary::drop_unstarted(std::shared_ptr<VodJob> &slot)
+{
+    if (!slot || !slot->ended() || slot->ran())
+        return false;
+    if (slot->prepared)
+        status_ = tr("The on-demand download could not start.");
+    ++revision_;
+    put_away(std::move(slot));
+    return true;
 }
 void VodLibrary::take_finished()
 {
+    for (auto *slot : {&read_, &detail_, &job_})
+        if (!drop_unstarted(*slot) && *slot && (*slot)->ended() && (*slot)->let_go())
+            reap(std::exchange(*slot, {})); // its results were freed: only its file counts
     // The saved copy first: a download done as well is newer.
-    if (read_ && read_->done.load())
-        finish_read(std::move(read_));
-    if (detail_ && detail_->done.load())
-        finish_details(std::move(detail_));
-    if (job_ && job_->done.load())
-        finish_download(std::move(job_));
+    if (read_ && read_->ended())
+    {
+        auto job = std::exchange(read_, {});
+        finish_read(*job);
+        put_away(std::move(job));
+    }
+    if (detail_ && detail_->ended())
+    {
+        auto job = std::exchange(detail_, {});
+        finish_details(*job);
+        put_away(std::move(job));
+    }
+    if (job_ && job_->ended())
+    {
+        auto job = std::exchange(job_, {});
+        finish_download(*job);
+        put_away(std::move(job));
+    }
 }
 void VodLibrary::poll(bool can_download, bool can_fetch)
 {
+    if (jobs_)
+    {
+        poll(); // the Model's admission decides
+        return;
+    }
+    auto &scheduler = jobs();
+    own_->can_download = can_download;
+    own_->can_fetch = can_fetch;
+    poll();
+    scheduler.poll(); // cancels sent again, and what waits let in
+}
+void VodLibrary::poll()
+{
     take_finished();
     (void)settle_retired();
-    if (disposer_ && disposer_->busy())
+    if (freeing())
+    {
+        unqueue();
         return; // never two long lists on their way while an old one is still in memory
+    }
     if (load_pending_ && !read_ &&
         std::none_of(retired_.begin(), retired_.end(),
                      [](const auto &job) { return job->reads(); }))
         start_load();
     if (loading() || on_network() || detail_)
+    {
+        unqueue();
         return;
+    }
     if (!wanted_id_.empty())
     {
         if (details(wanted_id_).complete)
             wanted_id_.clear();
-        else if (!can_fetch)
-            return;
         else
         {
-            start_details();
+            queue(static_cast<int>(VodJob::What::details)); // let in once the network is free
             return;
         }
     }
     if (job_)
+    {
+        unqueue();
         return;
+    }
     if (flush_due_ && !playlist_)
     {
         const auto found = unsaved_.find(file());
@@ -1384,113 +1448,171 @@ void VodLibrary::poll(bool can_download, bool can_fetch)
             flush_due_ = false;
         else if (!gate_ || (!gate_->held(file()) && !gate_->held(CacheGate::staging(file()))))
         {
+            unqueue();
             start_flush();
             return;
         }
     }
     // Episodes are few: they do not wait for a long list to be saved.
     const bool few = kind_ == VodKind::episodes;
-    if (!requested_ || !(few ? can_fetch : can_download) || (!few && retiring()))
-        return;
-    if (!parked_.key.empty())
+    if (!requested_ || (!few && retiring()))
     {
-        drop_parked(); // room for the list on its way
-        if (disposer_ && disposer_->busy())
-            return;
+        unqueue();
+        return;
     }
-    requested_ = false;
-    start_download();
+    // Let in once the network is free and, unless few, the other libraries' lists are idle.
+    queue(static_cast<int>(VodJob::What::download));
 }
-std::unique_ptr<VodJob> VodLibrary::prepare() const
+// What poll() would start once let in: queued until then, with nothing copied yet. Still
+// requested meanwhile, and not on the network.
+void VodLibrary::queue(int what)
 {
-    auto job = std::make_unique<VodJob>();
-    job->key = key_;
-    job->path = file();
-    job->cache = cache_;
-    job->kind = kind_;
-    job->series = series_;
-    job->source_id = source_id();
-    job->source_row = source_row_;
-    job->account = account_;
-    job->user_agent = user_agent_;
-    job->referrer = referrer_;
-    job->extra_headers = extra_headers_;
-    job->routes = routes_;
-    job->gate = gate_;
-    return job;
+    const auto kind = static_cast<VodJob::What>(what);
+    if (!queued_ || queued_->ended() || queued_->what != kind || queued_->files().front() != file())
+    {
+        unqueue();
+        const auto job_class = kind == VodJob::What::details ? jobs::JobClass::details : job_class_;
+        queued_ = std::make_shared<VodJob>(job_class, source_row_, this, kind);
+        queued_->idle_lists = kind == VodJob::What::download && kind_ != VodKind::episodes;
+        jobs().submit(queued_, {file(), CacheGate::staging(file())});
+    }
+    jobs().admit_now(queued_); // at once when nothing is in the way, as before
+    if (queued_ && queued_->ended())
+        put_away(std::move(queued_)); // refused as it was let in: asked for again next poll
+    for (auto *slot : {&job_, &detail_})
+        (void)drop_unstarted(*slot);
 }
-void VodLibrary::launch(std::unique_ptr<VodJob> job)
+void VodLibrary::unqueue()
 {
-    auto &slot = job->reads() ? read_ : job->what == VodJob::What::download ? job_ : detail_;
-    job->thread = platform::thread_start(VodJob::work, job.get(), 2u * 1024u * 1024u, "ptv-vod");
-    if (job->thread)
-        slot = std::move(job);
+    put_away(std::move(queued_)); // never ran: ended at once
+}
+// Admission (VodJob::admitted): what it needs, copied now, as when poll() started it.
+bool VodLibrary::begin(VodJob &job)
+{
+    if (job.reads() || job.what == VodJob::What::flush)
+        return true; // copied when made
+    if (queued_.get() != &job || job.interrupted() || job.files().front() != file())
+        return false;
+    if (job.what == VodJob::What::details)
+    {
+        if (detail_ || wanted_id_.empty() || details(wanted_id_).complete)
+            return false;
+        prepare(job);
+        start_details(job);
+        detail_ = std::move(queued_);
+    }
     else
-        status_ = tr("The on-demand download could not start.");
+    {
+        if (job_ || !requested_)
+            return false;
+        if (!parked_.key.empty())
+        {
+            drop_parked(); // room for the list on its way
+            if (freeing())
+                return false;
+        }
+        requested_ = false;
+        prepare(job);
+        start_download(job);
+        job_ = std::move(queued_);
+    }
+    job.prepared = true;
     ++revision_;
+    return true;
+}
+void VodLibrary::prepare(VodJob &job) const
+{
+    job.key = key_;
+    job.path = file();
+    job.cache = cache_;
+    job.kind = kind_;
+    job.series = series_;
+    job.source_id = source_id();
+    job.source_row = source_row_;
+    job.account = account_;
+    job.user_agent = user_agent_;
+    job.referrer = referrer_;
+    job.extra_headers = extra_headers_;
+    job.routes = routes_;
+    job.gate = gate_;
+}
+// A read or a flush: no gate but the files, so it starts at once, as before.
+void VodLibrary::launch(int kind)
+{
+    const auto what = static_cast<VodJob::What>(kind);
+    auto job = std::make_shared<VodJob>(what == VodJob::What::flush ? jobs::JobClass::flush
+                                                                    : jobs::JobClass::list_read,
+                                        source_row_, this, what);
+    prepare(*job);
+    if (what == VodJob::What::flush)
+        job->unsaved = pending_details();
+    job->prepared = true;
+    auto &slot = job->reads() ? read_ : detail_;
+    jobs().submit(job, {job->path, CacheGate::staging(job->path)});
+    jobs().admit_now(job);
+    slot = std::move(job);
+    if (!drop_unstarted(slot))
+        ++revision_;
 }
 void VodLibrary::start_load()
 {
     load_pending_ = false;
-    auto job = prepare();
-    job->what = light_ ? VodJob::What::counts : VodJob::What::list;
-    launch(std::move(job));
+    launch(static_cast<int>(light_ ? VodJob::What::counts : VodJob::What::list));
 }
-void VodLibrary::start_download()
+void VodLibrary::start_download(VodJob &job)
 {
-    auto job = prepare();
-    job->what = VodJob::What::download;
     if (!light_)
     {
-        job->known = metadata_;
-        job->newer = newer_;
+        job.known = metadata_;
+        job.newer = newer_;
     }
-    job->unsaved = pending_details();
+    job.unsaved = pending_details();
     download_failed_ = false;
     diag::event("on-demand download starting: %s%s",
                 kind_ == VodKind::movies   ? "films"
                 : kind_ == VodKind::series ? "shows"
                                            : "episodes",
                 loaded_ ? " (a saved list is shown meanwhile)" : "");
-    launch(std::move(job));
 }
-void VodLibrary::start_details()
+void VodLibrary::start_details(VodJob &job)
 {
-    auto job = prepare();
-    job->what = VodJob::What::details;
-    job->detail_id = std::move(wanted_id_);
-    job->detail_provider_id = std::move(wanted_provider_id_);
-    job->account = std::move(wanted_account_);
+    job.detail_id = std::move(wanted_id_);
+    job.detail_provider_id = std::move(wanted_provider_id_);
+    job.account = std::move(wanted_account_);
     wanted_id_.clear();
-    job->detail = details(job->detail_id);
-    const auto held = detail_bytes(job->detail);
-    job->other_bytes = metadata_bytes_ - std::min(metadata_bytes_, held);
-    if (const auto at = catalog_.Find(job->detail_id); at != iptv::Catalog::npos)
-        job->detail.place = static_cast<std::uint32_t>(at);
-    job->unsaved = pending_details();
+    job.detail = details(job.detail_id);
+    const auto held = detail_bytes(job.detail);
+    job.other_bytes = metadata_bytes_ - std::min(metadata_bytes_, held);
+    if (const auto at = catalog_.Find(job.detail_id); at != iptv::Catalog::npos)
+        job.detail.place = static_cast<std::uint32_t>(at);
+    job.unsaved = pending_details();
     if (playlist_)
     {
         // A playlist's film is on a server of no saved source: straight through.
-        job->source_row = 0;
-        job->save = false;
+        job.source_row = 0;
+        job.save = false;
     }
     diag::event("on-demand download starting: title details");
-    launch(std::move(job));
 }
 void VodLibrary::start_flush()
 {
     flush_due_ = false;
-    auto job = prepare();
-    job->what = VodJob::What::flush;
-    job->unsaved = pending_details();
-    launch(std::move(job));
+    launch(static_cast<int>(VodJob::What::flush));
 }
-void VodLibrary::retire(std::unique_ptr<VodJob> &slot)
+void VodLibrary::retire(std::shared_ptr<VodJob> &slot)
 {
     if (!slot)
         return;
-    diag::event("on-demand work let go before it finished");
-    slot->let_go();
+    if (slot->queued()) // never began: nothing to wait for
+    {
+        put_away(std::move(slot));
+        return;
+    }
+    if (!slot->ended()) // one that ended is reaped as it is: put_away sizes it
+    {
+        diag::event("on-demand work let go before it finished");
+        jobs().cancel(slot);
+    }
     retired_.push_back(std::move(slot)); // see poll() for what waits for it
 }
 void VodLibrary::stop()
@@ -1502,6 +1624,7 @@ void VodLibrary::stop()
     load_pending_ = false;
     force_after_load_ = false;
     download_failed_ = false;
+    unqueue();
     for (auto *slot : {&job_, &read_, &detail_})
         retire(*slot);
     if (!active)
@@ -1513,22 +1636,29 @@ void VodLibrary::stop()
 }
 void VodLibrary::interrupt(const std::string &prefix)
 {
-    const auto end = [&](VodJob *job)
+    // Never makes a scheduler: a library with none has nothing to end.
+    auto *scheduler = jobs_ ? jobs_ : own_ ? &own_->jobs : nullptr;
+    if (scheduler == nullptr)
+        return;
+    const auto end = [&](const std::shared_ptr<VodJob> &job)
     {
-        if (job && job->path.starts_with(prefix))
-            job->interrupted.store(true);
+        if (job && job->files().front().starts_with(prefix))
+            scheduler->interrupt_one(job);
     };
-    for (auto *job : {job_.get(), read_.get(), detail_.get()})
-        end(job);
+    for (const auto *slot : {&job_, &read_, &detail_, &queued_})
+        end(*slot);
     for (const auto &job : retired_)
-        end(job.get());
+        end(job);
 }
 void VodLibrary::shutdown()
 {
     stop();
     interrupt();
     while (!settle_retired())
+    {
+        jobs().resend_cancels(); // nothing polls here
         platform::sleep_ms(5);
+    }
 }
 // What a worker did to its file.
 void VodLibrary::note_saved(const VodJob &job)
@@ -1539,7 +1669,7 @@ void VodLibrary::note_saved(const VodJob &job)
     {
         if (job.saved_ok)
             saved_lists_.push_back(list);
-        else if (job.ok && job.interrupted.load())
+        else if (job.ok && job.interrupted())
             interrupted_lists_.push_back(list);
     }
     if (whole ? job.saved_ok : job.unsaved_written)
@@ -1602,17 +1732,13 @@ void VodLibrary::adopt(VodJob &job)
     saved_ = job.saved;
     loaded_ = true;
 }
-void VodLibrary::finish_read(std::unique_ptr<VodJob> job)
+void VodLibrary::finish_read(VodJob &job)
 {
-    {
-        const jobs::KnownStall known("VodLibrary::finish_read join");
-        platform::thread_join(job->thread);
-    }
     ++revision_;
-    if (job->what == VodJob::What::counts && !light_)
+    if (job.what == VodJob::What::counts && !light_)
         load_pending_ = true; // the list itself is wanted since
-    else if (job->ok)
-        adopt(*job);
+    else if (job.ok)
+        adopt(job);
     else
     {
         drop_list();
@@ -1620,12 +1746,12 @@ void VodLibrary::finish_read(std::unique_ptr<VodJob> job)
         saved_ = 0;
         summary_ = {};
     }
-    dispose(std::make_shared<const VodMetadata>(std::move(job->metadata)));
+    dispose(std::make_shared<const VodMetadata>(std::move(job.metadata)));
     if (load_pending_)
         return; // saved again since: read once more
     if (loaded_)
         diag::event("on-demand saved %s in use: %u titles, read in %u + %u ms; heap %zu MB",
-                    light_ ? "counts" : "list", summary_.titles, job->catalog_ms, job->details_ms,
+                    light_ ? "counts" : "list", summary_.titles, job.catalog_ms, job.details_ms,
                     platform::heap_live_bytes() >> 20);
     if (job_)
         return; // read beside the list's own download: nothing more is asked for
@@ -1639,40 +1765,32 @@ void VodLibrary::finish_read(std::unique_ptr<VodJob> job)
     settle_status(force_after_load_);
     force_after_load_ = false;
 }
-void VodLibrary::finish_details(std::unique_ptr<VodJob> job)
+void VodLibrary::finish_details(VodJob &job)
 {
-    {
-        const jobs::KnownStall known("VodLibrary::finish_details join");
-        platform::thread_join(job->thread);
-    }
-    note_saved(*job);
+    note_saved(job);
     ++revision_;
-    if (job->what == VodJob::What::flush)
+    if (job.what == VodJob::What::flush)
         return;
-    apply_details(*job);
-    status_ = !job->ok                         ? job->error + " " + tr("Showing the saved titles.")
-              : job->saved_ok || job->deferred ? tr("On-demand list up to date")
-                                               : tr("List loaded, but it could not be saved.");
+    apply_details(job);
+    status_ = !job.ok                        ? job.error + " " + tr("Showing the saved titles.")
+              : job.saved_ok || job.deferred ? tr("On-demand list up to date")
+                                             : tr("List loaded, but it could not be saved.");
 }
-void VodLibrary::finish_download(std::unique_ptr<VodJob> job)
+void VodLibrary::finish_download(VodJob &job)
 {
-    {
-        const jobs::KnownStall known("VodLibrary::finish_download join");
-        platform::thread_join(job->thread);
-    }
-    note_saved(*job);
+    note_saved(job);
     ++revision_;
-    if (!job->ok)
+    if (!job.ok)
     {
         download_failed_ = loading(); // the saved list is still on its way
-        status_ = job->error + (loaded_ ? " " + std::string(tr("Showing the saved titles.")) : "");
+        status_ = job.error + (loaded_ ? " " + std::string(tr("Showing the saved titles.")) : "");
     }
     else
     {
         // Newer than the saved copy still being read.
         retire(read_);
         load_pending_ = force_after_load_ = stale_ = false;
-        adopt(*job);
+        adopt(job);
         if (truncated_ && !light_ && !catalog_.empty())
         {
             char text[160];
@@ -1682,17 +1800,18 @@ void VodLibrary::finish_download(std::unique_ptr<VodJob> job)
         }
         else
             status_ = summary_.titles == 0 ? tr("The provider has no titles in this list.")
-                      : job->saved_ok      ? tr("On-demand list up to date")
+                      : job.saved_ok       ? tr("On-demand list up to date")
                                            : tr("List loaded, but it could not be saved.");
     }
-    dispose(std::make_shared<const VodMetadata>(std::move(job->metadata)));
+    dispose(std::make_shared<const VodMetadata>(std::move(job.metadata)));
     diag::event("on-demand download finished: %s; %u titles; heap %zu MB", status_.c_str(),
                 summary_.titles, platform::heap_live_bytes() >> 20);
 }
 // The saved list and its details; false when missing, too old, or another source's.
 static bool read_vod_cache(const std::string &path, std::uint64_t source_id, iptv::Catalog *catalog,
                            VodMetadata *metadata, std::uint64_t *saved, unsigned *catalog_ms,
-                           unsigned *details_ms, const iptv::StoreControl *control)
+                           unsigned *details_ms, const iptv::StoreControl *control,
+                           jobs::Job *job = nullptr)
 {
     iptv::StoreReport report;
     catalog->Clear();
@@ -1704,6 +1823,8 @@ static bool read_vod_cache(const std::string &path, std::uint64_t source_id, ipt
                           &report) == iptv::StoreStatus::ok &&
         report.catalog_version >= 5 && catalog->source_id == source_id;
     const auto read = platform::monotonic_us();
+    if (job)
+        (void)job->checkpoint(jobs::point::read_rows);
     if (ok)
         *metadata = load_vod_metadata(path, *catalog, control);
     else
@@ -1717,18 +1838,20 @@ static bool read_vod_cache(const std::string &path, std::uint64_t source_id, ipt
 }
 void VodJob::read()
 {
-    const CacheTurn file(gate, path, [this] { return iptv::StoreWatch{&ending}.cancelled(); });
+    const Resource held(*this);
+    const CacheTurn file(gate, path, [this] { return iptv::StoreWatch{&store()}.cancelled(); });
     if (!file)
         return;
     phase.store(Phase::reading);
+    (void)checkpoint(jobs::point::read_open);
     if (what == What::counts)
     {
-        summary = load_vod_summary(path, &ending);
+        summary = load_vod_summary(path, &store());
         if (!summary.valid && summary.source_id == source_id)
         {
             // Saved by an older version, which wrote the counts last: counted from the list.
             ok = read_vod_cache(path, source_id, &catalog, &metadata, &saved, &catalog_ms,
-                                &details_ms, &ending);
+                                &details_ms, &store(), this);
             if (ok)
                 summary = vod_summary(catalog, saved);
             catalog.Clear();
@@ -1739,7 +1862,7 @@ void VodJob::read()
         return;
     }
     ok = read_vod_cache(path, source_id, &catalog, &metadata, &saved, &catalog_ms, &details_ms,
-                        &ending);
+                        &store(), this);
 }
 void VodJob::download(const iptv::http::RequestControl &control, iptv::http::RequestHeaders headers)
 {
@@ -1755,22 +1878,26 @@ void VodJob::save_list(std::uint64_t turn)
         { return known_details(id); }, [this] { return cancelled(); });
     phase.store(Phase::waiting);
     const auto merge_ms = static_cast<unsigned>((platform::monotonic_us() - merging) / 1000);
+    const Resource held(*this);
     const CacheTurn writing(gate, CacheGate::staging(path), turn, [this] { return cancelled(); });
     if (!writing || !begin_save())
     {
         ok = false;
         return;
     }
+    phase.store(Phase::saving);
+    (void)checkpoint(jobs::point::save_begin);
     saved = platform::unix_time();
     measure();
     saved_titles = static_cast<unsigned>(catalog.size());
     iptv::StoreReport report;
     std::optional<CacheTurn> file;
     saved_ok = save_vod_list(
-        path, catalog, metadata, summary, &ending, &report,
+        path, catalog, metadata, summary, &store(), &report,
         [&]
         {
-            file.emplace(gate, path, [this] { return interrupted.load(); }, CacheGate::Use::write);
+            (void)checkpoint(jobs::point::save_swap);
+            file.emplace(gate, path, [this] { return interrupted(); }, CacheGate::Use::write);
             return static_cast<bool>(*file);
         });
     diag::log("[save] on-demand %s: %s; %u titles, %zu with details, %zu bytes; merge %u ms, "
@@ -1778,9 +1905,9 @@ void VodJob::save_list(std::uint64_t turn)
               kind == VodKind::movies   ? "films"
               : kind == VodKind::series ? "shows"
                                         : "episodes",
-              saved_ok             ? "done"
-              : interrupted.load() ? "ended early"
-                                   : "failed",
+              saved_ok        ? "done"
+              : interrupted() ? "ended early"
+                              : "failed",
               saved_titles, metadata.size(), report.bytes, merge_ms, report.rows_ms,
               report.extra_ms, report.commit_ms, report.check_ms, report.swap_ms);
 }
@@ -1849,6 +1976,8 @@ void VodJob::save_details()
         ok = false;
         return;
     }
+    phase.store(Phase::saving);
+    const Resource held(*this);
     const CacheTurn writing(gate, CacheGate::staging(path));
     const CacheTurn file(gate, path, CacheGate::Use::write);
     deferred = !writing || !file;
@@ -1857,23 +1986,23 @@ void VodJob::save_details()
     if (what == What::details)
     {
         unsaved.erase(detail_id);
-        saved_ok = save_vod_metadata(path, {{detail_id, detail}}, detail.place, &ending);
+        saved_ok = save_vod_metadata(path, {{detail_id, detail}}, detail.place, &store());
         if (!saved_ok)
             return;
     }
     unsaved_written =
-        unsaved.empty() || save_vod_metadata(path, unsaved, iptv::Catalog::npos, &ending);
+        unsaved.empty() || save_vod_metadata(path, unsaved, iptv::Catalog::npos, &store());
 }
 void VodJob::run()
 {
     if (cancelled())
-        left_network.store(true);
+        leave_network();
     else if (what == What::flush)
         save_details();
     else if (reads())
     {
         read();
-        ok = ok && !iptv::StoreWatch{&ending}.cancelled(); // half a read is none
+        ok = ok && !iptv::StoreWatch{&store()}.cancelled(); // half a read is none
         if (ok && what == What::list)
         {
             for (const auto &[id, value] : metadata)
@@ -1884,10 +2013,10 @@ void VodJob::run()
     else
     {
         phase.store(Phase::downloading);
-        const iptv::http::RequestControl control{
-            [](void *self) { return static_cast<VodJob *>(self)->cancelled(); }, this, this};
+        const auto &control = request(); // this job's own: a recording or a preview may have one
         if (platform::network_init() == iptv::http::Status::ok)
         {
+            const Resource network(*this);
             iptv::http::RequestHeaders headers{user_agent.c_str(), referrer.c_str()};
             headers.extra_headers = extra_headers.c_str();
             headers.credential_origin = account.server_url.c_str();
@@ -1895,6 +2024,7 @@ void VodJob::run()
                 fetch_details(control, headers);
             else
                 download(control, headers);
+            (void)checkpoint(jobs::point::parse);
             platform::network_shutdown();
         }
         else
@@ -1904,7 +2034,7 @@ void VodJob::run()
         if (ok && what == What::download && gate)
             turn = gate->queue(CacheGate::staging(path), CacheGate::Use::write);
         // Off the network before the save, which may take long: others download meanwhile.
-        left_network.store(true);
+        leave_network();
         if (ok && what == What::details)
             save_details();
         else if (ok)
@@ -1912,13 +2042,5 @@ void VodJob::run()
     }
     known.reset();
     newer.clear();
-    // Let go: what nobody will look at is freed here, not in the frame loop.
-    if (dropped.load())
-    {
-        catalog.Clear();
-        metadata.clear();
-        metadata = {};
-    }
-    done.store(true);
 }
 } // namespace ptv
