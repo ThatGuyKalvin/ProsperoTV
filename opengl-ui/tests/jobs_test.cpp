@@ -2,7 +2,10 @@
 // Copyright (C) 2026 ThatGuyKalvin
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "host_platform.hpp"
+#include "iptv_catalog.h"
 #include "tv/diag.hpp"
+#include "tv/guide.hpp"
+#include "tv/model.hpp"
 #include "tv/platform.hpp"
 #include "tv/workers.hpp"
 #include "ui_thread_check.hpp"
@@ -761,6 +764,40 @@ TEST_F(Jobs, AliveStaysAboveZeroUntilResourcesAreReleased)
     EXPECT_TRUE(
         std::any_of(g_lines.begin(), g_lines.end(), [](const std::string &line)
                     { return line.starts_with("[jobs] iptv-probe ended its run holding 1"); }));
+}
+
+// What a let-go download keeps after release_results() is small: its list, its index and its
+// guide are freed on its thread, so a ~Job that slips onto the UI thread frees nothing big.
+TEST_F(Jobs, ALetGoRefreshOrGuideKeepsNoLargeResults)
+{
+    const char *const playlist = "#EXTM3U\n#EXTINF:-1,Channel one\nhttps://stream.invalid/1.ts\n"
+                                 "#EXTINF:-1,Channel two\nhttps://stream.invalid/2.ts\n";
+    ptv::Model::RefreshJob refresh(nullptr, 3);
+    refresh.catalog = iptv::ParseExtendedM3u(playlist, 1);
+    refresh.index.build(refresh.catalog);
+    ASSERT_EQ(refresh.catalog.size(), 2u);
+    refresh.release_results();
+    EXPECT_TRUE(refresh.catalog.empty());
+    EXPECT_EQ(refresh.index.size(), 0u);
+    EXPECT_EQ(refresh.index.ranks.capacity(), 0u);
+
+    const auto catalog = iptv::ParseExtendedM3u(playlist, 1);
+    ptv::Model::GuideJob guide(nullptr);
+    guide.channels = ptv::GuideChannels(catalog);
+    const std::int64_t now = ptv::xmltv_time("20261008163000 +0000");
+    {
+        ptv::XmltvReader reader(guide.channels, now, guide.guide);
+        ASSERT_TRUE(
+            reader.feed("<tv><channel id=\"one\"><display-name>Channel one</display-name></channel>"
+                        "<programme channel=\"one\" start=\"20261008160000 +0000\" "
+                        "stop=\"20261008170000 +0000\"><title>News</title></programme></tv>"));
+        ASSERT_TRUE(reader.finish());
+    }
+    ASSERT_EQ(guide.guide.count(), 1u);
+    ASSERT_NE(guide.channels.size(), 0u);
+    guide.release_results();
+    EXPECT_EQ(guide.guide.count(), 0u);
+    EXPECT_EQ(guide.channels.size(), 0u);
 }
 
 // A job with big results whose thread is slow to free it.

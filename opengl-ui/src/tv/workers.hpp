@@ -348,8 +348,15 @@ class Scheduler
     void cancel_class(JobClass job_class, std::int64_t source = 0);
     // Jobs with a file that starts so; empty: all.
     void interrupt(std::string_view prefix = {});
+    // This job alone: its saves end early.
+    void interrupt_one(const std::shared_ptr<Job> &job);
     // Re-sends cancels, cancels by the policy, admits. Never waits.
     void poll();
+    // What poll() does for this queued job alone, now: for an owner that started its work at
+    // once before it was a job. Never waits. It skips the queue's order, so it is only for a
+    // class that would come first anyway (rank 0), or one whose admission rules out every job
+    // ranked before it.
+    void admit_now(const std::shared_ptr<Job> &job);
     // network_cancel() again for each job let go and still on the network.
     void resend_cancels();
     // OnClose for each running job; nothing is admitted until open(). Returns at once.
@@ -385,6 +392,7 @@ class Scheduler
   private:
     friend class View;
     void launch(const std::shared_ptr<Job> &job);
+    void admit_one(const std::shared_ptr<Job> &job);
     void unqueue(const Job &job);
     // Copies the UI thread holds for a moment. A copy left the last owner, because the job's
     // thread let go of it meanwhile, is freed on the free worker: ~Job never runs on the UI thread.

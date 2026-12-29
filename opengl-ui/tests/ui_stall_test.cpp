@@ -413,6 +413,32 @@ TEST_F(UiStall, TypingWhileAListLoadsDoesNotWaitForIt)
 class UiRetired : public UiStall
 {
   protected:
+    // The guide of source 3: one programme, on at the clock guide_time() sets.
+    static void guide_time()
+    {
+        host::set_unix_time(static_cast<std::uint64_t>(ptv::xmltv_time("20261008163000 +0000")));
+    }
+    void guide_reply()
+    {
+        guide_time();
+        std::string url;
+        ASSERT_TRUE(iptv::BuildXtreamGuideUrl(account, &url));
+        reply(url, "<tv><channel id=\"one\"><display-name>Channel one</display-name></channel>"
+                   "<programme channel=\"one\" start=\"20261008160000 +0000\" "
+                   "stop=\"20261008170000 +0000\"><title>News</title></programme></tv>");
+    }
+    std::string guide_file() const
+    {
+        return dir + "/prosperotv-xtream-catalog.sqlite3.guide.sqlite3";
+    }
+    static void polls(ptv::Model &model, int frames = 20)
+    {
+        for (int i = 0; i < frames; ++i)
+        {
+            model.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
     // Threads of that name started since the test began.
     static long threads_named(const std::string &name)
     {
@@ -1813,6 +1839,528 @@ TEST_F(UiRetired, DiscoveryDoesNotWaitForItself)
     host::release(first);
     EXPECT_TRUE(poll_until(model, [&] { return !model.search_loading(); }));
     EXPECT_EQ(searches(), 2);
+    model.close();
+}
+
+// ---- the channel list and the guide as jobs ----
+
+// What the download needs is copied as it begins: the menu can change everything while it runs.
+TEST_F(UiRetired, TheRefreshJobTouchesNoModelField)
+{
+    small_lists();
+    response("get_live_streams",
+             R"([{"stream_id":1,"name":"Channel one"},{"stream_id":2,"name":"Channel two"}])");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    ASSERT_EQ(model.channel_count(), 1u);
+    ASSERT_TRUE(model.set_source_user_agent(3, "Before"));
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto asked = host::requests().size();
+    const auto begun = host::hold({"iptv-catalog", "start"});
+    const auto parsed = host::hold({"iptv-catalog", "parse"});
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(begun); })); // admitted: inputs copied
+    // The account, its address and its user agent cannot change while it runs.
+    EXPECT_FALSE(model.set_source_user_agent(3, "After"));
+    (void)model.add_source_host(3, "http://elsewhere.invalid"); // allowed; not this download's
+    model.view = {};
+    model.set_usb_root(dir + "/elsewhere");
+    model.set_query("Channel");
+    polls(model);
+    host::release(begun);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(parsed); }));
+    EXPECT_TRUE(model.refresh_running());
+    EXPECT_EQ(model.refresh_progress(), 2u);
+    const auto requests = host::requests();
+    EXPECT_GT(requests.size(), asked);
+    for (auto request = requests.begin() + static_cast<std::ptrdiff_t>(asked);
+         request != requests.end(); ++request)
+    {
+        EXPECT_EQ(request->user_agent, "Before") << request->url;
+        EXPECT_TRUE(request->url.starts_with(account.server_url)) << request->url;
+    }
+    host::release(parsed);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.refreshing(); }));
+    EXPECT_EQ(model.channel_count(), 2u);
+    EXPECT_EQ(model.source_title(), "Up to date");
+    EXPECT_EQ(model.refresh_progress(), 0u);
+    model.close();
+}
+
+// Close lets the download go: its request is cancelled at once and nothing it read is taken in.
+TEST_F(UiRetired, ClosingStopsAChannelDownload)
+{
+    small_lists();
+    response("get_live_streams",
+             R"([{"stream_id":1,"name":"Channel one"},{"stream_id":2,"name":"Channel two"}])");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto cancels = host::cancels();
+    const auto silent = host::hold({"iptv-catalog", "network.silent", 0, 0, true});
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(silent); }));
+    const auto started = Clock::now();
+    model.close();
+    EXPECT_LT(Clock::now() - started, std::chrono::seconds(2)); // the hold gives up after 5 s
+    EXPECT_FALSE(host::held(silent));
+    EXPECT_GT(host::cancels(), cancels);
+    EXPECT_FALSE(model.refreshing());
+    EXPECT_EQ(model.channel_count(), 1u);
+}
+
+// A guide let go past stopping saves on; the download waits for it, and says so.
+TEST_F(UiRetired, ARefreshWaitsForALetGoGuideAndSaysSaving)
+{
+    small_lists();
+    guide_reply();
+    const auto saving = host::hold({"iptv-guide", "save.begin"});
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(saving); }));
+    const auto catalogs = threads_named("iptv-catalog");
+    model.refresh();
+    polls(model);
+    EXPECT_TRUE(model.refreshing());
+    EXPECT_FALSE(model.refresh_running());
+    EXPECT_EQ(threads_named("iptv-catalog"), catalogs);
+    EXPECT_EQ(model.source_title(), "The update has not started yet");
+    EXPECT_EQ(model.source_detail(), "Waiting for the list to be saved");
+    host::release(saving);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.refreshing(); }));
+    EXPECT_EQ(threads_named("iptv-catalog"), catalogs + 1);
+    EXPECT_EQ(model.source_title(), "Up to date");
+    model.close();
+}
+
+// A guide is never asked for while an address check runs; one let go keeps the network, and
+// the guide waits for it to leave.
+TEST_F(UiRetired, TheGuideWaitsForARunningAddressCheck)
+{
+    small_lists();
+    guide_reply();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_NO_FATAL_FAILURE(check_held(model));
+    const auto guides = threads_named("iptv-guide");
+    model.refresh_guide();
+    EXPECT_FALSE(model.guide_refreshing()); // refused while the check runs
+    model.block_source_check(true);         // lets it go
+    polls(model);
+    EXPECT_FALSE(model.probe_busy());
+    EXPECT_TRUE(model.releasing());
+    model.block_source_check(false);
+    model.refresh_guide();
+    polls(model);
+    EXPECT_TRUE(model.guide_refreshing());
+    EXPECT_EQ(threads_named("iptv-guide"), guides);
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return !model.guide_refreshing(); }));
+    EXPECT_EQ(threads_named("iptv-guide"), guides + 1);
+    EXPECT_EQ(model.guide().count(), 1u);
+    model.close();
+}
+
+// A guide that downloads lets go for On Demand, a search and Home; a list read is no reason.
+TEST_F(UiRetired, TheGuideYieldsToHomeOnDemandAndSearchButNotWhileRefreshing)
+{
+    small_lists();
+    guide_reply();
+    std::string series;
+    ASSERT_TRUE(iptv::BuildXtreamSeriesUrl(account, "20", &series));
+    reply(
+        series,
+        R"({"info":{"name":"Title three"},"episodes":{"1":[{"id":200,"title":"First","episode_num":1,"container_extension":"mp4"}]}})");
+    std::string id;
+    {
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        model.vod().select(ptv::VodKind::episodes, "20");
+        ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+        ASSERT_TRUE(model.play_vod(0));
+        ptv::PlayRequest request;
+        ASSERT_TRUE(model.take_play_request(&request));
+        id = request.channel_id;
+        model.finish_vod(request, 12000000, 100000000, false);
+        model.close();
+    }
+    for (const std::string what : {"on demand", "search", "home"})
+    {
+        SCOPED_TRACE(what);
+        std::filesystem::remove(guide_file());
+        std::filesystem::remove(dir + "/prosperotv-xtream-catalog.sqlite3.vod-2-" +
+                                std::to_string(iptv::CustomSourceId("20")) + ".sqlite3");
+        const auto transfer = host::hold({"iptv-guide", "network.transfer"});
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(poll_until(model, [&] { return host::held(transfer); }));
+        ASSERT_TRUE(model.guide_refreshing());
+        if (what == "on demand")
+            model.vod().select(ptv::VodKind::movies);
+        else if (what == "search")
+            model.begin_search();
+        else
+            ASSERT_TRUE(model.play_home(id, true));
+        polls(model);
+        EXPECT_FALSE(model.guide_refreshing());
+        host::release(transfer);
+        ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+        if (what == "search")
+            model.end_search();
+        model.close();
+    }
+    // While a channel list downloads no guide starts at all, so none has to let go: it begins
+    // once the list is taken in.
+    const auto transfer = host::hold({"iptv-catalog", "network.transfer"});
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(transfer); }));
+    const auto guides = threads_named("iptv-guide");
+    model.refresh_guide();
+    polls(model);
+    EXPECT_FALSE(model.guide_refreshing());
+    EXPECT_EQ(threads_named("iptv-guide"), guides);
+    host::release(transfer);
+    ASSERT_TRUE(poll_until(model, [&] { return threads_named("iptv-guide") == guides + 1; }));
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(model.guide().count(), 1u);
+    model.close();
+}
+
+// A guide that ends while a list is read waits to be taken in until the read is done.
+TEST_F(UiRetired, AFinishedGuideIsNotAppliedWhileListsAreBusy)
+{
+    small_lists();
+    save_lists();
+    guide_reply();
+    std::filesystem::remove(guide_file());
+    const auto ending = host::hold({"iptv-guide", "network.end"});
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(ending); }));
+    const auto read = host::hold({"ptv-vod", "start"});
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(read); }));
+    ASSERT_TRUE(model.vod().busy());
+    ASSERT_FALSE(model.vod().requested());
+    host::release(ending);
+    ASSERT_TRUE(poll_until(model, [&] { return model.job_stats().alive == 1; })); // the read
+    polls(model);
+    EXPECT_TRUE(model.guide_refreshing());
+    EXPECT_EQ(model.guide().count(), 0u);
+    host::release(read);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(model.guide().count(), 1u);
+    EXPECT_EQ(model.guide_status(), "Guide up to date");
+    model.close();
+}
+
+// A guide let go after its save began is not taken from memory: the file it saved is read.
+TEST_F(UiRetired, ALetGoGuideThatSavedIsReadFromItsFile)
+{
+    small_lists();
+    guide_reply();
+    const auto saving = host::hold({"iptv-guide", "save.begin"});
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(saving); }));
+    model.begin_search(); // the two lists come one after the other: it lets go, and saves on
+    polls(model);
+    EXPECT_FALSE(model.guide_refreshing());
+    EXPECT_EQ(model.guide().count(), 0u);
+    std::string url;
+    ASSERT_TRUE(iptv::BuildXtreamGuideUrl(account, &url));
+    reply(url, "not a guide"); // a second download would fail
+    host::release(saving);
+    ASSERT_TRUE(poll_until(model, [&] { return model.guide().count() == 1u; }));
+    EXPECT_EQ(model.guide_status(), "Guide up to date");
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    polls(model);
+    EXPECT_EQ(threads_named("iptv-guide"), 1);
+    EXPECT_EQ(model.guide().count(), 1u);
+    model.end_search();
+    model.close();
+}
+
+// M1: a saved guide let go is read from its file only once no list or search is wanted.
+TEST_F(UiRetired, ALetGoGuideIsNotReadWhileASearchLoads)
+{
+    small_lists();
+    guide_reply();
+    const auto saving = host::hold({"iptv-guide", "save.begin"});
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(saving); }));
+    const auto list = host::hold({"ptv-vod", "network.transfer"});
+    model.begin_search(); // lets the guide go; it saves on
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(list); }));
+    EXPECT_FALSE(model.guide_refreshing());
+    host::release(saving);
+    ASSERT_TRUE(poll_until(model, [&] { return model.job_stats().alive == 1; })); // the list
+    polls(model);
+    EXPECT_TRUE(model.search_loading());
+    EXPECT_EQ(model.guide().count(), 0u); // its file waits
+    host::release(list);
+    ASSERT_TRUE(poll_until(model, [&] { return model.guide().count() == 1u; }));
+    EXPECT_EQ(model.guide_status(), "Guide up to date");
+    model.end_search();
+    model.close();
+}
+
+// S3: a guide let go that has ended before it is reaped is handled as reap_guide would: what
+// it saved is read from its file, not taken from what it freed.
+TEST_F(UiRetired, ALetGoGuideStoppedAfterItEndedIsReadFromItsFile)
+{
+    small_lists();
+    guide_reply();
+    const auto ending = host::hold({"iptv-guide", "end"}); // saved
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(ending); }));
+    const std::unique_ptr<const void, void (*)(const void *)> let_out(
+        &ending, [](const void *hold) { host::release(*static_cast<const unsigned *>(hold)); });
+    model.begin_search();
+    // A frame at a time: the poll that lets it go is the last before refresh(); the next reaps.
+    for (int frame = 0; frame < 200 && model.guide_refreshing(); ++frame)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_FALSE(model.guide_refreshing());
+    std::string url;
+    ASSERT_TRUE(iptv::BuildXtreamGuideUrl(account, &url));
+    reply(url, "not a guide"); // a second download would fail
+    host::release(ending);
+    const auto until = Clock::now() + std::chrono::seconds(5);
+    while (model.job_stats().alive != 0 && Clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2)); // ended, not yet seen
+    model.refresh(); // stops the guide first, then the search
+    model.end_search();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    polls(model);
+    EXPECT_EQ(model.guide().count(), 1u);
+    model.close();
+}
+
+// N1: a download whose save completed as the menu closed is read at the next open.
+TEST_F(UiRetired, AListSavedAsTheMenuClosesIsReadAtTheNextOpen)
+{
+    small_lists();
+    response("get_live_streams",
+             R"([{"stream_id":1,"name":"Channel one"},{"stream_id":2,"name":"Channel two"}])");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    ASSERT_EQ(model.channel_count(), 1u);
+    const auto ending = host::hold({"iptv-catalog", "end"}); // saved, not yet taken in
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(ending); }));
+    std::thread later(
+        [&]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            host::release(ending);
+        });
+    model.close();
+    later.join();
+    EXPECT_FALSE(model.refreshing());
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(model.channel_count(), 2u);
+    model.close();
+    ASSERT_TRUE(model.open()); // once: the next open takes the list from memory again
+    EXPECT_EQ(model.channel_count(), 2u);
+    model.close();
+}
+
+// N1: a save cut short by close leaves the old file, and the list in memory stands.
+TEST_F(UiRetired, ASaveCutShortByCloseKeepsTheOldList)
+{
+    small_lists();
+    response("get_live_streams",
+             R"([{"stream_id":1,"name":"Channel one"},{"stream_id":2,"name":"Channel two"}])");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto saving = host::hold({"iptv-catalog", "save.begin"});
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(saving); }));
+    std::thread later(
+        [&]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            host::release(saving);
+        });
+    model.close();
+    later.join();
+    ASSERT_TRUE(model.open());
+    EXPECT_EQ(model.channel_count(), 1u);
+    model.close();
+    ptv::Model fresh(dir);
+    ASSERT_TRUE(fresh.open());
+    EXPECT_EQ(fresh.channel_count(), 1u);
+    fresh.close();
+}
+
+// S2: with no thread to be had the download says so, and an ask made meanwhile is not left
+// standing in the way of an address check.
+TEST_F(UiRetired, ADownloadThatCouldNotStartSaysSoAndLeavesNothingWaiting)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    host::fail_next_thread_start("iptv-catalog");
+    model.refresh();
+    // Admitted (at once, or at a poll once the free worker is done) and failed, not yet seen.
+    ASSERT_TRUE(model.refresh_running() ||
+                poll_until(model, [&] { return model.refresh_running(); }));
+    model.refresh(); // asked again before it was seen to fail
+    polls(model);
+    EXPECT_FALSE(model.refreshing());
+    EXPECT_EQ(model.source_title(), "The update could not start");
+    EXPECT_EQ(model.channel_count(), 1u);
+    host::hold_worker("iptv-probe", host::HoldAt::transfer);
+    ASSERT_TRUE(model.check_source_hosts(3));
+    EXPECT_TRUE(poll_until(model, [&] { return model.probe_busy(); }, 3));
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return !model.probe_busy(); }));
+    model.close();
+}
+
+TEST_F(UiRetired, AGuideThatCouldNotStartSaysSo)
+{
+    small_lists();
+    guide_reply();
+    host::fail_next_thread_start("iptv-guide");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(model.guide().count(), 0u);
+    EXPECT_EQ(model.guide_status(), "The guide download could not start.");
+    model.close();
+}
+
+// S5: a download waits while the free worker frees what the last one left.
+TEST_F(UiRetired, ADownloadWaitsForTheFreeWorker)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto ending = host::hold({"iptv-catalog", "end"});
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(ending); }));
+    const auto freeing = host::hold({"ptv-free", "start"}); // what it leaves is freed there
+    host::release(ending);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.refreshing(); }));
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(freeing); }));
+    const auto catalogs = threads_named("iptv-catalog");
+    model.refresh();
+    polls(model);
+    EXPECT_TRUE(model.refreshing());
+    EXPECT_FALSE(model.refresh_running());
+    EXPECT_EQ(threads_named("iptv-catalog"), catalogs);
+    host::release(freeing);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.refreshing(); }));
+    EXPECT_EQ(threads_named("iptv-catalog"), catalogs + 1);
+    EXPECT_EQ(model.source_title(), "Up to date");
+    model.close();
+}
+
+// Guide timing can change while a guide waits to start, not once it has.
+TEST_F(UiRetired, GuideTimingIsRefusedOnlyOnceTheGuideStarted)
+{
+    small_lists();
+    guide_reply();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_NO_FATAL_FAILURE(check_held(model));
+    model.block_source_check(true); // let go: it keeps the network
+    polls(model);
+    model.block_source_check(false);
+    model.refresh_guide();
+    polls(model);
+    ASSERT_TRUE(model.guide_refreshing());
+    EXPECT_TRUE(model.set_guide_timing(3, 30, 0)); // queued
+    host::release_workers(); // every hold: the guide starts at a poll, so the next is in time
+    const auto transfer = host::hold({"iptv-guide", "network.transfer"});
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(transfer); }));
+    EXPECT_FALSE(model.set_guide_timing(3, 60, 0)); // started
+    host::release(transfer);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_TRUE(model.set_guide_timing(3, 0, 0));
+    model.close();
+}
+
+// A guide that waits to start is dropped when On Demand is asked for: none starts for it.
+TEST_F(UiRetired, AQueuedGuideIsDroppedForOnDemand)
+{
+    small_lists();
+    guide_reply();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_NO_FATAL_FAILURE(check_held(model));
+    model.block_source_check(true);
+    polls(model);
+    model.block_source_check(false);
+    const auto guides = threads_named("iptv-guide");
+    model.refresh_guide();
+    polls(model);
+    ASSERT_TRUE(model.guide_refreshing());
+    model.vod().select(ptv::VodKind::movies);
+    polls(model);
+    EXPECT_FALSE(model.guide_refreshing());
+    host::release_workers();
+    const auto list = host::hold({"ptv-vod", "network.transfer"});
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(list); }));
+    EXPECT_EQ(threads_named("iptv-guide"), guides);
+    host::release(list);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.vod().busy(); }));
+    polls(model);
+    EXPECT_EQ(threads_named("iptv-guide"), guides);
+    model.close();
+}
+
+// A guide that waits to start waits on while a list is read, and starts once it is done.
+TEST_F(UiRetired, AQueuedGuideWaitsForAListReadThenStarts)
+{
+    small_lists();
+    save_lists();
+    guide_reply();
+    std::filesystem::remove(guide_file());
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto probe = host::hold({"iptv-probe", "network.transfer"});
+    ASSERT_TRUE(model.check_source_hosts(3));
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(probe); }));
+    model.block_source_check(true);
+    polls(model);
+    model.block_source_check(false);
+    const auto guides = threads_named("iptv-guide");
+    model.refresh_guide();
+    polls(model);
+    ASSERT_TRUE(model.guide_refreshing());
+    const auto read = host::hold({"ptv-vod", "start"});
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(read); }));
+    EXPECT_TRUE(model.vod().busy());
+    EXPECT_FALSE(model.vod().requested());
+    polls(model);
+    EXPECT_TRUE(model.guide_refreshing());
+    EXPECT_EQ(threads_named("iptv-guide"), guides);
+    host::release(probe); // the network is free; the read still runs
+    ASSERT_TRUE(poll_until(model, [&] { return !model.releasing(); }));
+    polls(model);
+    EXPECT_TRUE(model.guide_refreshing());
+    EXPECT_EQ(threads_named("iptv-guide"), guides);
+    host::release(read);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(threads_named("iptv-guide"), guides + 1);
+    EXPECT_EQ(model.guide().count(), 1u);
     model.close();
 }
 

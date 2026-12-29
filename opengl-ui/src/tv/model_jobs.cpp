@@ -38,6 +38,25 @@ jobs::Admit Model::admit(const jobs::Job &job, const jobs::View &view)
     using jobs::JobClass;
     switch (job.job_class())
     {
+    case JobClass::channels:
+        // start_refresh's wait (reap_workers): every worker let go has left the network and its
+        // memory, and one download at a time.
+        return view.running(JobClass::channels) == 0 && view.stopping() == 0 && !view.freeing() &&
+                       !vod_.retiring() && !home_series_.retiring() && !search_movies_.retiring() &&
+                       !search_shows_.retiring() && guide_retired_.empty() && probe_retired_.empty()
+                   ? Admit::start
+                   : Admit::wait;
+    case JobClass::guide:
+        // poll()'s gate before poll_guide: a guide asked for waited for it.
+        if (home_waiting_ || vod_.busy() || vod_.requested() || search_busy() || search_pending())
+            return Admit::wait;
+        // refresh_guide's refusals, as it began.
+        if (refreshing() || probe_busy() || !has_catalog())
+            return Admit::drop;
+        // guide_requested_: it began once the one let go had left the network.
+        return network_free() && view.stopping(JobClass::guide) == 0 && guide_retired_.empty()
+                   ? Admit::start
+                   : Admit::wait;
     case JobClass::address_check:
         // poll_probe's gate before the scheduler: a queued check holds nothing back. One let go
         // is reported first (reap_probe), or next_probe() could hand out its address again.
@@ -60,8 +79,19 @@ jobs::Admit Model::admit(const jobs::Job &job, const jobs::View &view)
 bool Model::cancel_running(const jobs::Job &job, const jobs::View &view)
 {
     (void)view;
-    // poll_probe's stop: anything asked for stops the check.
-    return job.job_class() == jobs::JobClass::address_check && probe_wanted();
+    switch (job.job_class())
+    {
+    case jobs::JobClass::address_check:
+        // poll_probe's stop: anything asked for stops the check.
+        return probe_wanted();
+    case jobs::JobClass::guide:
+        // poll()'s stop_guide: a list or a search is wanted, and no channel list is coming.
+        // !refreshing() is kept as poll() has it, but cannot be false here: refresh() stops the
+        // guide first, and admission drops one asked for while refreshing.
+        return (home_waiting_ || vod_.requested() || search_pending()) && !refreshing();
+    default:
+        return false;
+    }
 }
 
 std::uint32_t Model::order(const jobs::Job &job) const
