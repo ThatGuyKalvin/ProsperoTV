@@ -38,6 +38,8 @@ On Windows, run `.\tools\dev.ps1` with the same commands.
    claims.
 6. Name release tags with the exact `sce_sys/param.json` `contentVersion`
    (`NN.NNN.NNN`, without a `v` prefix).
+7. For a change to the interface, follow the [UX guidelines](docs/UX_GUIDELINES.md)
+   and tick the [UX review checklist](docs/UX_REVIEW_CHECKLIST.md).
 
 Every comment-capable code, script, workflow, tooling configuration, and
 manifest must carry a project copyright line, naming BlackBearReloaded or
