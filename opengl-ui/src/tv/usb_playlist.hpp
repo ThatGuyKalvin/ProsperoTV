@@ -8,6 +8,7 @@
 #include <vector>
 namespace ptv
 {
+std::vector<std::string> usb_drives(const std::string &mount_root = "/mnt");
 bool usb_playlist_path(std::string_view path);
 std::vector<std::string> usb_playlists(const std::string &mount_root = "/mnt");
 iptv::http::FetchResult read_usb_playlist(const std::string &path, iptv::http::ListSink sink,

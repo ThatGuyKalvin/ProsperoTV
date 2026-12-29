@@ -1,4 +1,5 @@
 // ProsperoTV - Bounded sharing format. Credentials never enter diagnostics.
+// Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/share_bundle.hpp"
 #include "tv/source_identity.hpp"

@@ -3,17 +3,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "tv/images.hpp"
-#include "tv/model.hpp"
+#include "tv/play_request.hpp"
+#include "tv/preview_decode.hpp"
 #include "iptv_native_backend.h"
 #include <atomic>
 #include <optional>
 
 namespace ptv
 {
-// Linear 4:2:0 to an aspect-correct RGBA picture, up to 960 x 540 for multiview.
-bool preview_pixels(const iptv_native_picture_t &picture, ImagePixels *pixels,
-                    unsigned max_width = 640);
-
 struct PreviewAudio
 {
     std::atomic<bool> requested{false}, active{false}, failed{false};
@@ -89,13 +86,3 @@ class LivePreview
     PreviewAudio audio_;
 };
 } // namespace ptv
-
-namespace ptv::platform
-{
-// Owns an independent connection and decoder until cancellation or failure.
-// The callback runs on the decoder thread. Audio is opt-in for multiview;
-// ordinary menu previews pass null and never open an audio port.
-void preview(const PlayRequest &request, const iptv::http::RequestControl &control,
-             void (*picture)(void *, const iptv_native_picture_t *), void *context,
-             PreviewAudio *audio = nullptr, ProbeResult *probe = nullptr);
-} // namespace ptv::platform

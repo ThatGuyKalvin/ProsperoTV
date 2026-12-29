@@ -2,7 +2,7 @@
 // Copyright (C) 2026 ThatGuyKalvin
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "tv/library.hpp"
+#include "tv/source_record.hpp"
 #include <cstdint>
 #include <string>
 #include <string_view>
