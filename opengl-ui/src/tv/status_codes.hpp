@@ -106,6 +106,69 @@ enum class ModelStatus : std::uint8_t
     search_wait_sources,
     search_wait_guide,
     search_no_matches,
+    // The channel list and its source.
+    verbatim, // the value, as it is
+    starting,
+    no_source,
+    saved_copy,
+    loading,
+    updating,
+    update_failed,
+    up_to_date,
+    not_saved,
+    no_channels,
+    source_playlist,
+    source_xtream,
+    source_portal,
+    source_hdhomerun,
+    source_tvheadend,
+    source_none,
+    no_channels_yet,
+    add_source,
+    showing_saved_copy,
+    copy_fresh,
+    copy_stale,
+    downloading_list,
+    first_download,
+    update_not_started_yet,
+    wait_saving,
+    wait_stopping,
+    using_source,     // the source's name, as a line
+    now_using_source, // the same
+    saved_while_downloading,
+    nothing_saved_downloading,
+    downloading_source, // the source's name, as a line
+    saved_meanwhile,
+    first_time,
+    update_not_started,
+    try_again,
+    update_not_started_retry,
+    downloaded_not_saved,
+    detail_saved,     // the count; the source's name, as a line
+    detail_not_saved, // the count
+    update_failed_title,
+    update_failed_detail, // the count; the problem, as a line
+    list_not_downloaded,
+    showing_saved_list,
+    downloading_first,
+    channel_count, // the count
+    showing_first, // the count
+    // Why a channel list did not come.
+    problem_network,
+    problem_no_playable, // the entries skipped
+    problem_http,        // the HTTP status
+    problem_timeout,
+    problem_too_large,
+    problem_address,
+    problem_redirect,
+    problem_stopped,
+    problem_unreachable, // the native error
+    // A channel that would not play.
+    failure_channel,
+    failure_offline,
+    // Notices' bodies.
+    expiry_detail, // the source's name
+    already_saved, // the other source's name
     count,
 };
 
@@ -135,6 +198,56 @@ enum class NoticeCode : std::uint8_t
     recording_drive_missing,
     recording_started,     // the title
     recording_not_started, // the title
+    schedules_not_opened,
+    parental_unreadable,
+    keyboard_unavailable,
+    last_channel_not_saved,
+    update_running_source,
+    choice_not_saved,
+    now_using, // the title is the line
+    update_running_edit,
+    address_not_changed,
+    address_unusable,
+    server_unusable,
+    user_name_empty,
+    password_empty,
+    account_refused,
+    update_not_started,
+    list_updated,      // the body is the line
+    too_many_channels, // the body is the line
+    list_not_updated,  // the body is the line
+    library_unreadable,
+    import_failed,
+    addresses_not_saved,
+    address_listed,
+    addresses_full,
+    keep_one_address,
+    finish_form,
+    long_http_settings,
+    invalid_header,
+    expiry_passed, // the body is the line
+    expiry_soon,   // the body is the line
+    update_running_choose,
+    source_choice_not_saved,
+    tv_server_unusable,
+    tv_server_not_saved,
+    source_not_saved, // the body is the line, if any
+    portal_unusable,
+    mac_unusable,
+    continue_not_saved,
+    position_not_saved,
+    sleep_finished,
+    usb_playlist_gone,
+    parental_not_saved,
+    pin_required,
+    parental_restore,
+    pin_attempts,
+    parental_locked,
+    kids_needs_pin,
+    pin_length,
+    pin_unlocked,
+    pin_saved,
+    pin_refused,
     count,
 };
 
@@ -144,6 +257,13 @@ template <class Code> struct StatusLine
     Code code{};
     Level level = Level::ready;
     std::vector<std::string> args{};
-    std::vector<Code> then{}; // lines said after it, each after a space
+    std::vector<Code> then{};        // lines said after it, each after a space
+    std::vector<StatusLine> inner{}; // lines its wording puts in, as values are
 };
+template <class Code>
+StatusLine<Code> say(Code code, std::vector<std::string> args = {},
+                     std::vector<StatusLine<Code>> inner = {})
+{
+    return {code, Level::ready, std::move(args), {}, std::move(inner)};
+}
 } // namespace ptv

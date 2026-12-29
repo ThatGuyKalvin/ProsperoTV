@@ -40,24 +40,26 @@ constexpr std::uint8_t kRecentMark = 0x02;
 constexpr unsigned kCustom = static_cast<unsigned>(iptv::SourceKind::Custom);
 constexpr unsigned kXtream = static_cast<unsigned>(iptv::SourceKind::Xtream);
 
-const char *source_name(iptv::SourceKind source)
+using Line = StatusLine<ModelStatus>;
+
+Line source_name(iptv::SourceKind source)
 {
     switch (source)
     {
     case iptv::SourceKind::Custom:
-        return tr("your playlist");
+        return say(ModelStatus::source_playlist);
     case iptv::SourceKind::Xtream:
-        return tr("your Xtream account");
+        return say(ModelStatus::source_xtream);
     case iptv::SourceKind::Portal:
-        return tr("your MAC-code portal");
+        return say(ModelStatus::source_portal);
     case iptv::SourceKind::HDHomeRun:
-        return tr("your HDHomeRun tuner");
+        return say(ModelStatus::source_hdhomerun);
     case iptv::SourceKind::Tvheadend:
-        return tr("your Tvheadend server");
+        return say(ModelStatus::source_tvheadend);
     case iptv::SourceKind::BuiltIn:
         break;
     }
-    return tr("no source");
+    return say(ModelStatus::source_none);
 }
 
 bool valid_credential(const char *value)
@@ -106,47 +108,40 @@ bool matches_query(const iptv::ChannelView &channel, std::string_view query, uns
 }
 
 // Why a download failed, in words a person can act on.
-std::string fetch_problem(iptv::http::Status network, const iptv::http::FetchResult &fetch,
-                          bool account, iptv::XtreamStatus account_status,
-                          const std::string &account_message, std::size_t skipped)
+Line fetch_problem(iptv::http::Status network, const iptv::http::FetchResult &fetch, bool account,
+                   iptv::XtreamStatus account_status, const std::string &account_message,
+                   std::size_t skipped)
 {
     using iptv::http::Status;
     if (network != Status::ok)
-        return tr("The console could not start its network connection.");
+        return say(ModelStatus::problem_network);
     if (account && account_status != iptv::XtreamStatus::ok)
     {
         std::string text = iptv::XtreamStatusDescription(account_status);
         if (!account_message.empty())
             text += ": " + account_message.substr(0, 96);
-        return text + ".";
+        return say(ModelStatus::verbatim, {text + "."});
     }
-    char text[160];
     switch (fetch.status)
     {
     case Status::ok:
-        std::snprintf(text, sizeof(text),
-                      tr("The playlist has no channels that can be played (%u entries skipped)."),
-                      static_cast<unsigned>(skipped));
-        return text;
+        return say(ModelStatus::problem_no_playable,
+                   {std::to_string(static_cast<unsigned>(skipped))});
     case Status::http_status_error:
-        std::snprintf(text, sizeof(text), tr("The server answered with error %d."),
-                      fetch.http_status);
-        return text;
+        return say(ModelStatus::problem_http, {std::to_string(fetch.http_status)});
     case Status::deadline_exceeded:
-        return tr("The server took too long to answer.");
+        return say(ModelStatus::problem_timeout);
     case Status::response_too_large:
-        return tr("The channel list is larger than this app can load.");
+        return say(ModelStatus::problem_too_large);
     case Status::unsupported_url:
     case Status::invalid_argument:
-        return tr("The address is not one this app can open.");
+        return say(ModelStatus::problem_address);
     case Status::redirect_error:
-        return tr("The server sent the app in a circle.");
+        return say(ModelStatus::problem_redirect);
     case Status::cancelled:
-        return tr("The download was stopped.");
+        return say(ModelStatus::problem_stopped);
     default:
-        std::snprintf(text, sizeof(text), tr("The server could not be reached (code %d)."),
-                      fetch.native_error);
-        return text;
+        return say(ModelStatus::problem_unreachable, {std::to_string(fetch.native_error)});
     }
 }
 
@@ -282,13 +277,13 @@ bool Model::is_set_up(iptv::SourceKind source) const
     return false;
 }
 
-void Model::set_status(std::string label, Level level)
+void Model::set_status(ModelStatus label, Level level)
 {
-    status_ = std::move(label);
+    status_ = label;
     level_ = level;
 }
 
-void Model::set_source_text(std::string title, std::string detail)
+void Model::set_source_text(Line title, Line detail)
 {
     source_title_ = std::move(title);
     source_detail_ = std::move(detail);
@@ -302,11 +297,13 @@ void Model::notify(Level level, std::string title, std::string body)
     notices_.push_back({level, NoticeCode::text, {}, std::move(title), std::move(body), 0.0f});
 }
 
-void Model::notify(Level level, NoticeCode code, std::vector<std::string> args)
+void Model::notify(Level level, NoticeCode code, std::vector<std::string> args,
+                   std::vector<Line> lines)
 {
     notify(level, std::string{});
     notices_.back().code = code;
     notices_.back().args = std::move(args);
+    notices_.back().lines = std::move(lines);
 }
 
 void Model::announce(Level level, std::string title, std::string body, float seconds)
@@ -319,11 +316,6 @@ void Model::announce(Level level, NoticeCode code, std::vector<std::string> args
 {
     notify(level, code, std::move(args));
     notices_.back().seconds = seconds;
-}
-
-std::vector<Notice> Model::take_notices()
-{
-    return std::exchange(notices_, {});
 }
 
 // ---- one menu session ------------------------------------------------------
@@ -340,15 +332,14 @@ bool Model::open()
     play_requested_ = false;
     play_request_ = {};
     catalog_failed_ = false;
-    catalog_error_.clear();
+    catalog_error_ = {};
 
     if (!programme_jobs_.open(path("prosperotv-programmes.sqlite3")))
-        notify(Level::error, "Programme schedules could not be opened");
+        notify(Level::error, NoticeCode::schedules_not_opened);
     if (first)
     {
         if (!parental_.load(path("prosperotv-parental-v1.txt")))
-            notify(Level::error, tr("Parental settings could not be read"),
-                   tr("Playback is locked until the profile settings are recovered."));
+            notify(Level::error, NoticeCode::parental_unreadable);
         health_.fill(SourceHealth::empty);
         std::string saved_url;
         if (iptv::LoadCustomSourceUrl(path("iptv-custom-source-v1.txt"), &saved_url) ==
@@ -401,23 +392,21 @@ bool Model::open()
 
     if (!is_set_up(active_source_))
     {
-        set_status(tr("No source"), Level::ready);
-        set_source_text(tr("No channels yet"), tr("Add a playlist or account on the Sources tab."));
+        set_status(ModelStatus::no_source, Level::ready);
+        set_source_text(say(ModelStatus::no_channels_yet), say(ModelStatus::add_source));
         return true;
     }
     const bool fresh = !refresh_needed();
     if (catalog_loaded_)
     {
-        set_status(tr("Saved copy"), Level::ready);
-        set_source_text(tr("Showing the copy saved on this console"),
-                        fresh ? tr("It is up to date. Press Options to download it again.")
-                              : tr("A newer copy is being downloaded in the background."));
+        set_status(ModelStatus::saved_copy, Level::ready);
+        set_source_text(say(ModelStatus::showing_saved_copy),
+                        say(fresh ? ModelStatus::copy_fresh : ModelStatus::copy_stale));
     }
     else
     {
-        set_status(tr("Loading"), Level::busy);
-        set_source_text(tr("Downloading the channel list"),
-                        tr("Nothing is saved on this console yet. This happens once."));
+        set_status(ModelStatus::loading, Level::busy);
+        set_source_text(say(ModelStatus::downloading_list), say(ModelStatus::first_download));
     }
     if (!fresh)
         refresh();
@@ -532,10 +521,9 @@ void Model::poll()
         if (const auto wait = waiting_for(); wait != VodWait::download)
         {
             refresh_wait_told_ = true;
-            set_source_text(tr("The update has not started yet"),
-                            wait == VodWait::saving
-                                ? tr("Waiting for the list to be saved")
-                                : tr("Waiting for the previous download to stop"));
+            set_source_text(say(ModelStatus::update_not_started_yet),
+                            say(wait == VodWait::saving ? ModelStatus::wait_saving
+                                                        : ModelStatus::wait_stopping));
         }
 }
 
@@ -1124,8 +1112,7 @@ bool Model::ask_query()
 {
     if (!keyboard_ready_)
     {
-        notify(Level::warning, tr("The keyboard is not available"),
-               tr("Close ProsperoTV and open it again."));
+        notify(Level::warning, NoticeCode::keyboard_unavailable);
         return false;
     }
     iptv_ime_request_prompt(query_.c_str(), tr("Search channels or programmes on now"),
@@ -1303,7 +1290,7 @@ bool Model::play(unsigned catalog_index)
         iptv::UserStateStatus::ok)
         user_.recent_channel_ids = previous;
     if (library_.ready() && !library_.remember_channel(selected_source_id_, channel.id))
-        notify(Level::warning, tr("The last channel could not be saved"));
+        notify(Level::warning, NoticeCode::last_channel_not_saved);
     mark_lists();
     return true;
 }
@@ -1351,15 +1338,14 @@ void Model::report_playback_failure(const char *channel_id, const char *channel_
         return;
     failure_ = {};
     failure_.channel_id = channel_id != nullptr ? channel_id : "";
-    failure_.channel_name =
-        channel_name != nullptr && *channel_name != '\0' ? channel_name : tr("this channel");
-    failure_.reason =
-        detail != nullptr && *detail != '\0' ? detail : tr("The channel may be offline right now.");
+    failure_.channel_name = channel_name != nullptr ? channel_name : "";
+    failure_.reason = detail != nullptr ? detail : "";
     failure_.attempts = attempts;
     failure_.can_retry = catalog_.Find(failure_.channel_id) != iptv::Catalog::npos;
     has_failure_ = true;
     std::fprintf(stderr, "[ProsperoTV][player] channel=%s result=%d attempts=%u reason=%s\n",
-                 failure_.channel_id.c_str(), result, attempts, failure_.reason.c_str());
+                 failure_.channel_id.c_str(), result, attempts,
+                 failure_.reason.empty() ? "(none)" : failure_.reason.c_str());
 }
 
 void Model::dismiss_failure()
@@ -1402,8 +1388,7 @@ void Model::use_source(iptv::SourceKind source)
                 is_set_up(source) ? 1 : 0, refresh_running() ? 1 : 0);
     if (refresh_running())
     {
-        notify(Level::warning, tr("An update is running"),
-               tr("Wait for it to finish, then choose the source again."));
+        notify(Level::warning, NoticeCode::update_running_source);
         return;
     }
     if (!is_set_up(source))
@@ -1419,13 +1404,13 @@ void Model::use_source(iptv::SourceKind source)
     }
     if (iptv::SaveActiveSource(path("iptv-active-source-v1.txt"), source) !=
         iptv::SourceStateStatus::ok)
-        notify(Level::warning, tr("The choice could not be saved"),
-               tr("It holds until ProsperoTV is closed."));
+        notify(Level::warning, NoticeCode::choice_not_saved);
     else if (changed)
-        notify(Level::ready, std::string(tr("Now using ")) + source_name(source));
-    set_source_text(std::string(tr("Using ")) + source_name(source),
-                    catalog_loaded_ ? tr("Showing the saved copy while a new one downloads.")
-                                    : tr("Nothing is saved yet. Downloading it now."));
+        notify(Level::ready, NoticeCode::now_using, {},
+               {say(ModelStatus::now_using_source, {}, {source_name(source)})});
+    set_source_text(say(ModelStatus::using_source, {}, {source_name(source)}),
+                    say(catalog_loaded_ ? ModelStatus::saved_while_downloading
+                                        : ModelStatus::nothing_saved_downloading));
     refresh();
 }
 
@@ -1437,14 +1422,12 @@ void Model::edit_source(iptv::SourceKind source)
         return;
     if (refresh_running())
     {
-        notify(Level::warning, tr("An update is running"),
-               tr("Wait for it to finish, then edit the source."));
+        notify(Level::warning, NoticeCode::update_running_edit);
         return;
     }
     if (!keyboard_ready_)
     {
-        notify(Level::warning, tr("The keyboard is not available"),
-               tr("Close ProsperoTV and open it again."));
+        notify(Level::warning, NoticeCode::keyboard_unavailable);
         return;
     }
     editing_source_id_ = static_cast<int>(source) + 1;
@@ -1485,14 +1468,12 @@ void Model::apply_custom_url(const char *url)
 {
     if (refresh_running())
     {
-        notify(Level::warning, tr("The address was not changed"),
-               tr("An update was still running."));
+        notify(Level::warning, NoticeCode::address_not_changed);
         return;
     }
     if (!usb_playlist_path(url) && !iptv::http::IsSupportedPlaylistUrl(url))
     {
-        notify(Level::error, tr("That address cannot be used"),
-               tr("It must start with http:// or https:// and have no spaces."));
+        notify(Level::error, NoticeCode::address_unusable);
         return;
     }
     if (save_source_form(url, nullptr) && editing_source_id_ == 2)
@@ -1602,8 +1583,7 @@ void Model::apply_account_server(const char *server)
     if (server == nullptr || !iptv::NormalizeXtreamServerUrl(server, &normalized))
     {
         account_step_ = AccountStep::none;
-        notify(Level::error, tr("That server address cannot be used"),
-               tr("It must start with http:// or https://."));
+        notify(Level::error, NoticeCode::server_unusable);
         return;
     }
     account_form_.server_url = std::move(normalized);
@@ -1616,7 +1596,7 @@ void Model::apply_account_username(const char *username)
     if (!valid_credential(username))
     {
         account_step_ = AccountStep::none;
-        notify(Level::error, tr("The user name cannot be empty"));
+        notify(Level::error, NoticeCode::user_name_empty);
         return;
     }
     account_form_.username = username;
@@ -1629,14 +1609,13 @@ void Model::apply_account_password(const char *password)
     account_step_ = AccountStep::none;
     if (!valid_credential(password))
     {
-        notify(Level::error, tr("The password cannot be empty"));
+        notify(Level::error, NoticeCode::password_empty);
         return;
     }
     account_form_.password = password;
     if (!iptv::ValidateXtreamCredentials(account_form_))
     {
-        notify(Level::error, tr("The account was not accepted"),
-               tr("Check the server address, the user name and the password."));
+        notify(Level::error, NoticeCode::account_refused);
         return;
     }
     if (save_source_form(account_form_.server_url, &account_form_) && editing_source_id_ == 3)
@@ -1675,10 +1654,10 @@ void Model::refresh()
 
     refresh_before_ = health_[static_cast<unsigned>(active_source_)];
     health_[static_cast<unsigned>(active_source_)] = SourceHealth::refreshing;
-    set_status(tr("Updating"), Level::busy);
+    set_status(ModelStatus::updating, Level::busy);
     say_downloading();
     catalog_failed_ = false;
-    catalog_error_.clear();
+    catalog_error_ = {};
     refresh_wait_told_ = false;
     // Model::admit starts it once every worker let go has left the network and its memory.
     refresh_job_ = std::make_shared<RefreshJob>(this, selected_source_id_);
@@ -1687,9 +1666,8 @@ void Model::refresh()
 }
 void Model::say_downloading()
 {
-    set_source_text(std::string(tr("Downloading ")) + source_name(active_source_),
-                    catalog_loaded_ ? tr("The saved channels stay available meanwhile.")
-                                    : tr("This can take a minute the first time."));
+    set_source_text(say(ModelStatus::downloading_source, {}, {source_name(active_source_)}),
+                    say(catalog_loaded_ ? ModelStatus::saved_meanwhile : ModelStatus::first_time));
 }
 // For a source left or removed before its update began.
 void Model::drop_queued_refresh()
@@ -2134,18 +2112,17 @@ void Model::consume_refresh()
         refresh_again_ = false; // asked while it failed to start: the text below asks again
         health_[static_cast<unsigned>(active_source_)] =
             refresh_before_ == SourceHealth::refreshing ? SourceHealth::error : refresh_before_;
-        set_status(tr("Update failed"), Level::error);
-        set_source_text(tr("The update could not start"), tr("Press Options to try again."));
+        set_status(ModelStatus::update_failed, Level::error);
+        set_source_text(say(ModelStatus::update_not_started), say(ModelStatus::try_again));
         if (!catalog_loaded_)
         {
             health_[static_cast<unsigned>(active_source_)] = SourceHealth::error;
             catalog_failed_ = true;
-            catalog_error_ = tr("The update could not start. Try again.");
+            catalog_error_ = say(ModelStatus::update_not_started_retry);
         }
         else
         {
-            notify(Level::warning, tr("The update could not start"),
-                   tr("Press Options to try again."));
+            notify(Level::warning, NoticeCode::update_not_started);
         }
         put_away(std::move(held));
         return;
@@ -2191,7 +2168,7 @@ void Model::consume_refresh()
         catalog_loaded_ = true;
         playlist_cache_needs_refresh_ = false;
         catalog_failed_ = false;
-        catalog_error_.clear();
+        catalog_error_ = {};
         saved_unix_ = job.saved ? platform::unix_time() : 0;
         {
             const jobs::KnownStall known("consume_refresh reads");
@@ -2205,40 +2182,40 @@ void Model::consume_refresh()
         if (has_failure_)
             failure_.can_retry = catalog_.Find(failure_.channel_id) != iptv::Catalog::npos;
         health_[source] = job.saved ? SourceHealth::ready : SourceHealth::stale;
-        const std::string count = group_digits(counts_.channels) + tr(" channels");
-        set_status(job.saved ? tr("Up to date") : tr("Not saved"),
+        const std::string count = group_digits(counts_.channels);
+        set_status(job.saved ? ModelStatus::up_to_date : ModelStatus::not_saved,
                    job.saved ? Level::ready : Level::warning);
         set_source_text(
-            job.saved ? tr("Up to date") : tr("Downloaded, but not saved"),
-            job.saved ? count + tr(" from ") + source_name(job.kind) + "."
-                      : count + tr(". The console's storage refused the copy, so it lasts until "
-                                   "ProsperoTV is closed."));
-        notify(job.saved ? Level::ready : Level::warning, tr("Channel list updated"), count);
+            say(job.saved ? ModelStatus::up_to_date : ModelStatus::downloaded_not_saved),
+            job.saved ? say(ModelStatus::detail_saved, {count}, {source_name(job.kind)})
+                      : say(ModelStatus::detail_not_saved, {count}));
+        notify(job.saved ? Level::ready : Level::warning, NoticeCode::list_updated, {},
+               {say(ModelStatus::channel_count, {count})});
         if (job.report.catalog_full)
-            notify(Level::warning, tr("This source has more channels than ProsperoTV holds"),
-                   tr("Showing its first ") + group_digits(channel_count()) + ".");
+            notify(Level::warning, NoticeCode::too_many_channels, {},
+                   {say(ModelStatus::showing_first, {group_digits(channel_count())})});
     }
     else
     {
-        const std::string problem =
+        const Line problem =
             job.kind == iptv::SourceKind::Portal && !job.account_message.empty()
-                ? job.account_message
+                ? say(ModelStatus::verbatim, {job.account_message})
                 : fetch_problem(job.network, job.fetched, account, job.account_status,
                                 job.account_message, job.report.skipped);
         if (catalog_loaded_)
         {
             health_[source] = SourceHealth::stale;
-            set_status(tr("Saved copy"), Level::warning);
-            set_source_text(tr("The update failed"), problem + tr(" Showing the ") +
-                                                         group_digits(counts_.channels) +
-                                                         tr(" channels saved on this console."));
-            notify(Level::warning, tr("The channel list could not be updated"), problem);
+            set_status(ModelStatus::saved_copy, Level::warning);
+            set_source_text(say(ModelStatus::update_failed_title),
+                            say(ModelStatus::update_failed_detail, {group_digits(counts_.channels)},
+                                {problem}));
+            notify(Level::warning, NoticeCode::list_not_updated, {}, {problem});
         }
         else
         {
             health_[source] = SourceHealth::error;
-            set_status(tr("No channels"), Level::error);
-            set_source_text(tr("The channel list could not be downloaded"), problem);
+            set_status(ModelStatus::no_channels, Level::error);
+            set_source_text(say(ModelStatus::list_not_downloaded), problem);
             catalog_failed_ = true;
             catalog_error_ = problem;
         }

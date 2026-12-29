@@ -64,7 +64,7 @@ void Model::load_library()
     hide_failed_ = settings.hide_failed;
     if (!library_.open(path("prosperotv-library.sqlite3")))
     {
-        notify(Level::warning, tr("Library settings could not be opened"));
+        notify(Level::warning, NoticeCode::library_unreadable);
         return;
     }
     reload_sources();
@@ -77,7 +77,7 @@ void Model::load_library()
     originals[2].password = xtream_.password;
     for (auto &source : originals)
         if (saved_source(source.id) == nullptr && !library_.save_source(&source))
-            notify(Level::warning, tr("A source could not be imported"));
+            notify(Level::warning, NoticeCode::import_failed);
     // An earlier version kept the third-party list's address in the first slot.
     if (const auto *first = saved_source(1);
         first != nullptr && first->kind == 0 && !first->url.empty())
@@ -190,7 +190,7 @@ bool Model::save_hosts(std::int64_t id, const std::vector<SourceHost> &hosts)
 {
     if (!library_.save_hosts(id, hosts))
     {
-        notify(Level::error, tr("The addresses could not be saved"));
+        notify(Level::error, NoticeCode::addresses_not_saved);
         return false;
     }
     reload_sources();
@@ -221,8 +221,7 @@ bool Model::replace_source_host(std::int64_t id, std::string_view url, std::stri
     std::string normalized;
     if (!iptv::NormalizeXtreamServerUrl(next, &normalized))
     {
-        notify(Level::error, tr("That server address cannot be used"),
-               tr("It must start with http:// or https://."));
+        notify(Level::error, NoticeCode::server_unusable);
         return false;
     }
     const auto at = url.empty() ? live.end() : find_host(live, url);
@@ -231,12 +230,12 @@ bool Model::replace_source_host(std::int64_t id, std::string_view url, std::stri
     for (auto host = live.begin(); host != live.end(); ++host)
         if (host != at && same_address(2, host->url, normalized))
         {
-            notify(Level::warning, tr("This address is already in the list"));
+            notify(Level::warning, NoticeCode::address_listed);
             return false;
         }
     if (at == live.end() && live.size() >= kMaxHosts)
     {
-        notify(Level::warning, tr("A source keeps up to 16 addresses"));
+        notify(Level::warning, NoticeCode::addresses_full);
         return false;
     }
     // A removed copy of the new address gives way; the replaced one stays as a hidden alias.
@@ -293,8 +292,7 @@ bool Model::set_source_host_enabled(std::int64_t id, std::string_view url, bool 
         return false;
     if (!enabled && at->enabled && enabled_hosts(live) == 1)
     {
-        notify(Level::warning, tr("Keep at least one address turned on"),
-               tr("Turn on or add another address first."));
+        notify(Level::warning, NoticeCode::keep_one_address);
         return false;
     }
     at->enabled = enabled;
@@ -315,8 +313,7 @@ bool Model::remove_source_host(std::int64_t id, std::string_view url)
         return false;
     if (at->enabled && enabled_hosts(live) == 1)
     {
-        notify(Level::warning, tr("Keep at least one address turned on"),
-               tr("Turn on or add another address first."));
+        notify(Level::warning, NoticeCode::keep_one_address);
         return false;
     }
     // Kept hidden, newest last, so saved channel addresses on it still move to one in use.
@@ -336,13 +333,12 @@ bool Model::prompt_source_host(std::int64_t id, std::string url)
         return false;
     if (!keyboard_ready_)
     {
-        notify(Level::warning, tr("The keyboard is not available"),
-               tr("Close ProsperoTV and open it again."));
+        notify(Level::warning, NoticeCode::keyboard_unavailable);
         return false;
     }
     if (iptv_ime_busy() || account_step_ != AccountStep::none)
     {
-        notify(Level::warning, tr("Finish the open form first"));
+        notify(Level::warning, NoticeCode::finish_form);
         return false;
     }
     host_edit_source_ = id;
@@ -477,13 +473,12 @@ bool Model::source_change_allowed()
         return false;
     if (refreshing())
     {
-        notify(Level::warning, tr("An update is running"),
-               tr("Wait for it to finish, then edit the source."));
+        notify(Level::warning, NoticeCode::update_running_edit);
         return false;
     }
     if (iptv_ime_busy() || account_step_ != AccountStep::none)
     {
-        notify(Level::warning, tr("Finish the open form first"));
+        notify(Level::warning, NoticeCode::finish_form);
         return false;
     }
     return true;
@@ -495,8 +490,7 @@ bool Model::source_form_allowed()
         return false;
     if (!keyboard_ready_)
     {
-        notify(Level::warning, tr("The keyboard is not available"),
-               tr("Close ProsperoTV and open it again."));
+        notify(Level::warning, NoticeCode::keyboard_unavailable);
         return false;
     }
     return true;
@@ -512,7 +506,7 @@ bool Model::edit_source_http(std::int64_t id)
     if (source->user_agent.size() > IPTV_IME_BUFFER_CHARACTERS ||
         source->referrer.size() > IPTV_IME_BUFFER_CHARACTERS)
     {
-        notify(Level::warning, tr("Edit long HTTP settings from the paired phone"));
+        notify(Level::warning, NoticeCode::long_http_settings);
         return false;
     }
     http_form_ = *source;
@@ -602,7 +596,7 @@ void Model::on_http_extra(const char *text, void *self)
         if (valid)
             model.http_form_.extra_headers = std::move(updated);
         else
-            model.notify(Level::warning, tr("Invalid HTTP header"));
+            model.notify(Level::warning, NoticeCode::invalid_header);
         model.account_prompt_pending_ = true;
         return;
     }
@@ -618,18 +612,15 @@ void Model::warn_account_expiry()
         return;
     const int days = account_expiry_notice(source->account, platform::unix_time());
     if (days)
-        notify(Level::warning,
-               days < 0 ? tr("Account expiry date has passed")
-                        : tr("Account expires within a week"),
-               source->name + ". " + tr("Check the account details in Sources."));
+        notify(Level::warning, days < 0 ? NoticeCode::expiry_passed : NoticeCode::expiry_soon, {},
+               {say(ModelStatus::expiry_detail, {source->name})});
 }
 
 void Model::use_saved_source(std::int64_t id)
 {
     if (refresh_running())
     {
-        notify(Level::warning, tr("An update is running"),
-               tr("Wait for it to finish, then choose a source."));
+        notify(Level::warning, NoticeCode::update_running_choose);
         return;
     }
     const auto *source = saved_source(id);
@@ -643,7 +634,7 @@ void Model::use_saved_source(std::int64_t id)
     }
     if (!library_.select_source(id))
     {
-        notify(Level::error, tr("The source choice could not be saved"));
+        notify(Level::error, NoticeCode::source_choice_not_saved);
         if (!no_source)
             return;
     }
@@ -659,17 +650,18 @@ void Model::use_saved_source(std::int64_t id)
     if (no_source)
     {
         catalog_failed_ = false;
-        catalog_error_.clear();
-        set_status(tr("No source"), Level::ready);
-        set_source_text(tr("No channels yet"), tr("Add a playlist or account on the Sources tab."));
+        catalog_error_ = {};
+        set_status(ModelStatus::no_source, Level::ready);
+        set_source_text(say(ModelStatus::no_channels_yet), say(ModelStatus::add_source));
         return;
     }
-    set_source_text(source->name, catalog_loaded_ ? tr("Showing the saved channel list.")
-                                                  : tr("Downloading the first copy."));
+    set_source_text(
+        say(ModelStatus::verbatim, {source->name}),
+        say(catalog_loaded_ ? ModelStatus::showing_saved_list : ModelStatus::downloading_first));
     if (refresh_needed())
         refresh();
     else
-        set_status(tr("Saved copy"), Level::ready);
+        set_status(ModelStatus::saved_copy, Level::ready);
     warn_account_expiry();
 }
 
@@ -679,8 +671,7 @@ void Model::add_source(iptv::SourceKind kind)
         return;
     if (refreshing())
     {
-        notify(Level::warning, tr("An update is running"),
-               tr("Wait for it to finish, then edit the source."));
+        notify(Level::warning, NoticeCode::update_running_edit);
         return;
     }
     if (kind == iptv::SourceKind::BuiltIn || !keyboard_ready_)
@@ -709,8 +700,7 @@ void Model::edit_saved_source(std::int64_t id)
     const auto *source = saved_source(id);
     if (source != nullptr && refreshing())
     {
-        notify(Level::warning, tr("An update is running"),
-               tr("Wait for it to finish, then edit the source."));
+        notify(Level::warning, NoticeCode::update_running_edit);
         return;
     }
     if (source == nullptr || source->kind == 0 || source->kind > 5 || !keyboard_ready_)
@@ -737,8 +727,7 @@ void Model::on_local_address(const char *text, void *self)
     if (!text || !local_tv_address(text, &model.local_form_.url))
     {
         model.account_step_ = AccountStep::none;
-        model.notify(Level::error, tr("That TV server address cannot be used"),
-                     tr("Enter its HTTP or HTTPS address, including its port when needed."));
+        model.notify(Level::error, NoticeCode::tv_server_unusable);
         return;
     }
     if (model.local_form_.kind == 4)
@@ -788,8 +777,7 @@ void Model::commit_local_form()
     account_step_ = AccountStep::none;
     local_form_.id = editing_source_id_;
     if (!valid_source(local_form_, true))
-        notify(Level::error, tr("The TV server details could not be saved"),
-               tr("Check the address and account details."));
+        notify(Level::error, NoticeCode::tv_server_not_saved);
     else
         (void)commit_source(local_form_);
     local_form_ = {};
@@ -818,15 +806,10 @@ bool Model::commit_source(SavedSource source, bool activate)
     std::int64_t duplicate = 0;
     if (!library_.save_source(&source, 0, &duplicate))
     {
-        std::string body;
+        std::vector<StatusLine<ModelStatus>> body;
         if (const auto *other = duplicate ? saved_source(duplicate) : nullptr)
-        {
-            char text[512];
-            std::snprintf(text, sizeof(text), tr("This account is already saved as %s."),
-                          other->name.c_str());
-            body = text;
-        }
-        notify(Level::error, tr("The source could not be saved"), std::move(body));
+            body.push_back(say(ModelStatus::already_saved, {other->name}));
+        notify(Level::error, NoticeCode::source_not_saved, {}, std::move(body));
         return false;
     }
     reload_sources();
@@ -853,8 +836,7 @@ void Model::on_portal_address(const char *text, void *self)
     if (!portal_endpoint(text, &model.portal_form_.url))
     {
         model.account_step_ = AccountStep::none;
-        model.notify(Level::error, tr("That portal address cannot be used"),
-                     tr("Enter the provider's HTTP or HTTPS portal address."));
+        model.notify(Level::error, NoticeCode::portal_unusable);
         return;
     }
     model.account_step_ = AccountStep::portal_mac;
@@ -869,8 +851,7 @@ void Model::on_portal_mac(const char *text, void *self)
     model.account_step_ = AccountStep::none;
     if (!portal_mac(text, &model.portal_form_.mac))
     {
-        model.notify(Level::error, tr("That MAC code cannot be used"),
-                     tr("Use the six pairs supplied by the provider, such as 00:1A:79:12:34:56."));
+        model.notify(Level::error, NoticeCode::mac_unusable);
         return;
     }
     SavedSource source;
@@ -914,8 +895,7 @@ bool Model::remove_source(std::int64_t id)
         return false;
     if (refresh_running())
     {
-        notify(Level::warning, tr("An update is running"),
-               tr("Wait for it to finish, then choose a source."));
+        notify(Level::warning, NoticeCode::update_running_choose);
         return false;
     }
     const auto *source = saved_source(id);
@@ -1057,7 +1037,7 @@ bool Model::queue_vod(const iptv::ChannelView &item, const std::string &series, 
     }
     if (!library_.remember_vod(selected_source_id_, source_id(active_source_), snapshot, series,
                                static_cast<std::int64_t>(platform::unix_time())))
-        notify(Level::warning, tr("Continue watching could not be saved"), "");
+        notify(Level::warning, NoticeCode::continue_not_saved);
     sleep_timer.wake();
     play_request_ = {};
     play_request_.channel_id = item.id;
@@ -1092,7 +1072,7 @@ bool Model::finish_vod(const PlayRequest &request, std::uint64_t position_us,
     if (!request.on_demand)
         return false;
     if (!save_vod_progress(request.channel_id, completed ? 0 : position_us, duration_us))
-        notify(Level::error, tr("Playback position could not be saved"), "");
+        notify(Level::error, NoticeCode::position_not_saved);
     if (completed && !sleep_timer.sleeping() && home_source_ != 0)
         return next_home_episode(request);
     if (!completed || sleep_timer.sleeping() || request.source_id != source_id(active_source_) ||
@@ -1146,7 +1126,7 @@ bool Model::check_sleep_timer()
         return false;
     play_requested_ = false;
     play_request_ = {};
-    notify(Level::ready, tr("Sleep timer finished"), tr("Choose a channel to watch again."));
+    notify(Level::ready, NoticeCode::sleep_finished);
     return true;
 }
 
@@ -1393,7 +1373,7 @@ bool Model::import_usb_playlist(const std::string &file)
     }();
     if (std::find(available.begin(), available.end(), file) == available.end())
     {
-        notify(Level::error, tr("The USB playlist is no longer available"));
+        notify(Level::error, NoticeCode::usb_playlist_gone);
         return false;
     }
     for (const auto &source : sources_)

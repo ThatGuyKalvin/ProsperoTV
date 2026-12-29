@@ -46,6 +46,7 @@ const Key<VodStatus> kVod[] = {
     {VodStatus::downloading_shows, "Downloading TV shows…"},
     {VodStatus::downloading_films_count, "Downloading films: %s so far"},
     {VodStatus::downloading_shows_count, "Downloading TV shows: %s so far"},
+    // no_account and no_connection now go through tr() but are not translated yet; L3 adds them.
     {VodStatus::no_account, "Set up an Xtream account in Sources."},
     {VodStatus::list_failed, "The provider's on-demand list could not be downloaded."},
     {VodStatus::no_connection, "The on-demand connection could not start."},
@@ -98,6 +99,107 @@ const Key<ModelStatus> kModel[] = {
      "No matches yet. The other saved sources are still being searched."},
     {ModelStatus::search_wait_guide, "No matches yet. The programme guide is still loading."},
     {ModelStatus::search_no_matches, "No matches in the available lists."},
+    {ModelStatus::starting, "Starting"},
+    {ModelStatus::no_source, "No source"},
+    {ModelStatus::saved_copy, "Saved copy"},
+    {ModelStatus::loading, "Loading"},
+    {ModelStatus::updating, "Updating"},
+    {ModelStatus::update_failed, "Update failed"},
+    {ModelStatus::up_to_date, "Up to date"},
+    {ModelStatus::not_saved, "Not saved"},
+    {ModelStatus::no_channels, "No channels"},
+    {ModelStatus::source_playlist, "your playlist"},
+    {ModelStatus::source_xtream, "your Xtream account"},
+    {ModelStatus::source_portal, "your MAC-code portal"},
+    {ModelStatus::source_hdhomerun, "your HDHomeRun tuner"},
+    {ModelStatus::source_tvheadend, "your Tvheadend server"},
+    {ModelStatus::source_none, "no source"},
+    {ModelStatus::no_channels_yet, "No channels yet"},
+    {ModelStatus::add_source, "Add a playlist or account on the Sources tab."},
+    {ModelStatus::showing_saved_copy, "Showing the copy saved on this console"},
+    {ModelStatus::copy_fresh, "It is up to date. Press Options to download it again."},
+    {ModelStatus::copy_stale, "A newer copy is being downloaded in the background."},
+    {ModelStatus::downloading_list, "Downloading the channel list"},
+    {ModelStatus::first_download, "Nothing is saved on this console yet. This happens once."},
+    {ModelStatus::update_not_started_yet, "The update has not started yet"},
+    {ModelStatus::wait_saving, "Waiting for the list to be saved"},
+    {ModelStatus::wait_stopping, "Waiting for the previous download to stop"},
+    {ModelStatus::saved_while_downloading, "Showing the saved copy while a new one downloads."},
+    {ModelStatus::nothing_saved_downloading, "Nothing is saved yet. Downloading it now."},
+    {ModelStatus::saved_meanwhile, "The saved channels stay available meanwhile."},
+    {ModelStatus::first_time, "This can take a minute the first time."},
+    {ModelStatus::update_not_started, "The update could not start"},
+    {ModelStatus::try_again, "Press Options to try again."},
+    {ModelStatus::update_not_started_retry, "The update could not start. Try again."},
+    {ModelStatus::downloaded_not_saved, "Downloaded, but not saved"},
+    {ModelStatus::update_failed_title, "The update failed"},
+    {ModelStatus::list_not_downloaded, "The channel list could not be downloaded"},
+    {ModelStatus::showing_saved_list, "Showing the saved channel list."},
+    {ModelStatus::downloading_first, "Downloading the first copy."},
+    {ModelStatus::problem_network, "The console could not start its network connection."},
+    {ModelStatus::problem_no_playable,
+     "The playlist has no channels that can be played (%u entries skipped)."},
+    {ModelStatus::problem_http, "The server answered with error %d."},
+    {ModelStatus::problem_timeout, "The server took too long to answer."},
+    {ModelStatus::problem_too_large, "The channel list is larger than this app can load."},
+    {ModelStatus::problem_address, "The address is not one this app can open."},
+    {ModelStatus::problem_redirect, "The server sent the app in a circle."},
+    {ModelStatus::problem_stopped, "The download was stopped."},
+    {ModelStatus::problem_unreachable, "The server could not be reached (code %d)."},
+    {ModelStatus::failure_channel, "this channel"},
+    {ModelStatus::failure_offline, "The channel may be offline right now."},
+    {ModelStatus::already_saved, "This account is already saved as %s."},
+};
+
+// Wordings put together from keys, values and inner lines, as the code once added them.
+struct Piece
+{
+    enum Kind : std::uint8_t
+    {
+        end,
+        key,   // translated
+        plain, // as it is
+        arg,   // a value
+        inner, // an inner line, worded
+    } kind = end;
+    const char *text = nullptr;
+    unsigned index = 0;
+};
+constexpr Piece K(const char *text)
+{
+    return {Piece::key, text, 0};
+}
+constexpr Piece P(const char *text)
+{
+    return {Piece::plain, text, 0};
+}
+constexpr Piece A(unsigned index)
+{
+    return {Piece::arg, nullptr, index};
+}
+constexpr Piece I(unsigned index)
+{
+    return {Piece::inner, nullptr, index};
+}
+struct Composite
+{
+    ModelStatus code;
+    Piece pieces[5];
+};
+const Composite kComposite[] = {
+    {ModelStatus::verbatim, {A(0)}},
+    {ModelStatus::using_source, {K("Using "), I(0)}},
+    {ModelStatus::now_using_source, {K("Now using "), I(0)}},
+    {ModelStatus::downloading_source, {K("Downloading "), I(0)}},
+    {ModelStatus::detail_saved, {A(0), K(" channels"), K(" from "), I(0), P(".")}},
+    {ModelStatus::detail_not_saved,
+     {A(0), K(" channels"),
+      K(". The console's storage refused the copy, so it lasts until ProsperoTV is closed.")}},
+    {ModelStatus::update_failed_detail,
+     {I(0), K(" Showing the "), A(0), K(" channels saved on this console.")}},
+    {ModelStatus::channel_count, {A(0), K(" channels")}},
+    {ModelStatus::showing_first, {K("Showing its first "), A(0), P(".")}},
+    {ModelStatus::expiry_detail, {A(0), P(". "), K("Check the account details in Sources.")}},
 };
 
 // Where a notice's body comes from.
@@ -106,6 +208,7 @@ enum class Body : std::uint8_t
     key,     // its own key, or nothing
     arg,     // the first value, as it is
     arg_key, // the first value, translated
+    line,    // the first line, worded, if there is one
 };
 struct NoticeKey
 {
@@ -147,6 +250,76 @@ const NoticeKey kNotice[] = {
     {NoticeCode::recording_drive_missing, "Recording failed", "Connect the selected USB drive"},
     {NoticeCode::recording_started, "Recording started", nullptr, Body::arg},
     {NoticeCode::recording_not_started, "Recording failed", nullptr, Body::arg},
+    {NoticeCode::schedules_not_opened, "Programme schedules could not be opened", nullptr},
+    {NoticeCode::parental_unreadable, "Parental settings could not be read",
+     "Playback is locked until the profile settings are recovered."},
+    {NoticeCode::keyboard_unavailable, "The keyboard is not available",
+     "Close ProsperoTV and open it again."},
+    {NoticeCode::last_channel_not_saved, "The last channel could not be saved", nullptr},
+    {NoticeCode::update_running_source, "An update is running",
+     "Wait for it to finish, then choose the source again."},
+    {NoticeCode::choice_not_saved, "The choice could not be saved",
+     "It holds until ProsperoTV is closed."},
+    {NoticeCode::now_using, nullptr, nullptr}, // the title is the line
+    {NoticeCode::update_running_edit, "An update is running",
+     "Wait for it to finish, then edit the source."},
+    {NoticeCode::address_not_changed, "The address was not changed",
+     "An update was still running."},
+    {NoticeCode::address_unusable, "That address cannot be used",
+     "It must start with http:// or https:// and have no spaces."},
+    {NoticeCode::server_unusable, "That server address cannot be used",
+     "It must start with http:// or https://."},
+    {NoticeCode::user_name_empty, "The user name cannot be empty", nullptr},
+    {NoticeCode::password_empty, "The password cannot be empty", nullptr},
+    {NoticeCode::account_refused, "The account was not accepted",
+     "Check the server address, the user name and the password."},
+    {NoticeCode::update_not_started, "The update could not start", "Press Options to try again."},
+    {NoticeCode::list_updated, "Channel list updated", nullptr, Body::line},
+    {NoticeCode::too_many_channels, "This source has more channels than ProsperoTV holds", nullptr,
+     Body::line},
+    {NoticeCode::list_not_updated, "The channel list could not be updated", nullptr, Body::line},
+    {NoticeCode::library_unreadable, "Library settings could not be opened", nullptr},
+    {NoticeCode::import_failed, "A source could not be imported", nullptr},
+    {NoticeCode::addresses_not_saved, "The addresses could not be saved", nullptr},
+    {NoticeCode::address_listed, "This address is already in the list", nullptr},
+    {NoticeCode::addresses_full, "A source keeps up to 16 addresses", nullptr},
+    {NoticeCode::keep_one_address, "Keep at least one address turned on",
+     "Turn on or add another address first."},
+    {NoticeCode::finish_form, "Finish the open form first", nullptr},
+    {NoticeCode::long_http_settings, "Edit long HTTP settings from the paired phone", nullptr},
+    {NoticeCode::invalid_header, "Invalid HTTP header", nullptr},
+    {NoticeCode::expiry_passed, "Account expiry date has passed", nullptr, Body::line},
+    {NoticeCode::expiry_soon, "Account expires within a week", nullptr, Body::line},
+    {NoticeCode::update_running_choose, "An update is running",
+     "Wait for it to finish, then choose a source."},
+    {NoticeCode::source_choice_not_saved, "The source choice could not be saved", nullptr},
+    {NoticeCode::tv_server_unusable, "That TV server address cannot be used",
+     "Enter its HTTP or HTTPS address, including its port when needed."},
+    {NoticeCode::tv_server_not_saved, "The TV server details could not be saved",
+     "Check the address and account details."},
+    {NoticeCode::source_not_saved, "The source could not be saved", nullptr, Body::line},
+    {NoticeCode::portal_unusable, "That portal address cannot be used",
+     "Enter the provider's HTTP or HTTPS portal address."},
+    {NoticeCode::mac_unusable, "That MAC code cannot be used",
+     "Use the six pairs supplied by the provider, such as 00:1A:79:12:34:56."},
+    {NoticeCode::continue_not_saved, "Continue watching could not be saved", nullptr},
+    {NoticeCode::position_not_saved, "Playback position could not be saved", nullptr},
+    {NoticeCode::sleep_finished, "Sleep timer finished", "Choose a channel to watch again."},
+    {NoticeCode::usb_playlist_gone, "The USB playlist is no longer available", nullptr},
+    {NoticeCode::parental_not_saved, "Parental settings could not be saved", nullptr},
+    {NoticeCode::pin_required, "Parent PIN required",
+     "Unlock parental controls in Settings first."},
+    {NoticeCode::parental_restore, "Parental settings could not be read",
+     "Restore the profile's parental settings from a trusted backup outside the app."},
+    {NoticeCode::pin_attempts, "Too many PIN attempts", "Wait 30 seconds before trying again."},
+    {NoticeCode::parental_locked, "Parental controls locked", nullptr},
+    {NoticeCode::kids_needs_pin, "Parental settings could not be saved",
+     "Set a PIN before enabling kids mode."},
+    {NoticeCode::pin_length, "Use a PIN of 4 to 8 digits", nullptr},
+    {NoticeCode::pin_unlocked, "Parental controls unlocked for this session", nullptr},
+    {NoticeCode::pin_saved, "Parent PIN saved; controls locked", nullptr},
+    {NoticeCode::pin_refused, "PIN not accepted",
+     "Check the PIN and available storage. Five failed attempts require a 30-second wait."},
 };
 
 template <class Code, std::size_t N> const char *find(const Key<Code> (&table)[N], Code code)
@@ -154,6 +327,13 @@ template <class Code, std::size_t N> const char *find(const Key<Code> (&table)[N
     for (const auto &key : table)
         if (key.code == code)
             return key.english;
+    return nullptr;
+}
+const Composite *composite(ModelStatus code)
+{
+    for (const auto &entry : kComposite)
+        if (entry.code == code)
+            return &entry;
     return nullptr;
 }
 const NoticeKey *find(NoticeCode code)
@@ -197,7 +377,40 @@ std::string status_text(VodStatus code, const std::vector<std::string> &args)
 }
 std::string status_text(ModelStatus code, const std::vector<std::string> &args)
 {
-    return said(status_key(code), code, args);
+    return status_text(say(code, args));
+}
+std::string status_text(const StatusLine<ModelStatus> &line)
+{
+    const auto *entry = composite(line.code);
+    if (!entry)
+    {
+        auto text = said(status_key(line.code), line.code, line.args);
+        for (const ModelStatus then : line.then)
+            text += " " + status_text(then);
+        return text;
+    }
+    std::string text;
+    for (const Piece &piece : entry->pieces)
+        switch (piece.kind)
+        {
+        case Piece::end:
+            return text;
+        case Piece::key:
+            text += tr(piece.text);
+            break;
+        case Piece::plain:
+            text += piece.text;
+            break;
+        case Piece::arg:
+            if (piece.index < line.args.size())
+                text += line.args[piece.index];
+            break;
+        case Piece::inner:
+            if (piece.index < line.inner.size())
+                text += status_text(line.inner[piece.index]);
+            break;
+        }
+    return text;
 }
 NoticeText notice_text(const Notice &notice)
 {
@@ -207,10 +420,14 @@ NoticeText notice_text(const Notice &notice)
     if (!key)
         return {};
     const std::string arg = notice.args.empty() ? std::string{} : notice.args.front();
-    return {tr(key->title), key->from == Body::arg       ? arg
-                            : key->from == Body::arg_key ? std::string(tr(arg.c_str()))
-                            : key->body                  ? std::string(tr(key->body))
-                                                         : std::string{}};
+    const std::string line =
+        notice.lines.empty() ? std::string{} : status_text(notice.lines.front());
+    return {key->title ? std::string(tr(key->title)) : line,
+            key->from == Body::arg       ? arg
+            : key->from == Body::arg_key ? std::string(tr(arg.c_str()))
+            : key->from == Body::line    ? line
+            : key->body                  ? std::string(tr(key->body))
+                                         : std::string{}};
 }
 
 const char *status_key(VodStatus code)
@@ -221,10 +438,13 @@ const char *status_key(ModelStatus code)
 {
     return find(kModel, code);
 }
-const char *notice_key(NoticeCode code, bool body)
+bool status_worded(ModelStatus code)
 {
-    const auto *key = find(code);
-    return !key ? nullptr : body ? key->body : key->title;
+    return status_key(code) || composite(code);
+}
+bool notice_worded(NoticeCode code)
+{
+    return find(code) != nullptr;
 }
 std::vector<const char *> status_keys()
 {
@@ -233,6 +453,10 @@ std::vector<const char *> status_keys()
         keys.push_back(key.english);
     for (const auto &key : kModel)
         keys.push_back(key.english);
+    for (const auto &entry : kComposite)
+        for (const Piece &piece : entry.pieces)
+            if (piece.kind == Piece::key)
+                keys.push_back(piece.text);
     for (const auto &key : kNotice)
         for (const char *english : {key.title, key.body})
             if (english)
@@ -287,6 +511,46 @@ std::string Model::programme_notice() const
         return {};
     const auto text = notice_text(*programme_notice_);
     return text.title + ": " + text.body;
+}
+std::string Model::status() const
+{
+    return status_text(status_);
+}
+std::string Model::source_title() const
+{
+    return status_text(source_title_);
+}
+std::string Model::source_detail() const
+{
+    return status_text(source_detail_);
+}
+std::string Model::catalog_error() const
+{
+    return status_text(catalog_error_);
+}
+// Worded as they are taken, for readers of title and body; App words them by code.
+std::vector<Notice> Model::take_notices()
+{
+    auto notices = std::exchange(notices_, {});
+    for (auto &notice : notices)
+        if (notice.code != NoticeCode::text)
+        {
+            auto text = notice_text(notice);
+            notice.title = std::move(text.title);
+            notice.body = std::move(text.body);
+        }
+    return notices;
+}
+const PlaybackFailure *Model::failure() const
+{
+    if (!has_failure_)
+        return nullptr;
+    failure_shown_ = failure_;
+    if (failure_shown_.channel_name.empty())
+        failure_shown_.channel_name = status_text(ModelStatus::failure_channel);
+    if (failure_shown_.reason.empty())
+        failure_shown_.reason = status_text(ModelStatus::failure_offline);
+    return &failure_shown_;
 }
 std::string Model::take_programme_notice()
 {

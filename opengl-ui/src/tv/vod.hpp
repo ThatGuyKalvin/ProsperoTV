@@ -248,7 +248,8 @@ class VodLibrary
     }
     // What to say now. Progress is in the text alone: it never changes revision().
     StatusLine<VodStatus> status_line() const;
-    std::string status() const; // status_text.cpp
+    // worded in status_text.cpp; moves to the presenter in L3
+    std::string status() const;
     void set_wait(VodWait wait)
     {
         wait_ = wait;
