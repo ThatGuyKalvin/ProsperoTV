@@ -14,6 +14,7 @@ import re
 import shutil
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -23,6 +24,176 @@ TITLE_ID = json.loads((ROOT / "sce_sys/param.json").read_text(encoding="utf-8"))
 
 
 class ToolTests(unittest.TestCase):
+    LAYERS = """scan tv
+include-path .
+layers ui model store
+ui -> model store
+model -> store
+"""
+
+    def run_layers(self, files, config):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            for name, text in files.items():
+                (tree / name).parent.mkdir(parents=True, exist_ok=True)
+                (tree / name).write_text(text, encoding="utf-8")
+            (tree / "layers.txt").write_text(config, encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, str(ROOT / "opengl-ui/tools/check-layers.py"),
+                 "--root", directory, "--config", str(tree / "layers.txt")],
+                capture_output=True, text=True, timeout=30)
+
+    def check_layers(self, files, extra=""):
+        stems = dict.fromkeys(Path(n).stem for n in files)
+        modules = "".join(f"{stem} {stem.split('_')[0]}\n" for stem in stems)
+        return self.run_layers({f"tv/{n}": t for n, t in files.items()}, self.LAYERS + modules + extra)
+
+    # Module names start with their layer: store_a.hpp is in store.
+    def test_new_violation_fails(self):
+        result = self.check_layers({"store_a.hpp": '#include "tv/ui_a.hpp"\n', "ui_a.hpp": "", "model_a.hpp": ""})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("store_a.hpp -> ui_a.hpp not allowed: store_a.hpp:1 (store -> ui)", result.stderr)
+
+    def test_allowed_edge_passes(self):
+        files = {"ui_a.cpp": '#include "tv/model_a.hpp"\n#include <vector>\n#include "kit/x.hpp"\n',
+                 "model_a.hpp": '#include "store_a.hpp"\n', "store_a.hpp": "",
+                 "store_b.hpp": '#include "tv/ui_a.cpp"\n'}
+        result = self.check_layers(files, "allow store_b.hpp -> ui_a.cpp x1  # test\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Layers passed", result.stdout)
+
+    def test_count_must_shrink(self):
+        files = {"store_a.hpp": "", "model_a.cpp": "",
+                 "store_b.cpp": '#include "tv/model_a.cpp"\n'}
+        result = self.check_layers(files, "allow store_b.cpp -> model_a.cpp x2  # test\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("x2, the tree has x1; lower the count to x1", result.stderr)
+        files["store_b.cpp"] *= 3
+        result = self.check_layers(files, "allow store_b.cpp -> model_a.cpp x2  # test\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("store_b.cpp -> model_a.cpp x3, allowed x2", result.stderr)
+
+    def test_stale_allowance_fails(self):
+        files = {"store_a.hpp": "", "model_a.hpp": ""}
+        result = self.check_layers(files, "allow store_a.hpp -> model_a.hpp x1  # gone\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the tree has x0; lower the count: remove the line", result.stderr)
+        result = self.check_layers({"model_a.hpp": '#include "tv/store_a.hpp"\n', "store_a.hpp": ""},
+                                   "allow model_a.hpp -> store_a.hpp x1  # now allowed\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("lower the count", result.stderr)
+
+    def test_new_cycle_fails(self):
+        files = {"store_a.hpp": "", "store_a.cpp": '#include "tv/store_b.hpp"\n',
+                 "store_b.hpp": '#include "tv/store_a.hpp"\n', "store_c.hpp": '#include "tv/store_b.hpp"\n'}
+        result = self.check_layers(files)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("new cycle between store_a store_b: store_a.cpp:1 -> store_b.hpp; "
+                      "store_b.hpp:1 -> store_a.hpp", result.stderr)
+        result = self.check_layers(files, "cycle-allowed store_a store_b store_c  # wrong members\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("new cycle between store_a store_b:", result.stderr)
+        self.assertIn("is no longer a cycle as listed", result.stderr)
+
+    def test_allowed_cycle_passes(self):
+        files = {"store_a.cpp": '#include "tv/store_b.cpp"\n', "store_b.cpp": '#include "tv/store_a.cpp"\n'}
+        result = self.check_layers(files, "cycle-allowed store_b store_a  # kept\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.check_layers(files, "cycle-allowed store_b store_a\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("needs a '# reason'", result.stderr)
+
+    def test_forbidden_symbol_fails(self):
+        source = ('// tr( in a comment\nconst char *s = "tr(";\nint x = str(1);\n'
+                  'auto t = tr("Saved");\nvoid f() { iptv_ime_open(); }\nauto u = tr ("A") + tr\n("B") + str (2);\n')
+        forbid = "forbid tr( store\nforbid iptv_ime_ store\n"
+        result = self.check_layers({"store_a.cpp": source, "model_a.cpp": source}, forbid)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("store_a.cpp -> tr( not allowed: store_a.cpp:4 ('tr(' in store); "
+                      "store_a.cpp:6 ('tr(' in store); store_a.cpp:6 ('tr(' in store)", result.stderr)
+        self.assertIn("store_a.cpp -> iptv_ime_ not allowed: store_a.cpp:5", result.stderr)
+        self.assertNotIn("model_a.cpp", result.stderr)
+        result = self.check_layers({"store_a.cpp": source},
+                                   forbid + "allow store_a.cpp -> tr( x3  # 2d\nallow store_a.cpp -> iptv_ime_ x1  # 2d\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_three_module_cycle_and_sibling_include(self):
+        files = {"store_a.hpp": '#include "store_b.hpp"\n', "store_b.hpp": '#include "store_c.cpp"\n',
+                 "store_c.cpp": '#include "tv/store_a.hpp"\n'}
+        result = self.check_layers(files)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("new cycle between store_a store_b store_c: store_a.hpp:1 -> store_b.hpp; "
+                      "store_b.hpp:1 -> store_c.cpp; store_c.cpp:1 -> store_a.hpp", result.stderr)
+        result = self.check_layers(files, "cycle-allowed store_a store_b  # too few\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("new cycle between store_a store_b store_c", result.stderr)
+        self.assertEqual(self.check_layers(files, "cycle-allowed store_c store_a store_b  # all\n").returncode, 0)
+
+    def test_angle_include_skips_its_own_folder(self):
+        quoted = self.check_layers({"store_a.hpp": '#include "ui_a.hpp"\n', "ui_a.hpp": ""})
+        self.assertIn("store_a.hpp -> ui_a.hpp not allowed: store_a.hpp:1", quoted.stderr)
+        self.assertEqual(self.check_layers({"store_a.hpp": "#include <ui_a.hpp>\n", "ui_a.hpp": ""}).returncode, 0)
+
+    def test_module_without_layer_fails(self):
+        result = self.run_layers({"tv/a.hpp": "", "tv/b.hpp": ""}, self.LAYERS + "a store\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("b.hpp: module 'b' has no layer", result.stderr)
+
+    def test_two_files_with_one_name_fail(self):
+        result = self.run_layers({"a/x.hpp": "", "b/x.hpp": ""}, "scan a\nscan b\nlayers store\nx store\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("two scanned files are both named x.hpp", result.stderr)
+
+    def test_unknown_layer_fails(self):
+        result = self.run_layers({"tv/a.hpp": ""}, self.LAYERS + "a stor\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("layer 'stor' is not in the layers line", result.stderr)
+
+    def test_exact_module_beats_glob(self):
+        files = {"tv/store_a.hpp": '#include "ui_a.hpp"\n', "tv/ui_a.hpp": ""}
+        for modules in ("store_* ui\nstore_a store\nui_* ui\n", "store_a store\nstore_* ui\nui_* ui\n"):
+            result = self.run_layers(files, self.LAYERS + modules)
+            self.assertEqual(result.returncode, 1, modules)
+            self.assertIn("(store -> ui)", result.stderr)
+
+    def test_ambiguous_include_fails(self):
+        config = "scan a\nscan b b/\ninclude-path a\ninclude-path b\nlayers store ui\nx store\ny store\nb/x ui\n"
+        result = self.run_layers({"a/x.hpp": "", "a/y.hpp": '#include "x.hpp"\n', "b/x.hpp": ""}, config)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("a/y.hpp:1: 'x.hpp' could be any of a/x.hpp, b/x.hpp", result.stderr)
+        config = config.replace("include-path a\n", "")
+        result = self.run_layers({"a/x.hpp": "", "a/y.hpp": "#include <x.hpp>\n", "b/x.hpp": ""}, config)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("y.hpp -> b/x.hpp not allowed", result.stderr)
+
+    def test_one_module_name_from_two_roots_fails(self):
+        config = "scan tv\nscan include\nscan src\nlayers store\n* store\n"
+        result = self.run_layers({"tv/iptv_foo.hpp": "", "include/iptv_foo.h": ""}, config)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("module 'iptv_foo' is made of files from different roots", result.stderr)
+        pair = {"include/iptv_foo.h": "", "src/iptv_foo.cpp": "", "tv/a.hpp": "", "tv/a.cpp": ""}
+        self.assertEqual(self.run_layers(pair, config).returncode, 2)
+        self.assertEqual(self.run_layers(pair, config + "pair include src\n").returncode, 0)
+        del pair["src/iptv_foo.cpp"]
+        pair["src/iptv_foo.hpp"] = ""
+        result = self.run_layers(pair, config + "pair include src\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("module 'iptv_foo' is made of files from different roots", result.stderr)
+
+    def test_listed_twice_fails(self):
+        files = {"store_a.cpp": '#include "tv/store_b.cpp"\n', "store_b.cpp": '#include "tv/store_a.cpp"\n'}
+        result = self.check_layers(files, "cycle-allowed store_a store_b  # one\ncycle-allowed store_b store_a  # two\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cycle-allowed store_a store_b is listed twice", result.stderr)
+        result = self.check_layers({"store_a.hpp": ""}, "store_a ui\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("module 'store_a' is listed twice", result.stderr)
+
+    def test_repository_layers_pass(self):
+        result = subprocess.run([sys.executable, str(ROOT / "opengl-ui/tools/check-layers.py")],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_direct_stop_during_drain_does_not_reopen(self):
         # Execute the production EOF/reconnect branch with a deterministic drain
         # that receives Stop, without requiring the console networking backend.
