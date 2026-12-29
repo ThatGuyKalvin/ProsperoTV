@@ -40,7 +40,7 @@ std::string Model::programme_url(const iptv::ChannelView &channel, const Program
 
 std::string Model::guide_path() const
 {
-    return cache_path(active_source_) + ".guide.sqlite3";
+    return paths().guide;
 }
 std::uint64_t Model::guide_source_id() const
 {

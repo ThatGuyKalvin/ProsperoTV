@@ -183,30 +183,49 @@ std::string Model::path(const char *name) const
     return data_dir_ + "/" + name;
 }
 
-std::string Model::source_cache_path(std::int64_t id) const
+SourcePaths SourcePaths::of(const std::string &cache_dir, std::int64_t row, iptv::SourceKind kind)
 {
-    return cache_dir_ + "/prosperotv-source-" + std::to_string(id) + ".sqlite3";
+    const auto numbered = "/prosperotv-source-" + std::to_string(row) + ".sqlite3";
+    const char *name = "/prosperotv-catalog.sqlite3";
+    if (row > 3)
+        name = numbered.c_str();
+    else
+        switch (kind)
+        {
+        case iptv::SourceKind::Custom:
+            name = "/prosperotv-custom-catalog.sqlite3";
+            break;
+        case iptv::SourceKind::Xtream:
+            name = "/prosperotv-xtream-catalog.sqlite3";
+            break;
+        case iptv::SourceKind::Portal:
+            name = "/prosperotv-source-4.sqlite3";
+            break;
+        case iptv::SourceKind::HDHomeRun:
+        case iptv::SourceKind::Tvheadend:
+            name = numbered.c_str();
+            break;
+        case iptv::SourceKind::BuiltIn:
+            break;
+        }
+    SourcePaths paths;
+    paths.catalog = cache_dir + name;
+    paths.guide = paths.catalog + ".guide.sqlite3";
+    paths.checks = paths.catalog + ".checks.sqlite3";
+    return paths;
+}
+std::string SourcePaths::vod(VodKind kind, std::string_view series) const
+{
+    return vod_cache_file(catalog, kind, series);
+}
+std::string SourcePaths::prefix() const
+{
+    return catalog + ".";
 }
 
-std::string Model::cache_path(iptv::SourceKind source) const
+SourcePaths Model::paths() const
 {
-    if (selected_source_id_ > 3)
-        return source_cache_path(selected_source_id_);
-    switch (source)
-    {
-    case iptv::SourceKind::Custom:
-        return cache_dir_ + "/prosperotv-custom-catalog.sqlite3";
-    case iptv::SourceKind::Xtream:
-        return cache_dir_ + "/prosperotv-xtream-catalog.sqlite3";
-    case iptv::SourceKind::Portal:
-        return cache_dir_ + "/prosperotv-source-4.sqlite3";
-    case iptv::SourceKind::HDHomeRun:
-    case iptv::SourceKind::Tvheadend:
-        return source_cache_path(selected_source_id_);
-    case iptv::SourceKind::BuiltIn:
-        break;
-    }
-    return cache_dir_ + "/prosperotv-catalog.sqlite3";
+    return SourcePaths::of(cache_dir_, selected_source_id_, active_source_);
 }
 
 std::uint64_t Model::source_id(iptv::SourceKind source) const
@@ -343,7 +362,7 @@ bool Model::open()
         load_library();
         load_cache();
     }
-    else if (catalog_loaded_ && saved_after_close_ != cache_path(active_source_))
+    else if (catalog_loaded_ && saved_after_close_ != paths().catalog)
     {
         // The catalog is still in memory: only what the last channel changed
         // is read again.
@@ -704,7 +723,7 @@ void Model::load_cache()
     const iptv::StoreStatus status = [&]
     {
         const jobs::DiskScope disk(jobs::Disk::bulk, "LoadCatalog");
-        return iptv::LoadCatalog(cache_path(active_source_), &cached, {}, &report);
+        return iptv::LoadCatalog(paths().catalog, &cached, {}, &report);
     }();
     catalog_loaded_ = status == iptv::StoreStatus::ok && report.catalog_version >= 5 &&
                       cached.source_id == wanted && !cached.empty() &&
@@ -1650,7 +1669,7 @@ void Model::refresh()
     refresh_wait_told_ = false;
     // Model::admit starts it once every worker let go has left the network and its memory.
     refresh_job_ = std::make_shared<RefreshJob>(this, selected_source_id_);
-    jobs_.submit(refresh_job_, {cache_path(active_source_)});
+    jobs_.submit(refresh_job_, {paths().catalog});
     jobs_.admit_now(refresh_job_); // as start_refresh did: at once when nothing is in the way
 }
 void Model::say_downloading()
@@ -1686,7 +1705,7 @@ void Model::prepare_refresh(RefreshJob &job)
     job.http =
         saved_source(selected_source_id_) ? *saved_source(selected_source_id_) : SavedSource{};
     job.url = custom ? custom_url_ : std::string();
-    job.cache_path = cache_path(active_source_);
+    job.cache_path = paths().catalog;
     job.source_id = source_id(active_source_);
     job.account = account ? xtream_ : iptv::XtreamCredentials{};
     job.portal = active_source_ == iptv::SourceKind::Portal ? portal_ : PortalCredentials{};

@@ -16,6 +16,9 @@
 #include <iterator>
 #include <memory>
 #include <algorithm>
+#include <array>
+#include <fstream>
+#include <string>
 
 namespace
 {
@@ -648,6 +651,164 @@ TEST_F(SourceIdTest, ALegacyProfileKeepsTheSameIdsInTheInterface)
         EXPECT_EQ(model.category_rule("Locked"), 1);
         model.close();
     }
+    host::reset();
+}
+
+// Every name a build before SourcePaths saved, as fa44ad4's cache_path and vod_cache_file wrote
+// them: no file is renamed.
+TEST(SourcePaths, ReproducesEveryNameSavedToday)
+{
+    using K = iptv::SourceKind;
+    const struct
+    {
+        std::int64_t row;
+        K kind;
+        const char *catalog;
+    } catalogs[] = {
+        {1, K::BuiltIn, "prosperotv-catalog.sqlite3"},
+        {1, K::Custom, "prosperotv-custom-catalog.sqlite3"},
+        {1, K::Xtream, "prosperotv-xtream-catalog.sqlite3"},
+        {1, K::Portal, "prosperotv-source-4.sqlite3"},
+        {1, K::HDHomeRun, "prosperotv-source-1.sqlite3"},
+        {1, K::Tvheadend, "prosperotv-source-1.sqlite3"},
+        {2, K::BuiltIn, "prosperotv-catalog.sqlite3"},
+        {2, K::Custom, "prosperotv-custom-catalog.sqlite3"},
+        {2, K::Xtream, "prosperotv-xtream-catalog.sqlite3"},
+        {2, K::Portal, "prosperotv-source-4.sqlite3"},
+        {2, K::HDHomeRun, "prosperotv-source-2.sqlite3"},
+        {2, K::Tvheadend, "prosperotv-source-2.sqlite3"},
+        {3, K::BuiltIn, "prosperotv-catalog.sqlite3"},
+        {3, K::Custom, "prosperotv-custom-catalog.sqlite3"},
+        {3, K::Xtream, "prosperotv-xtream-catalog.sqlite3"},
+        {3, K::Portal, "prosperotv-source-4.sqlite3"},
+        {3, K::HDHomeRun, "prosperotv-source-3.sqlite3"},
+        {3, K::Tvheadend, "prosperotv-source-3.sqlite3"},
+        {4, K::BuiltIn, "prosperotv-source-4.sqlite3"},
+        {4, K::Custom, "prosperotv-source-4.sqlite3"},
+        {4, K::Xtream, "prosperotv-source-4.sqlite3"},
+        {4, K::Portal, "prosperotv-source-4.sqlite3"},
+        {4, K::HDHomeRun, "prosperotv-source-4.sqlite3"},
+        {4, K::Tvheadend, "prosperotv-source-4.sqlite3"},
+        {5, K::BuiltIn, "prosperotv-source-5.sqlite3"},
+        {5, K::Custom, "prosperotv-source-5.sqlite3"},
+        {5, K::Xtream, "prosperotv-source-5.sqlite3"},
+        {5, K::Portal, "prosperotv-source-5.sqlite3"},
+        {5, K::HDHomeRun, "prosperotv-source-5.sqlite3"},
+        {5, K::Tvheadend, "prosperotv-source-5.sqlite3"},
+        {6, K::BuiltIn, "prosperotv-source-6.sqlite3"},
+        {6, K::Custom, "prosperotv-source-6.sqlite3"},
+        {6, K::Xtream, "prosperotv-source-6.sqlite3"},
+        {6, K::Portal, "prosperotv-source-6.sqlite3"},
+        {6, K::HDHomeRun, "prosperotv-source-6.sqlite3"},
+        {6, K::Tvheadend, "prosperotv-source-6.sqlite3"},
+    };
+    for (const auto &[row, kind, catalog] : catalogs)
+        EXPECT_EQ(ptv::SourcePaths::of("/cache", row, kind).catalog,
+                  std::string("/cache/") + catalog)
+            << row << " " << static_cast<int>(kind);
+    // Each row with its own kind: the guide, checks, films, shows, one show's episodes ("Show").
+    const struct
+    {
+        std::int64_t row;
+        K kind;
+        std::array<const char *, 7> names;
+    } files[] = {
+        {1,
+         K::BuiltIn,
+         {"prosperotv-catalog.sqlite3", "prosperotv-catalog.sqlite3.guide.sqlite3",
+          "prosperotv-catalog.sqlite3.checks.sqlite3",
+          "prosperotv-catalog.sqlite3.vod-0-4851801424089908099.sqlite3",
+          "prosperotv-catalog.sqlite3.vod-1-4851801424089908099.sqlite3",
+          "prosperotv-catalog.sqlite3.vod-1-4851929449835066742.sqlite3",
+          "prosperotv-catalog.sqlite3."}},
+        {2,
+         K::Custom,
+         {"prosperotv-custom-catalog.sqlite3", "prosperotv-custom-catalog.sqlite3.guide.sqlite3",
+          "prosperotv-custom-catalog.sqlite3.checks.sqlite3",
+          "prosperotv-custom-catalog.sqlite3.vod-0-4851801424089908099.sqlite3",
+          "prosperotv-custom-catalog.sqlite3.vod-1-4851801424089908099.sqlite3",
+          "prosperotv-custom-catalog.sqlite3.vod-1-4851929449835066742.sqlite3",
+          "prosperotv-custom-catalog.sqlite3."}},
+        {3,
+         K::Xtream,
+         {"prosperotv-xtream-catalog.sqlite3", "prosperotv-xtream-catalog.sqlite3.guide.sqlite3",
+          "prosperotv-xtream-catalog.sqlite3.checks.sqlite3",
+          "prosperotv-xtream-catalog.sqlite3.vod-0-4851801424089908099.sqlite3",
+          "prosperotv-xtream-catalog.sqlite3.vod-1-4851801424089908099.sqlite3",
+          "prosperotv-xtream-catalog.sqlite3.vod-1-4851929449835066742.sqlite3",
+          "prosperotv-xtream-catalog.sqlite3."}},
+        {4,
+         K::Portal,
+         {"prosperotv-source-4.sqlite3", "prosperotv-source-4.sqlite3.guide.sqlite3",
+          "prosperotv-source-4.sqlite3.checks.sqlite3",
+          "prosperotv-source-4.sqlite3.vod-0-4851801424089908099.sqlite3",
+          "prosperotv-source-4.sqlite3.vod-1-4851801424089908099.sqlite3",
+          "prosperotv-source-4.sqlite3.vod-1-4851929449835066742.sqlite3",
+          "prosperotv-source-4.sqlite3."}},
+        {5,
+         K::HDHomeRun,
+         {"prosperotv-source-5.sqlite3", "prosperotv-source-5.sqlite3.guide.sqlite3",
+          "prosperotv-source-5.sqlite3.checks.sqlite3",
+          "prosperotv-source-5.sqlite3.vod-0-4851801424089908099.sqlite3",
+          "prosperotv-source-5.sqlite3.vod-1-4851801424089908099.sqlite3",
+          "prosperotv-source-5.sqlite3.vod-1-4851929449835066742.sqlite3",
+          "prosperotv-source-5.sqlite3."}},
+        {6,
+         K::Tvheadend,
+         {"prosperotv-source-6.sqlite3", "prosperotv-source-6.sqlite3.guide.sqlite3",
+          "prosperotv-source-6.sqlite3.checks.sqlite3",
+          "prosperotv-source-6.sqlite3.vod-0-4851801424089908099.sqlite3",
+          "prosperotv-source-6.sqlite3.vod-1-4851801424089908099.sqlite3",
+          "prosperotv-source-6.sqlite3.vod-1-4851929449835066742.sqlite3",
+          "prosperotv-source-6.sqlite3."}},
+    };
+    for (const auto &[row, kind, names] : files)
+    {
+        const auto paths = ptv::SourcePaths::of("/cache", row, kind);
+        const std::array<std::string, 7> made = {paths.catalog,
+                                                 paths.guide,
+                                                 paths.checks,
+                                                 paths.vod(ptv::VodKind::movies, {}),
+                                                 paths.vod(ptv::VodKind::series, {}),
+                                                 paths.vod(ptv::VodKind::series, "Show"),
+                                                 paths.prefix()};
+        for (std::size_t i = 0; i < made.size(); ++i)
+            EXPECT_EQ(made[i], std::string("/cache/") + names[i]) << row << " " << i;
+    }
+}
+
+TEST(SourcePaths, PrefixNeverMatchesANeighbour)
+{
+    using K = iptv::SourceKind;
+    const auto one = ptv::SourcePaths::of("/cache", 1, K::HDHomeRun);
+    const auto twelve = ptv::SourcePaths::of("/cache", 12, K::HDHomeRun);
+    EXPECT_EQ(one.prefix(), "/cache/prosperotv-source-1.sqlite3.");
+    for (const auto &name : {twelve.catalog, twelve.guide, twelve.checks,
+                             twelve.vod(ptv::VodKind::movies, {}), twelve.prefix()})
+        EXPECT_FALSE(name.starts_with(one.prefix())) << name;
+    for (const auto &name : {one.guide, one.checks, one.vod(ptv::VodKind::series, "Show")})
+        EXPECT_TRUE(name.starts_with(one.prefix())) << name;
+    EXPECT_FALSE(one.catalog.starts_with(twelve.prefix()));
+}
+
+// Before SourcePaths, remove_source named row 1's files as the Xtream slot's. Row 1 is never
+// removed, so no file was ever lost that way; SourcePaths names it as the refresh does.
+TEST_F(SourceIdTest, RowOneIsNeverRemovedSoItsOldXtreamNameNeverMattered)
+{
+    host::reset();
+    host::set_network(false, "");
+    EXPECT_EQ(ptv::SourcePaths::of(directory, 1, iptv::SourceKind::BuiltIn).catalog,
+              directory + "/prosperotv-catalog.sqlite3");
+    for (const char *file : {"prosperotv-catalog.sqlite3", "prosperotv-xtream-catalog.sqlite3"})
+        std::ofstream(directory + "/" + file) << "cache";
+    {
+        ptv::Model model(directory);
+        ASSERT_TRUE(model.open());
+        EXPECT_FALSE(model.remove_source(1));
+        model.close();
+    }
+    EXPECT_TRUE(std::filesystem::exists(directory + "/prosperotv-catalog.sqlite3"));
+    EXPECT_TRUE(std::filesystem::exists(directory + "/prosperotv-xtream-catalog.sqlite3"));
     host::reset();
 }
 } // namespace

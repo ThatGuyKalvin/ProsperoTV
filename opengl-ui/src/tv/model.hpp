@@ -34,6 +34,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ptv
@@ -127,6 +128,17 @@ struct ViewState
     std::string vod_category, vod_series, vod_series_name, vod_series_cover, vod_query;
     std::string vod_series_group;
     bool vod_series_adult = false;
+};
+
+// Every file saved for one source, named as today's builds name them. A row's kind is fixed, so
+// rows 1-3 are named by kind and the rest by row.
+struct SourcePaths
+{
+    static SourcePaths of(const std::string &cache_dir, std::int64_t row, iptv::SourceKind kind);
+    std::string catalog, guide, checks;
+    std::string vod(VodKind kind, std::string_view series) const;
+    // Starts every name saved beside the catalog, and no other source's.
+    std::string prefix() const;
 };
 
 class Model final : private jobs::Policy
@@ -783,9 +795,8 @@ class Model final : private jobs::Policy
     };
 
     std::string path(const char *name) const;
-    std::string cache_path(iptv::SourceKind source) const;
-    std::string source_cache_path(std::int64_t id) const;
-    void remove_cache_files(const std::string &cache) const;
+    SourcePaths paths() const; // the selected source's
+    void remove_cache_files(const SourcePaths &paths) const;
     std::uint64_t source_id(iptv::SourceKind source) const;
     void load_cache();
     void adopt_catalog(bool inspect);
@@ -943,7 +954,7 @@ class Model final : private jobs::Policy
         int guide_shift = 0;
         std::string name;
         std::uint64_t fingerprint = 0, guide_fingerprint = 0;
-        std::string cache;
+        SourcePaths paths;
         std::unordered_set<std::string> hidden, hidden_channels;
         std::map<std::string, int> rules;
         std::map<std::string, std::string, std::less<>> names;
