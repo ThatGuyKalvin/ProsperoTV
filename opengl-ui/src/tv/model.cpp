@@ -703,8 +703,8 @@ void Model::load_cache()
     catalog_loaded_ = status == iptv::StoreStatus::ok && report.catalog_version >= 5 &&
                       cached.source_id == wanted && !cached.empty() &&
                       active_source_ != iptv::SourceKind::BuiltIn;
-    playlist_cache_needs_refresh_ =
-        catalog_loaded_ && active_source_ == iptv::SourceKind::Custom && report.catalog_version < 6;
+    playlist_cache_needs_refresh_ = catalog_loaded_ && active_source_ == iptv::SourceKind::Custom &&
+                                    (report.catalog_version < 6 || report.requires_playlist_reload);
     catalog_ = catalog_loaded_ ? std::move(cached) : iptv::Catalog{};
     saved_unix_ = catalog_loaded_ ? report.saved_unix : 0;
     if (catalog_loaded_)
@@ -1164,9 +1164,7 @@ std::optional<PlayRequest> Model::probe_request(std::string_view channel_id) con
     for (const auto url : channel.alternate_urls)
         if (!url.empty())
             request.urls.emplace_back(url);
-    request.user_agent = channel.http_user_agent;
-    request.referrer = channel.http_referrer;
-    apply_source_http(request);
+    apply_source_http(request, channel);
     if (active_source_ == iptv::SourceKind::Tvheadend)
     {
         request.authorization = local_tv_authorization(local_source_);
@@ -1223,9 +1221,7 @@ bool Model::play(unsigned catalog_index)
     for (const std::string_view alternate : channel.alternate_urls)
         if (!alternate.empty())
             play_request_.urls.emplace_back(alternate);
-    play_request_.user_agent = channel.http_user_agent;
-    play_request_.referrer = channel.http_referrer;
-    apply_source_http(play_request_);
+    apply_source_http(play_request_, channel);
     if (active_source_ == iptv::SourceKind::Tvheadend)
     {
         play_request_.authorization = local_tv_authorization(local_source_);

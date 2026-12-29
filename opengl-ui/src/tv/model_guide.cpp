@@ -295,9 +295,7 @@ bool Model::play_programme(unsigned index, const Programme &programme)
     play_request_.channel_name = std::string(channel.name) + " - " + programme.title;
     play_request_.source_id = channel.source_id;
     play_request_.urls = {url};
-    play_request_.user_agent = channel.http_user_agent;
-    play_request_.referrer = channel.http_referrer;
-    apply_source_http(play_request_);
+    apply_source_http(play_request_, channel);
     if (active_source_ == iptv::SourceKind::Tvheadend)
     {
         play_request_.authorization = local_tv_authorization(local_source_);

@@ -1616,6 +1616,32 @@ TEST_F(ModelTest, UserAgentPresetReachesDownloadsAndPlaybackWithoutReplacingOthe
     model.close();
 }
 
+TEST_F(ModelTest, PlaylistHeadersReachPlaybackAndPreviewAndAreReadAgainOnReopen)
+{
+    for (const auto *token : {"first", "second"})
+    {
+        std::ofstream(playlist_)
+            << "#EXTM3U\n#EXTINF:-1,A\n"
+               "#KODIPROP:inputstream.adaptive.common_headers=X-Token="
+            << token
+            << "\n#KODIPROP:inputstream.adaptive.stream_headers=Host=media.invalid\n"
+               "https://stream.invalid/a.m3u8\n";
+        ptv::Model model(dir_);
+        load(model);
+        ASSERT_TRUE(model.play(0));
+        ptv::PlayRequest request;
+        ASSERT_TRUE(model.take_play_request(&request));
+        EXPECT_EQ(request.playlist_headers.origin, "https://stream.invalid");
+        EXPECT_EQ(request.playlist_headers.manifest, std::string("X-Token: ") + token);
+        EXPECT_EQ(request.playlist_headers.stream,
+                  std::string("X-Token: ") + token + "\nHost: media.invalid");
+        const auto preview = model.preview_request(request.channel_id);
+        ASSERT_TRUE(preview);
+        EXPECT_EQ(preview->playlist_headers, request.playlist_headers);
+        model.close();
+    }
+}
+
 TEST_F(ModelTest, PhoneCustomHeadersPreserveSecretsAndRejectEscapedInjection)
 {
     ptv::Model model(dir_);

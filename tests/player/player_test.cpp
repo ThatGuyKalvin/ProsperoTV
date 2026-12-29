@@ -92,10 +92,13 @@ void PlayerTest::Play(const std::string &url, const Options &options)
     thread_ = std::thread(
         [this, url, options]
         {
-            const int result = iptv_player_run_configured(
-                url.c_str(), "Test", "ProsperoTV-test", nullptr,
-                options.authorization.empty() ? nullptr : options.authorization.c_str(), nullptr,
-                nullptr, 0, options.reconnect, options.live);
+            iptv::http::RequestHeaders headers{"ProsperoTV-test"};
+            headers.authorization =
+                options.authorization.empty() ? nullptr : options.authorization.c_str();
+            if (!options.playlist_headers.origin.empty())
+                headers.playlist = &options.playlist_headers;
+            const int result =
+                iptv::run_player(url.c_str(), "Test", headers, 0, options.reconnect, options.live);
             const std::lock_guard lock(mutex_);
             result_ = result;
             running_ = false;

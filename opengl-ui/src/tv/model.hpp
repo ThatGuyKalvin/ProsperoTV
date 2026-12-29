@@ -66,6 +66,18 @@ struct PlayRequest
     std::string user_agent;
     std::string referrer;
     std::string authorization, credential_origin, extra_headers;
+    iptv::http::PlaylistHeaders playlist_headers;
+    // Returned pointers borrow from this request and the selected origin.
+    iptv::http::RequestHeaders headers_for(const std::string &origin) const
+    {
+        iptv::http::RequestHeaders headers{user_agent.c_str(), referrer.c_str()};
+        headers.authorization = authorization.empty() ? nullptr : authorization.c_str();
+        headers.credential_origin = origin.empty() ? nullptr : origin.c_str();
+        headers.extra_headers = extra_headers.empty() ? nullptr : extra_headers.c_str();
+        if (!playlist_headers.origin.empty())
+            headers.playlist = &playlist_headers;
+        return headers;
+    }
     std::uint64_t source_id = 0;
     bool reconnect_live = false;
     bool live = false;
@@ -808,7 +820,7 @@ class Model
     void set_source_text(std::string title, std::string detail);
     void notify(Level level, std::string title, std::string body = {});
     void warn_account_expiry();
-    void apply_source_http(PlayRequest &request) const;
+    void apply_source_http(PlayRequest &request, const iptv::ChannelView &channel) const;
     static void on_http_user_agent(const char *text, void *self);
     static void on_http_referrer(const char *text, void *self);
     static void on_http_extra(const char *text, void *self);

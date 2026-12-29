@@ -138,6 +138,31 @@ TEST_F(IptvStoreTest, EmptyVodCacheRequiresExplicitOptIn)
     EXPECT_GT(report.saved_unix, 0u);
 }
 
+TEST_F(IptvStoreTest, StoresOnlyAReloadMarkerForPlaylistHeaders)
+{
+    const auto list = iptv::ParseExtendedM3u(
+        "#EXTM3U\n#EXTINF:-1,Example\n"
+        "#KODIPROP:inputstream.adaptive.common_headers=Cookie=session%3Dprivate-value\n"
+        "https://media.example/live.m3u8\n",
+        kSourceId);
+    ASSERT_EQ(list.size(), 1u);
+    ASSERT_FALSE(list[0].stream_headers.empty());
+    ASSERT_EQ(iptv::SaveCatalog(path_.string(), list), iptv::StoreStatus::ok);
+    std::ifstream stream(path_, std::ios::binary);
+    const std::string bytes(std::istreambuf_iterator<char>(stream), {});
+    ASSERT_FALSE(bytes.empty());
+    EXPECT_EQ(bytes.find("private-value"), std::string::npos);
+    iptv::Catalog cached;
+    iptv::StoreReport report;
+    ASSERT_EQ(iptv::InspectCatalog(path_.string(), &report), iptv::StoreStatus::ok);
+    EXPECT_TRUE(report.requires_playlist_reload);
+    ASSERT_EQ(iptv::LoadCatalog(path_.string(), &cached, {}, &report), iptv::StoreStatus::ok);
+    EXPECT_TRUE(report.requires_playlist_reload);
+    ASSERT_EQ(cached.size(), 1u);
+    EXPECT_TRUE(cached[0].manifest_headers.empty());
+    EXPECT_TRUE(cached[0].stream_headers.empty());
+}
+
 TEST_F(IptvStoreTest, RoundTripsMediaKindsAndReadsVersionFiveAsLive)
 {
     iptv::Catalog catalog;

@@ -108,6 +108,12 @@ extern "C"
 #include "iptv_subtitles.h"
 namespace iptv
 {
+namespace http
+{
+struct RequestHeaders;
+}
+int run_player(const char *url, const char *name, const http::RequestHeaders &headers,
+               unsigned stop_after_ms, bool reconnect_live, bool live);
 // The foreground session owns this synchronized decoder and cue queue.
 Subtitles &player_subtitles();
 } // namespace iptv

@@ -668,24 +668,6 @@ void SaveReceipt(const char *channel_name, std::uint64_t duration_ms, int result
                                  : sizeof(summary) - 1u);
 }
 
-bool UrlLooksLikeHls(const char *url)
-{
-    if (!url)
-        return false;
-    for (const char *at = url; *at && *at != '?' && *at != '#'; ++at)
-    {
-        if (at[0] != '.')
-            continue;
-        if (!at[1] || !at[2] || !at[3] || !at[4])
-            continue;
-        const char m = static_cast<char>(at[1] | 0x20);
-        const char u = static_cast<char>(at[3] | 0x20);
-        if (m == 'm' && at[2] == '3' && u == 'u' && at[4] == '8')
-            return true;
-    }
-    return false;
-}
-
 bool UrlLooksLikeWebm(const char *url)
 {
     if (!url)
@@ -2530,8 +2512,10 @@ int FetchPlaylist(const char *url, char *data, std::size_t capacity, std::size_t
     {
         return -1;
     }
-    const auto result = iptv::http::GetM3uResolved(url, data, capacity, effective_url,
-                                                   effective_url_capacity, kPlaylistBytes, headers);
+    auto manifest = headers ? *headers : iptv::http::RequestHeaders{};
+    manifest.manifest_request = true;
+    const auto result = iptv::http::GetM3uResolved(
+        url, data, capacity, effective_url, effective_url_capacity, kPlaylistBytes, &manifest);
     *bytes = result.bytes;
     if (result.status != iptv::http::Status::ok)
         SetRequestFailure("Playlist request failed", result.status, result.http_status,
@@ -2859,6 +2843,7 @@ int RunContainer(const char *url, StreamRunner *runner, const iptv::http::Reques
         std::int64_t position = 0, size = -1;
         std::int64_t end = -1;
         const std::string *manifest = nullptr;
+        std::vector<std::string> playlists{};
         unsigned resumes = 0; // since the last byte arrived
         iptv::HlsMediaPrefix resource_prefix{};
         std::uint64_t opening_usec = 0, sample_bytes = 0;
@@ -3045,6 +3030,26 @@ int RunContainer(const char *url, StreamRunner *runner, const iptv::http::Reques
                            { return static_cast<File *>(self)->runner->StopRequested(); }};
     if (manifest)
     {
+        // Child playlists can have extensionless URLs. Classify them using
+        // the master handed to the container reader before its first GET.
+        if (file.headers.playlist)
+        {
+            auto description =
+                std::unique_ptr<iptv_hls_playlist_t>(new (std::nothrow) iptv_hls_playlist_t{});
+            if (description &&
+                iptv_hls_parse(manifest->data(), manifest->size(), url, std::strlen(url), nullptr,
+                               description.get()) == IPTV_HLS_OK &&
+                description->kind == IPTV_HLS_KIND_MASTER)
+            {
+                for (unsigned i = 0; i < description->variant_count; ++i)
+                    file.playlists.emplace_back(description->variants[i].url);
+                for (unsigned i = 0; i < description->rendition_count; ++i)
+                    if (description->renditions[i].url[0])
+                        file.playlists.emplace_back(description->renditions[i].url);
+            }
+            else
+                file.playlists.emplace_back(url);
+        }
         input.seek = nullptr;
         input.url = url;
         input.open_resource = [](void *self, const char *address, std::int64_t begin,
@@ -3056,9 +3061,16 @@ int RunContainer(const char *url, StreamRunner *runner, const iptv::http::Reques
                      iptv::http::HeadersForUrl(parent.url.c_str(), address, parent.headers)});
             child->position = begin;
             child->end = end;
+            auto &lists = parent.playlists;
+            const auto known = [&](const char *name)
+            { return std::find(lists.begin(), lists.end(), name) != lists.end(); };
+            child->headers.manifest_request =
+                child->headers.playlist && (iptv::http::IsHlsUrl(address) || known(address));
             if (!child->open())
                 return false;
             resource->url = child->request.effective_url;
+            if (child->headers.manifest_request && lists.size() < 128 && !known(resource->url))
+                lists.emplace_back(resource->url);
             resource->read = [](void *self, std::uint8_t *data, int count)
             { return static_cast<File *>(self)->read(data, count); };
             resource->cancelled = [](void *self)
@@ -3409,11 +3421,9 @@ int RunDirect(const char *url, StreamRunner *runner, std::uint8_t *read_buffer, 
 
 } // namespace
 
-static int RunPlayerOnce(const char *url, const char *channel_name, const char *user_agent,
-                         const char *referrer, unsigned stop_after_ms, bool reconnect_live,
-                         bool live, const char *authorization = nullptr,
-                         const char *credential_origin = nullptr,
-                         const char *extra_headers = nullptr)
+static int RunPlayerOnce(const char *url, const char *channel_name,
+                         iptv::http::RequestHeaders headers, unsigned stop_after_ms,
+                         bool reconnect_live, bool live)
 {
     {
         std::lock_guard lock(gQualityMutex);
@@ -3467,10 +3477,8 @@ static int RunPlayerOnce(const char *url, const char *channel_name, const char *
         return -1;
     }
 
-    iptv::http::RequestHeaders headers{user_agent, referrer};
-    headers.authorization = authorization;
-    headers.credential_origin = credential_origin ? credential_origin : url;
-    headers.extra_headers = extra_headers;
+    if (!headers.credential_origin)
+        headers.credential_origin = url;
     auto *runner = new (std::nothrow) StreamRunner{};
     auto *read_buffer = new (std::nothrow) std::uint8_t[kNetworkReadBytes];
     auto *playlist_data = new (std::nothrow) char[kPlaylistBytes + 1u];
@@ -3485,8 +3493,8 @@ static int RunPlayerOnce(const char *url, const char *channel_name, const char *
         runner->SetStopAfter(stop_after_ms);
         runner->SetLive(live);
 #if IPTV_PROBE
-        if (!UrlLooksLikeHls(url) && !UrlLooksLikeWebm(url))
-            if (!headers.extra_headers || !*headers.extra_headers)
+        if (!iptv::http::IsHlsUrl(url) && !UrlLooksLikeWebm(url))
+            if (!headers.playlist && (!headers.extra_headers || !*headers.extra_headers))
                 RunCurlDownloadProbe(url, headers, runner);
 #endif
         if (runner->PlaybackStopRequested())
@@ -3501,7 +3509,7 @@ static int RunPlayerOnce(const char *url, const char *channel_name, const char *
             (void)iptv_native_agc_loading_start();
             {
                 const NetworkWaitsFollowControls waits(runner);
-                result = UrlLooksLikeHls(url)
+                result = iptv::http::IsHlsUrl(url)
                              ? RunHls(url, runner, read_buffer, playlist_data, &headers)
                              : RunDirect(url, runner, read_buffer, playlist_data, &headers,
                                          reconnect_live);
@@ -3595,10 +3603,8 @@ static int RunPlayerOnce(const char *url, const char *channel_name, const char *
     return result;
 }
 
-static int RunPlayer(const char *url, const char *channel_name, const char *user_agent,
-                     const char *referrer, unsigned stop_after_ms, bool reconnect_live, bool live,
-                     const char *authorization = nullptr, const char *credential_origin = nullptr,
-                     const char *extra_headers = nullptr)
+int iptv::run_player(const char *url, const char *channel_name, const http::RequestHeaders &headers,
+                     unsigned stop_after_ms, bool reconnect_live, bool live)
 {
     struct ReleaseDisplay
     {
@@ -3621,8 +3627,7 @@ static int RunPlayer(const char *url, const char *channel_name, const char *user
             remaining -= static_cast<unsigned>(elapsed);
         }
         const int result =
-            RunPlayerOnce(url, channel_name, user_agent, referrer, remaining, reconnect_live, live,
-                          authorization, credential_origin, extra_headers);
+            RunPlayerOnce(url, channel_name, headers, remaining, reconnect_live, live);
         const auto target = gMediaSeekRequest.exchange(-1, std::memory_order_acq_rel);
         gMediaSeekReopen.store(false, std::memory_order_release);
         iptv_player_media_state_t media{};
@@ -3738,7 +3743,8 @@ int iptv_player_pause_media(int paused)
 int iptv_player_run_with_headers(const char *url, const char *channel_name, const char *user_agent,
                                  const char *referrer, int reconnect_live)
 {
-    return RunPlayer(url, channel_name, user_agent, referrer, 0, reconnect_live != 0, true);
+    return iptv::run_player(url, channel_name, {user_agent, referrer}, 0, reconnect_live != 0,
+                            true);
 }
 
 int iptv_player_run_authenticated(const char *url, const char *channel_name, const char *user_agent,
@@ -3746,8 +3752,9 @@ int iptv_player_run_authenticated(const char *url, const char *channel_name, con
                                   const char *credential_origin, unsigned stop_after_ms,
                                   int reconnect_live, int live)
 {
-    return RunPlayer(url, channel_name, user_agent, referrer, stop_after_ms, reconnect_live != 0,
-                     live != 0, authorization, credential_origin);
+    return iptv_player_run_configured(url, channel_name, user_agent, referrer, authorization,
+                                      credential_origin, nullptr, stop_after_ms, reconnect_live,
+                                      live);
 }
 
 int iptv_player_run_configured(const char *url, const char *channel_name, const char *user_agent,
@@ -3755,8 +3762,12 @@ int iptv_player_run_configured(const char *url, const char *channel_name, const 
                                const char *credential_origin, const char *extra_headers,
                                unsigned stop_after_ms, int reconnect_live, int live)
 {
-    return RunPlayer(url, channel_name, user_agent, referrer, stop_after_ms, reconnect_live != 0,
-                     live != 0, authorization, credential_origin, extra_headers);
+    iptv::http::RequestHeaders headers{user_agent, referrer};
+    headers.authorization = authorization;
+    headers.credential_origin = credential_origin;
+    headers.extra_headers = extra_headers;
+    return iptv::run_player(url, channel_name, headers, stop_after_ms, reconnect_live != 0,
+                            live != 0);
 }
 
 const char *iptv_player_last_error(void)
@@ -3874,7 +3885,7 @@ int iptv_player_run(const char *url, const char *channel_name)
 
 int iptv_player_run_controlled(const char *url, const char *channel_name, unsigned stop_after_ms)
 {
-    return RunPlayer(url, channel_name, nullptr, nullptr, stop_after_ms, false, false);
+    return iptv::run_player(url, channel_name, {}, stop_after_ms, false, false);
 }
 
 extern "C" void iptv_player_quality_state(iptv_player_quality_state_t *state)

@@ -171,6 +171,26 @@ TEST_F(HlsTest, SaysWhyAPlaylistWasRefused)
 
 // ---- channels ----
 
+TEST_F(HlsTest, SendsTheRightHeadersOnMasterPlaylistsRefreshesAndSegments)
+{
+    for (bool live : {true, false})
+    {
+        const auto url = live ? ServeChannel(6) : ServeFilm();
+        auto options = live ? Watching() : Options{};
+        options.playlist_headers = {url, "Authorization: manifest", "Authorization: segment"};
+        Play(url, options);
+        EXPECT_EQ(Wait(), 0) << iptv_player_last_error();
+    }
+    EXPECT_GT(server.Requests("/hls/live.m3u8").size(), 1u);
+    EXPECT_FALSE(server.Requests("/hls/master.m3u8").empty());
+    EXPECT_FALSE(server.Requests("/hls/high.m3u8").empty());
+    EXPECT_FALSE(server.Requests("/hls/high-00.ts").empty());
+    EXPECT_FALSE(server.Requests("/hls/live-02.ts").empty());
+    for (const auto &request : server.Requests())
+        EXPECT_EQ(request.authorization, request.path.ends_with(".m3u8") ? "manifest" : "segment")
+            << request.path;
+}
+
 TEST_F(HlsTest, PlaysAChannelAcrossItsPlaylists)
 {
     Play(ServeChannel(), Watching());

@@ -76,6 +76,7 @@ struct StoreReport
     std::size_t bytes = 0;
     std::uint64_t saved_unix = 0;
     unsigned catalog_version = 0;
+    bool requires_playlist_reload = false; // Per-channel HTTP headers are held in memory only.
     // Where a save's time went.
     unsigned rows_ms = 0, extra_ms = 0, commit_ms = 0, check_ms = 0, swap_ms = 0;
 };
