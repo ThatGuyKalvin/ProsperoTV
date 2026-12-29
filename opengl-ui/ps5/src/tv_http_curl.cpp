@@ -66,6 +66,10 @@ struct Request
     curl_slist *header_list = nullptr;
     std::vector<std::pair<std::string, std::string>> headers;
     std::string url;
+    std::string accept_encoding; // with `encoding`: CURLOPT_ACCEPT_ENCODING
+    bool encoding = false;
+    std::uint64_t decoded_limit = 0, decoded = 0;
+    bool over_limit = false; // on_body refused the body
     std::string response_headers;
     std::string body; // received, not yet read: from `taken` on
     std::size_t taken = 0;
@@ -190,9 +194,28 @@ std::size_t on_body(char *data, std::size_t size, std::size_t count, void *user)
         request->paused = true;
         return CURL_WRITEFUNC_PAUSE;
     }
+    // Decoded bytes: a small compressed reply may expand far past what the caller takes.
+    const std::size_t bytes = size * count;
+    if (request->decoded_limit != 0 && bytes > request->decoded_limit - request->decoded)
+    {
+        request->over_limit = true;
+        return 0;
+    }
+    request->decoded += bytes;
     request->headers_done = true;
-    request->body.append(data, size * count);
-    return size * count;
+    request->body.append(data, bytes);
+    return bytes;
+}
+
+// CURLE_WRITE_ERROR is on_body's refusal, or libcurl's gzip decoder finding bytes after the
+// stream: the first is too large, the second is a reply to ask for again plain.
+CURLcode outcome(const Request *request, CURLcode code)
+{
+    if (request->over_limit)
+        return CURLE_FILESIZE_EXCEEDED;
+    if (code == CURLE_WRITE_ERROR && request->encoding)
+        return CURLE_BAD_CONTENT_ENCODING;
+    return code;
 }
 
 // Moves the request's transfer along for up to wait_ms.
@@ -209,7 +232,7 @@ void drive(Request *request, int wait_ms)
         if (message->msg == CURLMSG_DONE && message->easy_handle == request->easy)
         {
             request->done = true;
-            request->result = message->data.result;
+            request->result = outcome(request, message->data.result);
             if (request->status == 0)
                 curl_easy_getinfo(request->easy, CURLINFO_RESPONSE_CODE, &request->status);
         }
@@ -404,6 +427,17 @@ int tv_http_add_header(int id, const char *name, const char *value, int)
     return 0;
 }
 
+int tv_http_set_accept_encoding(int id, const char *list, std::uint64_t decoded_limit)
+{
+    Request *request = get(g_requests, kRequestBase, id);
+    if (request == nullptr || request->sent)
+        return -1;
+    request->encoding = list != nullptr;
+    request->accept_encoding = list != nullptr ? list : "";
+    request->decoded_limit = list != nullptr ? decoded_limit : 0;
+    return 0;
+}
+
 int tv_http_set_redirect(int id, int enabled)
 {
     Settings *settings = settings_of(id);
@@ -473,11 +507,17 @@ int tv_http_send(int id, const void *, std::size_t)
     curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, request->settings.redirect ? 1L : 0L);
     curl_easy_setopt(easy, CURLOPT_MAXREDIRS, 8L);
-    curl_easy_setopt(easy, CURLOPT_BUFFERSIZE, 256L * 1024L);
+    // What a compressed receive inflates to past kHighWater waits in libcurl (CURLE_TOO_LARGE
+    // past 64 MiB). libcurl 8.18 decodes 4 KiB at a time and keeps the rest compressed; small
+    // receives bound it in any version: 16 KiB of gzip is at most about 16 MiB.
+    curl_easy_setopt(easy, CURLOPT_BUFFERSIZE, request->encoding ? 16L * 1024L : 256L * 1024L);
     curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(easy, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, connect_ms);
     curl_easy_setopt(easy, CURLOPT_HTTPHEADER, request->header_list);
+    // A libcurl without zlib would refuse every gzip reply.
+    if (request->encoding && (curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_LIBZ))
+        curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, request->accept_encoding.c_str());
     curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, on_header);
     curl_easy_setopt(easy, CURLOPT_HEADERDATA, request);
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, on_body);

@@ -488,8 +488,9 @@ bool load_vod(const iptv::XtreamCredentials &account, VodKind kind, std::string_
                                            });
                 },
                 &state};
-            const auto response = fetch_list_via_hosts(routes, source_row, url, sink,
-                                                       iptv::http::kMaxListBytes, control, headers);
+            const auto response =
+                fetch_list_via_hosts(routes, source_row, url, sink, iptv::http::kMaxListBytes,
+                                     control, headers, AskGzip::if_shown);
             list_result = response;
             ok = response.status == iptv::http::Status::ok && splitter.complete() &&
                  splitter.found();

@@ -92,6 +92,40 @@ bool ParseStreamRange(std::string_view headers, int status, std::int64_t offset,
     return true;
 }
 
+ContentEncoding ParseContentEncoding(std::string_view headers)
+{
+    const auto lower = [](std::string_view text)
+    {
+        std::string out(text);
+        for (auto &c : out)
+            if (c >= 'A' && c <= 'Z')
+                c += 'a' - 'A';
+        return out;
+    };
+    auto encoding = ContentEncoding::identity;
+    while (!headers.empty())
+    {
+        const auto end = headers.find('\n');
+        auto line = headers.substr(0, end);
+        headers = end == std::string_view::npos ? std::string_view{} : headers.substr(end + 1);
+        const auto colon = line.find(':');
+        if (colon == std::string_view::npos || lower(line.substr(0, colon)) != "content-encoding")
+            continue;
+        auto value = line.substr(colon + 1);
+        const auto first = value.find_first_not_of(" \t");
+        value = first == std::string_view::npos ? std::string_view{} : value.substr(first);
+        value = value.substr(0, value.find_last_not_of(" \t\r") + 1);
+        const auto name = lower(value);
+        // Several fields or codings: only a single gzip is one the app asked for.
+        if (encoding != ContentEncoding::identity)
+            return ContentEncoding::other;
+        encoding = name == "gzip" || name == "x-gzip"   ? ContentEncoding::gzip
+                   : name.empty() || name == "identity" ? ContentEncoding::identity
+                                                        : ContentEncoding::other;
+    }
+    return encoding;
+}
+
 namespace
 {
 
@@ -573,26 +607,28 @@ bool ExtraHeadersForRequest(const RequestHeaders &headers, std::vector<NamedHead
     return true;
 }
 
+std::string CanonicalOrigin(const char *url)
+{
+    if (!IsSupportedUrl(url))
+        return {};
+    const std::string_view value(url);
+    const auto start = value.find("://") + 3;
+    auto authority = std::string(value.substr(0, value.find_first_of("/?#", start)));
+    for (char &c : authority)
+        c = LowerAscii(c);
+    const std::string_view port = authority.starts_with("https:") ? ":443" : ":80";
+    if (authority.ends_with(port))
+        authority.resize(authority.size() - port.size());
+    return authority;
+}
+
 RequestHeaders HeadersForUrl(const char *original, const char *target,
                              const RequestHeaders &headers)
 {
-    const auto origin = [](const char *url) -> std::string
-    {
-        if (!IsSupportedUrl(url))
-            return {};
-        const std::string_view value(url);
-        const auto start = value.find("://") + 3;
-        auto authority = std::string(value.substr(0, value.find_first_of("/?#", start)));
-        for (char &c : authority)
-            c = LowerAscii(c);
-        const std::string_view port = authority.starts_with("https:") ? ":443" : ":80";
-        if (authority.ends_with(port))
-            authority.resize(authority.size() - port.size());
-        return authority;
-    };
     RequestHeaders result = headers;
-    const auto from = origin(headers.credential_origin ? headers.credential_origin : original);
-    if (from.empty() || from != origin(target))
+    const auto from =
+        CanonicalOrigin(headers.credential_origin ? headers.credential_origin : original);
+    if (from.empty() || from != CanonicalOrigin(target))
     {
         result.cookie = nullptr;
         result.authorization = nullptr;
@@ -869,6 +905,37 @@ bool IsRedirectStatus(int status)
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
 
+bool ResponseHeaders(int request, char **headers, std::size_t *size)
+{
+    return sceHttpGetAllResponseHeaders(request, headers, size) >= 0 && *headers && *size != 0 &&
+           *size <= kMaxResponseHeaderBytes;
+}
+
+ContentEncoding ResponseEncoding(int request)
+{
+    char *headers = nullptr;
+    std::size_t size = 0;
+    return ResponseHeaders(request, &headers, &size)
+               ? ParseContentEncoding(std::string_view(headers, size))
+               : ContentEncoding::identity;
+}
+
+// A body too large to take: tv_http_curl.cpp's own limit, or libcurl's pause buffer filled by a
+// gzip reply. Only the console's libcurl gives these codes; the system's HTTP errors are 0x80....
+bool TooLarge(int error)
+{
+    return error == kDecodedTooLarge || error == kPauseBufferFull;
+}
+
+// The console build asks libcurl for gzip here (ps5/patch_tree.py), never the system's HTTP.
+int SetAcceptGzip(int request, bool on, std::size_t decoded_limit)
+{
+    (void)request;
+    (void)on;
+    (void)decoded_limit;
+    return 0;
+}
+
 bool ExtractLocation(int request, char *location, std::size_t capacity)
 {
     if (!location || capacity == 0)
@@ -876,11 +943,8 @@ bool ExtractLocation(int request, char *location, std::size_t capacity)
     location[0] = '\0';
     char *headers = nullptr;
     std::size_t size = 0;
-    if (sceHttpGetAllResponseHeaders(request, &headers, &size) < 0 || !headers || size == 0 ||
-        size > kMaxResponseHeaderBytes)
-    {
+    if (!ResponseHeaders(request, &headers, &size))
         return false;
-    }
 
     bool found = false;
     std::size_t position = 0;
@@ -1077,7 +1141,8 @@ int ConfigureRequest(int request, const char *accept, std::uint32_t receive_time
 // request is open on the last address (history->Current()) and http_status is
 // the server's answer, whatever it is; otherwise nothing is left open.
 FetchResult OpenListRequest(RedirectHistory *history, const RequestHeaders *headers,
-                            const RequestControl *control, int *connection, int *request)
+                            const RequestControl *control, std::size_t max_bytes, int *connection,
+                            int *request)
 {
     *connection = -1;
     *request = -1;
@@ -1110,6 +1175,8 @@ FetchResult OpenListRequest(RedirectHistory *history, const RequestHeaders *head
                                       "application/vnd.apple.mpegurl, application/x-mpegURL, "
                                       "audio/mpegurl, text/plain, */*",
                                       kReceiveTimeoutUsec, &scoped);
+        if (result >= 0 && scoped.accept_gzip)
+            result = SetAcceptGzip(*request, true, max_bytes);
         if (result >= 0)
             result = sceHttpSendRequest(*request, nullptr, 0);
         if (result >= 0)
@@ -1117,10 +1184,12 @@ FetchResult OpenListRequest(RedirectHistory *history, const RequestHeaders *head
         if (result < 0)
         {
             CloseRequest(*connection, *request);
-            return Failure(Status::request_failed, result);
+            return Failure(TooLarge(result) ? Status::response_too_large : Status::request_failed,
+                           result);
         }
         if (!IsRedirectStatus(http_status))
-            return {Status::ok, 0, http_status, 0};
+            return {Status::ok, 0, http_status, 0,
+                    scoped.accept_gzip ? ResponseEncoding(*request) : ContentEncoding::identity};
 
         char location[kMaxUrlBytes + 1u] = {};
         const bool followed =
@@ -1256,7 +1325,8 @@ FetchResult GetM3uResolved(const char *url, char *buffer, std::size_t buffer_cap
     int connection = -1;
     int request = -1;
     int result = 0;
-    const FetchResult opened = OpenListRequest(&history, headers, control, &connection, &request);
+    const FetchResult opened =
+        OpenListRequest(&history, headers, control, max_bytes, &connection, &request);
     const int http_status = opened.http_status;
     const bool named = CopyText(effective_url, effective_url_capacity, history.Current(),
                                 std::strlen(history.Current()));
@@ -1299,7 +1369,7 @@ FetchResult GetM3uResolved(const char *url, char *buffer, std::size_t buffer_cap
         const int read = sceHttpReadData(request, buffer + bytes, remaining);
         if (read < 0)
         {
-            status = Status::read_failed;
+            status = TooLarge(read) ? Status::response_too_large : Status::read_failed;
             result = read;
             break;
         }
@@ -1325,7 +1395,7 @@ FetchResult GetM3uResolved(const char *url, char *buffer, std::size_t buffer_cap
         const int read = sceHttpReadData(request, &extra, 1);
         if (read < 0)
         {
-            status = Status::read_failed;
+            status = TooLarge(read) ? Status::response_too_large : Status::read_failed;
             result = read;
         }
         else if (read > 0)
@@ -1336,7 +1406,7 @@ FetchResult GetM3uResolved(const char *url, char *buffer, std::size_t buffer_cap
     }
     buffer[bytes] = '\0';
     CloseRequest(connection, request);
-    return {status, bytes, http_status, status == Status::ok ? 0 : result};
+    return {status, bytes, http_status, status == Status::ok ? 0 : result, opened.content_encoding};
 }
 
 FetchResult GetList(const char *url, const ListSink &sink, std::size_t max_bytes,
@@ -1357,7 +1427,8 @@ FetchResult GetList(const char *url, const ListSink &sink, std::size_t max_bytes
 
     int connection = -1;
     int request = -1;
-    const FetchResult opened = OpenListRequest(&history, headers, control, &connection, &request);
+    const FetchResult opened =
+        OpenListRequest(&history, headers, control, max_bytes, &connection, &request);
     if (opened.status != Status::ok)
         return opened;
     const int http_status = opened.http_status;
@@ -1389,6 +1460,12 @@ FetchResult GetList(const char *url, const ListSink &sink, std::size_t max_bytes
         const int read = sceHttpReadData(request, piece.get(), kListPieceBytes);
         if (read == 0)
             break;
+        if (TooLarge(read))
+        {
+            status = Status::response_too_large;
+            result = read;
+            break;
+        }
         if (read < 0 || static_cast<std::size_t>(read) > kListPieceBytes)
         {
             status = Status::read_failed;
@@ -1408,7 +1485,7 @@ FetchResult GetList(const char *url, const ListSink &sink, std::size_t max_bytes
         }
     }
     CloseRequest(connection, request);
-    return {status, bytes, http_status, status == Status::ok ? 0 : result};
+    return {status, bytes, http_status, status == Status::ok ? 0 : result, opened.content_encoding};
 }
 
 Status OpenStream(const char *url, const char *accept, StreamRequest *stream,

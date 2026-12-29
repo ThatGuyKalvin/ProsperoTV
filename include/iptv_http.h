@@ -58,13 +58,34 @@ enum class Status : std::uint8_t
     stopped, // the receiver of a list had enough (GetList)
 };
 
+// What a reply's Content-Encoding said (read only when gzip was asked for); bodies come decoded.
+enum class ContentEncoding : std::uint8_t
+{
+    identity,
+    gzip,
+    other,
+};
+ContentEncoding ParseContentEncoding(std::string_view headers);
+
 struct FetchResult
 {
     Status status = Status::invalid_argument;
     std::size_t bytes = 0;
     int http_status = 0;
     int native_error = 0;
+    ContentEncoding content_encoding = ContentEncoding::identity;
 };
+
+// The console's libcurl codes (tv_http.h: -(10000 + code)) for a body asked for in gzip.
+inline constexpr int kBadContentEncoding = -10061; // CURLE_BAD_CONTENT_ENCODING: not decodable
+inline constexpr int kDecodedTooLarge = -10063;    // CURLE_FILESIZE_EXCEEDED: past max_bytes
+inline constexpr int kPauseBufferFull = -10100;    // CURLE_TOO_LARGE: past libcurl's pause buffer
+// The reply cannot be taken compressed: asked again plain, the server may still answer.
+inline bool GzipFailed(const FetchResult &result)
+{
+    return result.status != Status::ok &&
+           (result.native_error == kBadContentEncoding || result.native_error == kPauseBufferFull);
+}
 
 struct StreamRequest
 {
@@ -89,6 +110,7 @@ struct RequestHeaders
     // points its segments or streams at another host.
     const char *credential_origin = nullptr;
     const char *extra_headers = nullptr; // bounded LF-separated Name: value lines; origin-scoped
+    bool accept_gzip = false;            // lists only; asked by the console build only
 };
 
 struct NamedHeader
@@ -103,6 +125,9 @@ bool ExtraHeadersForRequest(const RequestHeaders &headers, std::vector<NamedHead
 // Validate a ranged response before the demuxer interprets its first byte.
 bool ParseStreamRange(std::string_view headers, int status, std::int64_t offset,
                       std::int64_t *size);
+
+// Scheme and authority in lower case, without the default port; empty for an unsupported URL.
+std::string CanonicalOrigin(const char *url);
 
 // Portal credentials belong only to the origin that was asked. Redirects
 // may still reach a CDN, but must not forward a MAC cookie or bearer token.

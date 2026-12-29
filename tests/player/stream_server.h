@@ -26,6 +26,7 @@ struct Request
     unsigned count = 0;        // of this path, from 1
     std::uint64_t at_us = 0;   // console clock
     std::string authorization; // as sent
+    std::string accept_encoding;
 };
 
 // What to answer. Positions (drop_at, stall_at) are in the whole body, not in the reply.
@@ -33,6 +34,7 @@ struct Reply
 {
     int status = 200;
     std::string location;
+    std::string headers; // more lines, each ending in \r\n
     Bytes body;
     bool ranges = true;          // honours a Range request
     bool sized = true;           // names a Content-Length; live streams do not

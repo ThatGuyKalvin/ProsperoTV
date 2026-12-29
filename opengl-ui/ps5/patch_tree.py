@@ -341,6 +341,21 @@ http_names = {
     "sceHttpGetAllResponseHeaders": ("tv_http_headers", 3),
     "sceHttpReadData": ("tv_http_read", 6),
 }
+# Lists that ask for gzip (RequestHeaders::accept_gzip) get it from libcurl, decoded.
+swap("src/iptv_http.cpp",
+     "int SetAcceptGzip(int request, bool on, std::size_t decoded_limit)\n"
+     "{\n"
+     "    (void)request;\n"
+     "    (void)on;\n"
+     "    (void)decoded_limit;\n"
+     "    return 0;\n"
+     "}\n",
+     "extern \"C\" int tv_http_set_accept_encoding(int request, const char *list,\n"
+     "                                           std::uint64_t decoded_limit);\n"
+     "int SetAcceptGzip(int request, bool on, std::size_t decoded_limit)\n"
+     "{\n"
+     "    return tv_http_set_accept_encoding(request, on ? \"gzip\" : nullptr, decoded_limit);\n"
+     "}\n")
 http_file = tree / "src/iptv_http.cpp"
 http_text = http_file.read_text(encoding="utf-8")
 for old, (new, expected) in http_names.items():

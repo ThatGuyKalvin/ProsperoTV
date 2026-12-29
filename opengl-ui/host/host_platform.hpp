@@ -45,6 +45,17 @@ void set_network_piece(std::size_t bytes);
 void set_host_down(const std::string &base, bool down, int native_error = -10007);
 // Every request to the address answers with this HTTP error (0 clears).
 void set_host_status(const std::string &base, int http_status);
+// How an address (or one exact URL) answers a request that asks for gzip: plain anyway, in gzip
+// (handed over decoded, as libcurl does), in gzip that cannot be decoded (after `after` bytes of a
+// list), or inflating past libcurl's pause buffer. A request that does not ask gets plain.
+enum class Encoding
+{
+    identity,
+    gzip,
+    broken,
+    bomb
+};
+void serve_encoding(const std::string &base, Encoding encoding, std::size_t after = 0);
 // URLs on `to` get the responses set for `from`.
 void mirror_responses(const std::string &from, const std::string &to);
 // How many downloads were asked for.
@@ -57,6 +68,7 @@ struct RequestRecord
 {
     std::string url, cookie, authorization;
     std::string user_agent{}, referrer{}, extra_headers{};
+    bool accept_gzip = false;
 };
 std::vector<RequestRecord> requests();
 // How many bytes of lists were handed over, all downloads together.
