@@ -48,8 +48,9 @@ includes="-I$root/src -I$root/ps5/src -I$root/host -I$kit/src -I$kit/third_party
     # Keep the console's exception-free app code, but enable RTTI throughout this
     # host build: mixed RTTI gives shared_ptr control blocks incompatible typeinfo
     # and invalidates UBSan vptr checks. Native builds uniformly disable RTTI.
+    # The checks a console build leaves out (diag.cpp: the frame timer's thread).
     for source in "$root"/src/tv/*.cpp; do
-        edge "$source" "$strict -fno-exceptions"
+        edge "$source" "$strict -fno-exceptions -DTV_ASSERT_UI_THREAD=1"
     done
     edge "$root/host/host_platform.cpp" "$strict"
     edge "$root/host/host_preview.cpp" "$strict"

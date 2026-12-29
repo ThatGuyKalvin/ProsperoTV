@@ -1035,7 +1035,10 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     if (search_.is_open() && (input.is_pressed(Action::back) || input.is_pressed(Action::north)))
         iptv_ime_cancel();
     const bool was_pin_prompt = model.pin_prompt();
-    model.poll();
+    {
+        const diag::FramePart timed(diag::FramePhase::poll);
+        model.poll();
+    }
     for (Notice &notice : model.take_notices())
     {
         diag::event("notice level=%d \"%s\" | %s", static_cast<int>(notice.level),

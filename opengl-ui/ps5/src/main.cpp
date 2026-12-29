@@ -510,9 +510,12 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
         StorageJob storage;
         bool resolving_portal = false;
         float portal_age = 0;
+        ptv::diag::FrameTimer timer(ptv::platform::monotonic_us, ptv::platform::heap_live_bytes);
         while (!chosen)
         {
+            timer.begin();
             load_wide_faces(); // two flags a frame; a list in another script arrives at any time
+            timer.mark(ptv::diag::FramePhase::other);
             const std::int64_t now = sys::monotonic_us();
             // Animation time is start-to-start (one full frame), and a hitch
             // must not teleport the animations.
@@ -614,12 +617,11 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
             // An OK on the remote that opened the keyboard is not typed either.
             g_cross_held = pad_cross_held || tv_input.is_held(Action::confirm);
 
+            timer.mark(ptv::diag::FramePhase::input);
             feedback.clear();
             if (!resolving_portal)
-            {
-                const ptv::diag::Section timed("frame: app update");
                 app.update(input, dt, feedback);
-            }
+            timer.mark(ptv::diag::FramePhase::update);
             if (app.take_pair_phone_requested())
                 if (!iptv_remote_begin_pairing())
                     app.remote_notice("Phone pairing is unavailable");
@@ -726,6 +728,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
                 }
             }
 
+            timer.mark(ptv::diag::FramePhase::other);
             if (resolving_portal)
                 app.draw_tuning(frame, request->channel_id, std::min(1.0f, portal_age / 0.3f));
             else
@@ -740,11 +743,13 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
             glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
             renderer.present(0, display.width(), display.height());
+            timer.mark(ptv::diag::FramePhase::draw);
             std::string capture_path = script.capture();
 #if IPTV_REMOTE_CAPTURE
             if (frames % 30 == 0 && std::remove(tv_data_file("remote-capture.request")) == 0)
                 capture_path = tv_data_file("remote-capture.bmp");
 #endif
+            timer.mark(ptv::diag::FramePhase::other);
             if (!capture_path.empty())
             {
                 // The same frame once more, into a small off-screen target:
@@ -761,7 +766,9 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
                 if (!script.capture().empty())
                     script.capture_done(saved);
                 last_frame_start = sys::monotonic_us(); // saving is slow; the frame was not
+                timer.skip();
             }
+            timer.mark(ptv::diag::FramePhase::other);
             if (!display.swap())
             {
                 say("[TV] fatal: swap failed frame=%llu error=%s",
@@ -770,6 +777,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
                 notify_failure("display swap");
                 sys::park();
             }
+            timer.mark(ptv::diag::FramePhase::swap);
             ++frames;
             const std::int64_t presented = sys::monotonic_us();
             if (frames == 1)
@@ -790,16 +798,21 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
             previous = presented;
             if (stats.count() == 600)
             {
+                timer.mark(ptv::diag::FramePhase::other);
                 char summary[160];
                 stats.format(summary, sizeof(summary));
                 say("[TV] %s draws=%zu shapes=%zu", summary, renderer.last_draw_calls(),
                     renderer.last_instances());
                 stats.reset();
+                timer.skip(); // the statistics are not a slow frame of their own
             }
             if (storage.done.load(std::memory_order_acquire))
             {
                 if (storage.thread && ptv::platform::thread_join(storage.thread) != 0)
+                {
+                    timer.end(frames);
                     continue;
+                }
                 storage.thread = nullptr;
                 say("[TV] storage operation=%d completed=%d",
                     static_cast<int>(storage.request.action), storage.ok ? 1 : 0);
@@ -812,6 +825,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
                                             ? "Sources and favorites imported."
                                             : "Failure report saved to USB."
                                       : storage.error;
+                timer.end(frames);
                 break;
             }
             if (!app.storage_busy() && app.wants_quit())
@@ -840,6 +854,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
                 pad.close();
                 sys::quit();
             }
+            timer.end(frames);
         }
         iptv_remote_enable_search(false);
         iptv_remote_set_sources_handler(nullptr, nullptr);
