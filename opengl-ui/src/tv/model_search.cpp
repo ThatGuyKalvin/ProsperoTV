@@ -260,11 +260,11 @@ std::uint64_t saved_fingerprint(const SavedSource &source)
 }
 } // namespace
 
-// Its answer is not wanted any more; the worker is reaped by poll().
+// Its answer is not wanted any more; the scheduler lets it end.
 void Model::stop_discovery()
 {
     if (discovery_job_)
-        discovery_job_->stop.store(true);
+        jobs_.cancel(std::exchange(discovery_job_, {}));
     discovery_matches_.clear();
     discovery_query_.clear();
     discovery_requested_.clear();
@@ -276,14 +276,12 @@ bool Model::reap_discovery()
 {
     if (!discovery_job_)
         return true;
-    if (!discovery_job_->done.load(std::memory_order_acquire))
+    if (!discovery_job_->ended())
         return false;
-    {
-        const jobs::KnownStall known("reap_discovery join");
-        platform::thread_join(discovery_job_->thread);
-    }
-    const auto job = std::move(discovery_job_);
-    if (!job->stop.load() && job->query == query_)
+    const auto job = std::exchange(discovery_job_, {});
+    if (!job->ran())
+        job->missing = static_cast<unsigned>(job->sources.size()); // no thread to be had
+    if (!job->let_go() && job->query == query_)
     {
         discovery_matches_ = std::move(job->matches);
         discovery_query_ = job->query;
@@ -305,7 +303,7 @@ void Model::poll_discovery()
         discovery_requested_ = identity;
         discovery_query_.clear();
         if (discovery_job_)
-            discovery_job_->stop.store(true);
+            jobs_.cancel(std::exchange(discovery_job_, {}));
         discovery_matches_.clear();
         discovery_missing_ = 0;
         discovery_truncated_ = false;
@@ -315,7 +313,7 @@ void Model::poll_discovery()
     if (!reap_discovery() || query_.empty() || discovery_query_ == query_ ||
         platform::monotonic_us() < discovery_due_)
         return;
-    auto job = std::make_unique<DiscoveryJob>();
+    auto job = std::make_shared<DiscoveryJob>();
     for (const auto &source : sources_)
     {
         if (source.id == selected_source_id_ || source.url.empty() || source.kind < 1 ||
@@ -354,15 +352,8 @@ void Model::poll_discovery()
     job->language = language_;
     job->quality = quality_;
     job->gate = &cache_gate_;
-    job->thread = platform::thread_start(DiscoveryJob::work, job.get(), 512 * 1024, "ptv-search");
-    if (job->thread)
-        discovery_job_ = std::move(job);
-    else
-    {
-        discovery_query_ = query_;
-        discovery_missing_ = static_cast<unsigned>(job->sources.size());
-        ++discovery_revision_;
-    }
+    discovery_job_ = job;
+    jobs_.submit(std::move(job));
 }
 
 void Model::DiscoveryJob::run()
@@ -418,20 +409,20 @@ void Model::DiscoveryJob::run()
     };
     for (const auto &source : sources)
     {
-        if (stop.load(std::memory_order_acquire))
+        if (cancelled())
             break;
         iptv::Catalog catalog;
         iptv::StoreLimits limits;
         limits.allow_empty = true;
         limits.quick_check = false;
-        const iptv::StoreControl control{
-            [](void *self) { return static_cast<DiscoveryJob *>(self)->stop.load(); }, this};
+        const auto &control = store();
         limits.control = &control;
         iptv::StoreReport report;
-        const auto cancelled = [this] { return stop.load(); };
+        const auto stopped = [this] { return cancelled(); };
         const auto read = [&](const std::string &file)
         {
-            const CacheTurn turn(gate, file, cancelled);
+            const Resource held(*this);
+            const CacheTurn turn(gate, file, stopped);
             return turn &&
                    iptv::LoadCatalog(file, &catalog, limits, &report) == iptv::StoreStatus::ok &&
                    report.catalog_version >= 5 && catalog.source_id == source.fingerprint;
@@ -445,11 +436,12 @@ void Model::DiscoveryJob::run()
         Guide guide;
         {
             const auto file = source.cache + ".guide.sqlite3";
-            if (const CacheTurn turn(gate, file, cancelled); turn)
+            const Resource held(*this);
+            if (const CacheTurn turn(gate, file, stopped); turn)
                 guide.load(file, source.guide_fingerprint, &control);
         }
         (void)guide.set_time_shift(source.guide_shift);
-        for (std::size_t i = 0; i < catalog.size() && !stop.load(); ++i)
+        for (std::size_t i = 0; i < catalog.size() && !cancelled(); ++i)
         {
             const auto item = catalog[i];
             if (item.media_kind != iptv::MediaKind::live)
@@ -458,7 +450,7 @@ void Model::DiscoveryJob::run()
                 std::string(item.group_title));
             for (const auto &programme : guide.programmes(item.id))
             {
-                if (stop.load())
+                if (cancelled())
                     break;
                 add(source, SearchResult::Kind::programme, item, programme.title,
                     std::string(item.name) + " / " + programme_time(programme.start, true),
@@ -472,12 +464,12 @@ void Model::DiscoveryJob::run()
             library.configure_playlist(&catalog);
             for (const auto kind : {VodKind::movies, VodKind::series})
             {
-                if (stop.load())
+                if (cancelled())
                     break;
                 library.select(kind);
                 for (const auto item : library.catalog())
                 {
-                    if (stop.load())
+                    if (cancelled())
                         break;
                     add(source,
                         kind == VodKind::movies ? SearchResult::Kind::movie
@@ -489,7 +481,7 @@ void Model::DiscoveryJob::run()
         else if (source.kind == 2)
         {
             catalog.Clear();
-            for (int kind = 0; kind < 2 && !stop.load(); ++kind)
+            for (int kind = 0; kind < 2 && !cancelled(); ++kind)
             {
                 const auto file = source.cache + ".vod-" + std::to_string(kind) + "-" +
                                   std::to_string(iptv::CustomSourceId({})) + ".sqlite3";
@@ -500,7 +492,7 @@ void Model::DiscoveryJob::run()
                 }
                 for (const auto item : catalog)
                 {
-                    if (stop.load())
+                    if (cancelled())
                         break;
                     add(source, kind == 0 ? SearchResult::Kind::movie : SearchResult::Kind::show,
                         item, std::string(item.name), std::string(item.group_title));
@@ -508,7 +500,6 @@ void Model::DiscoveryJob::run()
             }
         }
     }
-    done.store(true, std::memory_order_release);
 }
 
 Model::DiscoverySource Model::discovery_policy(std::uint64_t source) const

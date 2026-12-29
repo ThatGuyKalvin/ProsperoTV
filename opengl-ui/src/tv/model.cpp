@@ -168,6 +168,12 @@ Model::~Model()
     const jobs::AllowBlocking teardown("~Model");
     release_workers();
     wait_for_workers();
+    jobs_.shutdown();
+}
+
+void Model::shutdown()
+{
+    jobs_.shutdown();
 }
 
 std::string Model::path(const char *name) const
@@ -494,6 +500,7 @@ void Model::poll()
         if (refresh_needed())
             refresh();
     }
+    jobs_.poll();
 }
 
 // ---- the workers ----
@@ -504,7 +511,7 @@ void Model::poll()
 // asks for a cache file's turn (CacheGate), so a long save keeps nobody off the network.
 bool Model::network_free(const VodLibrary *except) const
 {
-    if (refreshing() || probe_ || probe_retired_)
+    if (refreshing() || !jobs_.view().network_free())
         return false;
     for (const auto *job : {guide_job_.get(), guide_retired_.get()})
         if (job && !job->left_network.load())
@@ -521,7 +528,8 @@ VodWait Model::waiting_for() const
             return wait;
     if (guide_retired_)
         return guide_retired_->left_network.load() ? VodWait::saving : VodWait::stopping;
-    return probe_retired_ ? VodWait::stopping : VodWait::download;
+    return jobs_.view().stopping(jobs::JobClass::address_check) != 0 ? VodWait::stopping
+                                                                     : VodWait::download;
 }
 bool Model::lists_idle(const VodLibrary *except) const
 {
@@ -570,14 +578,12 @@ unsigned Model::long_lists() const
 }
 bool Model::reap_workers()
 {
-    disposer_.poll();
     bool clear = !disposer_.busy();
     for (auto *library : {&vod_, &home_series_, &search_movies_, &search_shows_})
         clear &= library->settle_retired();
     clear &= reap_guide();
     clear &= reap_probe();
-    if (discovery_job_ && discovery_job_->stop.load())
-        clear &= reap_discovery();
+    clear &= jobs_.stats().stopping == 0;
     return clear;
 }
 void Model::release_workers()
@@ -602,7 +608,10 @@ void Model::wait_for_workers()
 {
     interrupt_files();
     while (!reap_workers())
+    {
+        jobs_.resend_cancels(); // jobs_.poll() does it in a frame; nothing polls here
         platform::sleep_ms(5);
+    }
     take_saved_lists();
 }
 
@@ -1751,92 +1760,99 @@ void Model::flush_host_health(bool now)
         (void)library_.save_host_health(row, host);
 }
 
-// One sign-in at a time, only while nothing else downloads; anything asked for stops it.
+// One sign-in at a time, only while nothing else downloads; anything asked for stops it
+// (Model::admit, Model::cancel_running).
+bool Model::probe_wanted() const
+{
+    return probe_held(refresh_queued_ || home_waiting_ || vod_.requested() ||
+                          home_series_.requested() || search_pending() || !vod_refetch_.empty() ||
+                          checking_source(),
+                      recording(), check_blocked_);
+}
+bool Model::probe_busy() const
+{
+    return probe_ && probe_->running() && !probe_->let_go();
+}
 void Model::poll_probe()
 {
-    if (probe_ && probe_->done.load(std::memory_order_acquire))
-        finish_probe(std::move(probe_));
-    const bool wanted = probe_held(refresh_queued_ || home_waiting_ || vod_.requested() ||
-                                       home_series_.requested() || search_pending() ||
-                                       !vod_refetch_.empty() || checking_source(),
-                                   recording(), check_blocked_);
-    if (probe_)
+    if (probe_ && probe_->ended())
+        finish_probe(*std::exchange(probe_, {}));
+    else if (probe_ && probe_->let_go())
+        probe_retired_.push_back(std::exchange(probe_, {}));
+    (void)reap_probe();
+    // Not while it would be refused: block_source_check() would cancel it in the same frame.
+    if (!probe_ && !probe_wanted() && library_.ready() &&
+        routes_.has_due_probe(platform::unix_time()))
     {
-        if (wanted)
-            stop_probe();
-        return;
+        probe_ = std::make_shared<ProbeJob>(this);
+        jobs_.submit(probe_);
     }
-    if (wanted || !network_free() || !lists_idle() || vod_refetching_ >= 0 || !library_.ready())
-        return;
+}
+// As it is admitted: the address to check, or none, and the job drops.
+bool Model::prepare_probe(ProbeJob &job)
+{
     const auto probe = routes_.next_probe(platform::unix_time());
     if (!probe)
-        return;
+        return false;
+    job.probe = *probe;
+    job.taken = true;
     const auto *source = saved_source(probe->row);
     std::string url;
-    auto job = std::make_unique<ProbeJob>();
     if (!source || source->kind != 2 ||
         !iptv::BuildXtreamApiUrl({source->url, source->username, source->password}, "", &url) ||
-        !iptv::RebaseUrl(url, source->url, probe->url, &job->url))
+        !iptv::RebaseUrl(url, source->url, probe->url, &job.url))
     {
-        routes_.probe_finished(*probe, HostRoutes::ProbeResult::refused, platform::unix_time(),
-                               "Sign-in refused");
-        return;
+        job.result = HostRoutes::ProbeResult::refused;
+        job.error = "Sign-in refused";
+        return false;
     }
     for (const auto &other : routes_.order(probe->row))
         if (std::string moved;
             other != probe->url && iptv::RebaseUrl(url, source->url, other, &moved))
-            job->others.emplace_back(std::move(moved), other);
-    job->probe = *probe;
-    job->http = *source;
-    job->http.url = probe->url;
-    job->thread = platform::thread_start(ProbeJob::work, job.get(), 512u * 1024u, "iptv-probe");
-    if (job->thread)
-        probe_ = std::move(job);
-    else
-        routes_.probe_finished(*probe, HostRoutes::ProbeResult::cancelled, platform::unix_time(),
-                               {});
+            job.others.emplace_back(std::move(moved), other);
+    job.http = *source;
+    job.http.url = probe->url;
+    return true;
 }
 
-// Lets it go without waiting; reaped by poll(). Whoever connects next asks releasing().
+// Lets it go without waiting; reported once it ends. Whoever connects next asks releasing().
 void Model::stop_probe()
 {
     if (!probe_)
         return;
-    probe_->stop.store(true, std::memory_order_release);
-    platform::network_cancel(probe_.get());
-    probe_retired_ = std::move(probe_);
-    (void)reap_probe();
+    jobs_.cancel(probe_);
+    if (probe_->ended())
+        finish_probe(*probe_);
+    else
+        probe_retired_.push_back(probe_);
+    probe_.reset();
 }
 bool Model::reap_probe()
 {
-    if (!probe_retired_)
-        return true;
-    if (!probe_retired_->done.load(std::memory_order_acquire))
-    {
-        platform::network_cancel(probe_retired_.get());
-        return false;
-    }
-    finish_probe(std::move(probe_retired_));
-    return true;
+    std::erase_if(probe_retired_,
+                  [&](const auto &job)
+                  {
+                      if (!job->ended())
+                          return false;
+                      finish_probe(*job);
+                      return true;
+                  });
+    return probe_retired_.empty();
 }
-void Model::finish_probe(std::unique_ptr<ProbeJob> job)
+void Model::finish_probe(ProbeJob &job)
 {
-    {
-        const jobs::KnownStall known("finish_probe join");
-        platform::thread_join(job->thread);
-    }
-    routes_.probe_finished(job->probe, job->result, platform::unix_time(), std::move(job->error));
+    if (job.taken)
+        routes_.probe_finished(job.probe, job.result, platform::unix_time(), std::move(job.error));
+    job.taken = false;
 }
 
 void Model::ProbeJob::run()
 {
     using Result = HostRoutes::ProbeResult;
-    if (!stop.load() && platform::network_init() == iptv::http::Status::ok)
+    if (!cancelled() && platform::network_init() == iptv::http::Status::ok)
     {
-        const iptv::http::RequestControl control{
-            [](void *self)
-            { return static_cast<ProbeJob *>(self)->stop.load(std::memory_order_acquire); }, this,
-            this};
+        const Resource network(*this);
+        const auto &control = request();
         iptv::http::RequestHeaders headers{http.user_agent.c_str(), http.referrer.c_str()};
         headers.extra_headers = http.extra_headers.c_str();
         headers.credential_origin = http.url.c_str();
@@ -1886,11 +1902,10 @@ void Model::ProbeJob::run()
         default:
             break;
         }
-        if (stop.load(std::memory_order_acquire))
+        if (cancelled())
             result = Result::cancelled;
         platform::network_shutdown();
     }
-    done.store(true, std::memory_order_release);
 }
 
 void *Model::refresh_entry(void *self)

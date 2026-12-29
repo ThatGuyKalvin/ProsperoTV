@@ -41,10 +41,10 @@ bool Model::schedule_programme(unsigned index, const Programme &p, bool record)
     job.recording = record;
     if (record)
     {
-        const auto drives = []
+        const auto drives = [this]
         {
             const jobs::KnownStall known("usb_drives schedule");
-            return usb_drives();
+            return usb_drives(usb_root_);
         }();
         if (drives.empty())
         {
@@ -194,10 +194,10 @@ void Model::poll_programme_jobs()
             programme_jobs_.finish(job.id, 3, "This source or channel was removed");
             continue;
         }
-        const auto drives = []
+        const auto drives = [this]
         {
             const jobs::KnownStall known("usb_drives recording");
-            return usb_drives();
+            return usb_drives(usb_root_);
         }();
         if (std::find(drives.begin(), drives.end(), job.drive) == drives.end())
         {

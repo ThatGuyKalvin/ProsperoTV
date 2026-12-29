@@ -2,6 +2,9 @@
 // Copyright (C) 2026 ThatGuyKalvin
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "iptv_http.h"
+#include "iptv_store.h"
+
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -10,6 +13,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ptv::jobs
@@ -106,6 +111,306 @@ using CheckpointHook = void (*)(const char *job, const char *point, std::uint64_
 void set_checkpoint_hook(CheckpointHook hook);
 void checkpoint(const char *job, const char *point, std::uint64_t id = 0,
                 const std::atomic<bool> *cancelled = nullptr);
+
+// ---- background jobs ----
+// What a job is, for its thread, its admission and what close() does to it.
+enum class JobClass : std::uint8_t
+{
+    channels,
+    home_episode,
+    on_demand,
+    search,
+    details,
+    list_read,
+    flush,
+    guide,
+    address_check,
+    discovery,
+    guide_load,
+    counts,
+    history,
+    programme_lookup,
+    usb_scan,
+    check_flush,
+    remove_files,
+    source_check,
+    preview,
+    image,
+    recording,
+    portal_link,
+    share,
+    free,
+    count,
+};
+// finish: runs on. interrupt: saves end early, the old file stays. cancel: let go.
+enum class OnClose : std::uint8_t
+{
+    cancel,
+    interrupt,
+    finish,
+};
+struct ClassInfo
+{
+    const char *name; // the thread's, and the job's at its checkpoints
+    std::size_t stack_bytes;
+    bool network_slot; // holds the app's one network turn from its start
+    bool big_results;
+    bool decoder;
+    OnClose on_close;
+};
+const ClassInfo &info(JobClass job_class);
+enum class Admit : std::uint8_t
+{
+    wait,
+    start,
+    drop,
+};
+namespace point
+{
+inline constexpr const char start[] = "start", end[] = "end", network_left[] = "network.left",
+                            save_begin[] = "save.begin", file_wait[] = "file.wait",
+                            read_open[] = "read.open", read_rows[] = "read.rows", parse[] = "parse",
+                            save_swap[] = "save.swap", batch[] = "batch";
+}
+
+class Scheduler;
+// One piece of background work on a thread of its own. Before run() returns it gives back every
+// external resource it took (connections, decoders, file turns): members hold memory only.
+class Job
+{
+  public:
+    explicit Job(JobClass job_class, std::int64_t source_row = 0, const void *tag = nullptr);
+    virtual ~Job();
+    Job(const Job &) = delete;
+    Job &operator=(const Job &) = delete;
+    // Worker.
+    virtual void run() = 0;
+    // UI thread, just before the thread starts. False drops the job unrun.
+    virtual bool admitted()
+    {
+        return true;
+    }
+    // Worker, after run(), when the owner let the job go; or the free worker.
+    virtual void release_results()
+    {
+    }
+
+    // ---- worker side ----
+    // Let go, and not saving yet.
+    bool cancelled() const;
+    // interrupt() or close(): ends saves too.
+    bool interrupted() const;
+    // A point tests can hold the job at. False once cancelled.
+    bool checkpoint(const char *point);
+    void leave_network();
+    // Running to saving; false when it was let go first.
+    bool begin_save();
+    // Owner this, cancelled() as the predicate.
+    const iptv::http::RequestControl &request() const
+    {
+        return request_;
+    }
+    // interrupted() || cancelled().
+    const iptv::StoreControl &store() const
+    {
+        return store_;
+    }
+    // Counts an external resource while it is held; none may be left when run() returns.
+    class Resource
+    {
+      public:
+        explicit Resource(Job &job);
+        ~Resource();
+        Resource(const Resource &) = delete;
+        Resource &operator=(const Resource &) = delete;
+
+      private:
+        Job &job_;
+    };
+    unsigned resources() const
+    {
+        return resources_.load(std::memory_order_acquire);
+    }
+
+    // ---- either side ----
+    // Results are readable; set after run() returns, or when it ended unrun.
+    bool ended() const
+    {
+        return ended_.load(std::memory_order_acquire);
+    }
+    bool queued() const;
+    bool running() const; // started, not ended, let go or not
+    bool saving() const;
+    bool on_network() const
+    {
+        return on_network_.load(std::memory_order_acquire);
+    }
+    bool let_go() const;
+    // run() was called.
+    bool ran() const
+    {
+        return ran_.load(std::memory_order_acquire);
+    }
+    std::uint64_t id() const
+    {
+        return id_;
+    }
+    JobClass job_class() const
+    {
+        return class_;
+    }
+    std::int64_t source() const
+    {
+        return source_;
+    }
+    const void *tag() const
+    {
+        return tag_;
+    }
+    const std::vector<std::string> &files() const
+    {
+        return files_;
+    }
+
+  private:
+    friend class Scheduler;
+    static void *trampoline(void *launch);
+    void end_unrun();
+    enum Flag : unsigned
+    {
+        flag_queued = 1u,
+        flag_started = 2u,
+        flag_let_go = 4u,
+        flag_saving = 8u,
+        flag_finishing = 16u,
+    };
+    const JobClass class_;
+    const std::int64_t source_;
+    const void *const tag_;
+    const std::uint64_t id_;
+    std::uint64_t sequence_ = 0; // submit order
+    std::vector<std::string> files_;
+    std::atomic<unsigned> flags_{0};
+    std::atomic<bool> ended_{false}, ran_{false}, on_network_{false}, interrupted_{false};
+    std::atomic<bool> cancel_flag_{false}; // cancelled(), for the checkpoint hook
+    std::atomic<unsigned> resources_{0};
+    iptv::http::RequestControl request_;
+    iptv::StoreControl store_;
+};
+
+// What the scheduler holds, for admission. UI thread.
+class View
+{
+  public:
+    explicit View(const Scheduler &scheduler) : scheduler_(&scheduler)
+    {
+    }
+    // Nobody holds the network turn but `except_tag`'s jobs; let-go holders count.
+    bool network_free(const void *except_tag = nullptr) const;
+    unsigned queued(JobClass job_class) const;
+    unsigned running(JobClass job_class) const;  // not let go
+    unsigned stopping(JobClass job_class) const; // let go, not ended
+    unsigned stopping() const;
+    bool freeing() const;
+
+  private:
+    const Scheduler *scheduler_;
+};
+
+// Model's rules for its jobs (model_jobs.cpp). UI thread, inside Scheduler::poll().
+class Policy
+{
+  public:
+    virtual Admit admit(const Job &job, const View &view) = 0;
+    virtual bool cancel_running(const Job &job, const View &view) = 0;
+    // rank << 16 | source position; lower first.
+    virtual std::uint32_t order(const Job &job) const = 0;
+
+  protected:
+    ~Policy() = default;
+};
+
+// Starts admitted jobs on detached threads and never waits for one, but in shutdown().
+// UI thread, except dispose() and freeing().
+class Scheduler
+{
+  public:
+    explicit Scheduler(Policy *policy);
+    ~Scheduler(); // shutdown()
+    Scheduler(const Scheduler &) = delete;
+    Scheduler &operator=(const Scheduler &) = delete;
+    std::uint64_t submit(std::shared_ptr<Job> job, std::vector<std::string> files = {});
+    // Starts at once: no admission, close() ignored.
+    void run_now(std::shared_ptr<Job> job);
+    // Never waits. Queued: ended unrun. Running: let go, its requests cancelled. Ended: handed
+    // to the free worker.
+    void cancel(const std::shared_ptr<Job> &job);
+    void cancel_class(JobClass job_class, std::int64_t source = 0);
+    // Jobs with a file that starts so; empty: all.
+    void interrupt(std::string_view prefix = {});
+    // Re-sends cancels, cancels by the policy, admits. Never waits.
+    void poll();
+    // network_cancel() again for each job let go and still on the network.
+    void resend_cancels();
+    // OnClose for each running job; nothing is admitted until open(). Returns at once.
+    void close();
+    void open();
+    bool closed() const
+    {
+        return closed_;
+    }
+    void hold_admission(bool on);
+    // Freed on the free worker, which starts itself; any thread.
+    void dispose(std::shared_ptr<const void> item);
+    bool freeing() const;
+    View view() const
+    {
+        return View(*this);
+    }
+    // Live threads: jobs and the free worker.
+    unsigned alive() const;
+    // Job threads of the classes with `flag`, until each has let go of its job (~Job included).
+    unsigned alive_with(bool ClassInfo::*flag) const;
+    struct Stats
+    {
+        unsigned queued, running, stopping, saving, alive;
+        std::uint64_t submitted; // since the scheduler was made
+    };
+    Stats stats() const;
+    // Interrupts and cancels all, then sleeps until alive() is 0. The only wait.
+    void shutdown();
+
+    struct Core;
+
+  private:
+    friend class View;
+    void launch(const std::shared_ptr<Job> &job);
+    void unqueue(const Job &job);
+    // Copies the UI thread holds for a moment. A copy left the last owner, because the job's
+    // thread let go of it meanwhile, is freed on the free worker: ~Job never runs on the UI thread.
+    struct Started
+    {
+        explicit Started(std::shared_ptr<Core> core) : core(std::move(core))
+        {
+        }
+        ~Started();
+        Started(Started &&) = default;
+        Started &operator=(Started &&) = delete;
+        Started(const Started &) = delete;
+        Started &operator=(const Started &) = delete;
+        std::vector<std::shared_ptr<Job>> jobs;
+        std::shared_ptr<Core> core;
+    };
+    // Started and not gone; a job whose last owner was its thread is gone when it ends.
+    Started started() const;
+    template <class Test> unsigned count_started(Test test) const;
+    Policy *policy_;
+    std::shared_ptr<Core> core_;
+    std::vector<std::shared_ptr<Job>> queue_;
+    std::vector<std::weak_ptr<Job>> active_; // weak: ~Job runs on its thread, not here
+    std::uint64_t sequence_ = 0;
+    bool closed_ = false, held_ = false;
+};
 } // namespace ptv::jobs
 
 namespace ptv
@@ -198,24 +503,25 @@ class CacheTurn
     bool held_;
 };
 
-// Frees long lists away from the frame loop. Frame loop only.
+// Frees long lists away from the frame loop, on the scheduler's free worker.
 class Disposer
 {
   public:
-    ~Disposer();
-    void add(std::shared_ptr<const void> item);
-    void poll();
+    explicit Disposer(jobs::Scheduler &jobs) : jobs_(jobs)
+    {
+    }
+    void add(std::shared_ptr<const void> item)
+    {
+        if (item)
+            jobs_.dispose(std::move(item));
+    }
     // Something is still in memory: a new long list waits for it.
     bool busy() const
     {
-        return thread_ != nullptr || !waiting_.empty();
+        return jobs_.freeing();
     }
-    void wait();
 
   private:
-    static void *work(void *self);
-    std::vector<std::shared_ptr<const void>> waiting_, freeing_;
-    std::atomic<bool> done_{false};
-    void *thread_ = nullptr;
+    jobs::Scheduler &jobs_;
 };
 } // namespace ptv

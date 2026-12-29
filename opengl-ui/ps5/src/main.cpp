@@ -847,6 +847,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
                 script.closing("the update is staged");
                 app.stop_preview();
                 model.close();
+                model.shutdown(); // every job's NetworkShutdown before static destructors
                 audio_out.stop();
                 iptv_tv_remote_close();
                 pad.close();
@@ -859,6 +860,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
                 say("[TV] closing: the test script ended");
                 app.stop_preview();
                 model.close();
+                model.shutdown(); // every job's NetworkShutdown before static destructors
                 audio_out.stop();
                 iptv_tv_remote_close();
                 pad.close();

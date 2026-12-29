@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <thread>
 
 namespace
@@ -699,6 +700,72 @@ TEST_F(SourceHostsTest, TheProbeWaitsForRecordingsPreviewsAndOtherDownloads)
     EXPECT_TRUE(poll_until([&] { return model.probe_busy(); }));
     model.close();
     EXPECT_EQ(model.source_hosts(3)[0].failures, 1u);
+}
+
+// A probe let go is reported before the next one takes an address, or next_probe() hands out the
+// same one again: here the let-go probe's thread ends inside the frame, after poll_probe() looked
+// for it and before the scheduler admits the next.
+TEST_F(SourceHostsTest, TheNextProbeWaitsUntilTheOneLetGoIsReported)
+{
+    const std::uint64_t start = 1900000000;
+    host::set_unix_time(start);
+    host::set_host_down(kA, true, -10007);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(settle(model));
+    ASSERT_EQ(model.active_source_host(3), kB);
+    host::set_host_down(kA, false); // its probe reaches the transfer
+    const auto probes = []
+    {
+        const auto threads = host::started_threads();
+        return std::count_if(threads.begin(), threads.end(),
+                             [](const auto &thread) { return thread.name == "iptv-probe"; });
+    };
+    const auto waited = [](const std::function<bool()> &done)
+    {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!done())
+        {
+            if (std::chrono::steady_clock::now() > until)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    };
+    const auto transfer = host::hold({"iptv-probe", "network.transfer"});
+    const auto end = host::hold({"iptv-probe", "end"});
+    host::set_unix_time(start + 200); // the first address is due for a probe
+    for (int i = 0; i < 500 && !host::held(transfer); ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_TRUE(host::held(transfer));
+    ASSERT_TRUE(model.probe_busy());
+    const auto before = probes();
+    model.block_source_check(true);  // let go
+    model.block_source_check(false); // and the next one is due at once
+    bool ended = false;
+    // The frame's first cancel is the scheduler's own, just before it admits.
+    host::on_next_cancel(
+        [&]
+        {
+            host::release(transfer);
+            ended = waited([&] { return host::held(end); });
+            host::release(end);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50)); // ended, thread gone
+        });
+    model.poll();
+    ASSERT_TRUE(ended);
+    EXPECT_EQ(probes(), before); // queued until the one let go is reported
+    for (int i = 0; i < 500 && probes() == before; ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_EQ(probes(), before + 1);
+    ASSERT_TRUE(settle(model));
+    model.close();
 }
 
 TEST_F(SourceHostsTest, PlaybackCreditsTheAddressThePlayerMovedTo)

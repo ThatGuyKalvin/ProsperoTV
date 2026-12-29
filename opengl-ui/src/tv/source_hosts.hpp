@@ -95,6 +95,8 @@ class HostRoutes
     bool has_dirty() const;
     // The next probe due: a "Check now" address, or an address ahead of the active one.
     std::optional<Probe> next_probe(std::uint64_t now);
+    // next_probe() would give one; nothing is taken.
+    bool has_due_probe(std::uint64_t now) const;
     void probe_finished(const Probe &probe, ProbeResult result, std::uint64_t now,
                         std::string error);
     // Queues a probe of every enabled address of the row, or of the one named.

@@ -5,9 +5,12 @@
 #include "tv/diag.hpp"
 #include "tv/platform.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
+#include <memory>
 #include <string_view>
 #include <utility>
 #if defined(__linux__)
@@ -236,6 +239,590 @@ void checkpoint(const char *job, const char *point, std::uint64_t id,
     if (const auto hook = g_hook.load(std::memory_order_relaxed))
         hook(job, point, id, cancelled);
 }
+
+// ---- background jobs ----
+namespace
+{
+constexpr std::size_t kKiB = 1024u, kMiB = 1024u * 1024u;
+// name, stack, network slot, big results, decoder, on close
+constexpr ClassInfo kClasses[] = {
+    {"iptv-catalog", 4 * kMiB, true, true, false, OnClose::interrupt},      // channels
+    {"ptv-vod", 2 * kMiB, true, true, false, OnClose::interrupt},           // home_episode
+    {"ptv-vod", 2 * kMiB, true, true, false, OnClose::interrupt},           // on_demand
+    {"ptv-vod", 2 * kMiB, true, true, false, OnClose::interrupt},           // search
+    {"ptv-vod", 2 * kMiB, true, false, false, OnClose::cancel},             // details
+    {"ptv-vod", 2 * kMiB, false, true, false, OnClose::interrupt},          // list_read
+    {"ptv-vod", 2 * kMiB, false, true, false, OnClose::interrupt},          // flush
+    {"iptv-guide", 2 * kMiB, true, true, false, OnClose::interrupt},        // guide
+    {"iptv-probe", 512 * kKiB, true, false, false, OnClose::cancel},        // address_check
+    {"ptv-search", 512 * kKiB, false, true, false, OnClose::cancel},        // discovery
+    {"ptv-guide-load", 1 * kMiB, false, true, false, OnClose::interrupt},   // guide_load
+    {"ptv-counts", 512 * kKiB, false, false, false, OnClose::interrupt},    // counts
+    {"ptv-history", 512 * kKiB, false, false, false, OnClose::interrupt},   // history
+    {"ptv-programmes", 512 * kKiB, false, true, false, OnClose::interrupt}, // programme_lookup
+    {"ptv-usb", 512 * kKiB, false, false, false, OnClose::cancel},          // usb_scan
+    {"ptv-check-flush", 512 * kKiB, false, false, false, OnClose::finish},  // check_flush
+    {"ptv-remove", 512 * kKiB, false, false, false, OnClose::finish},       // remove_files
+    {"ptv-check", 2 * kMiB, false, false, false, OnClose::cancel},          // source_check
+    {"ptv-preview", 2 * kMiB, false, false, true, OnClose::cancel},         // preview
+    {"ptv-image", 1 * kMiB, false, false, false, OnClose::cancel},          // image
+    {"iptv-record", 2 * kMiB, false, false, false, OnClose::finish},        // recording
+    {"ptv-portal-link", 2 * kMiB, false, false, false, OnClose::cancel},    // portal_link
+    {"ptv-share", 2 * kMiB, false, false, false, OnClose::cancel},          // share
+    {"ptv-free", 256 * kKiB, false, false, false, OnClose::finish},         // free
+};
+static_assert(std::size(kClasses) == static_cast<std::size_t>(JobClass::count));
+
+std::atomic<std::uint64_t> g_next_job{1};
+
+// A job let go after it ended: its results go on the free worker.
+struct ReleaseOnFree
+{
+    std::shared_ptr<Job> job;
+    ~ReleaseOnFree()
+    {
+        if (job)
+            job->release_results();
+    }
+    explicit ReleaseOnFree(std::shared_ptr<Job> job) : job(std::move(job))
+    {
+    }
+    ReleaseOnFree(const ReleaseOnFree &) = delete;
+    ReleaseOnFree &operator=(const ReleaseOnFree &) = delete;
+};
+} // namespace
+
+const ClassInfo &info(JobClass job_class)
+{
+    return kClasses[static_cast<std::size_t>(job_class)];
+}
+
+// What outlives the Scheduler while its threads end: they hold it too.
+struct Scheduler::Core
+{
+    mutable std::mutex mutex;
+    unsigned alive = 0;
+    // Job threads by class, from launch until the trampoline has let go of its job.
+    std::array<unsigned, static_cast<std::size_t>(JobClass::count)> live{};
+    std::vector<std::shared_ptr<const void>> freeing;
+    bool free_alive = false;
+    std::vector<void *> undetached; // joined by shutdown() alone
+};
+
+namespace
+{
+struct Launch
+{
+    std::shared_ptr<Job> job;
+    std::shared_ptr<Scheduler::Core> core;
+};
+
+void *free_work(void *argument)
+{
+    const std::unique_ptr<std::shared_ptr<Scheduler::Core>> held(
+        static_cast<std::shared_ptr<Scheduler::Core> *>(argument));
+    auto &core = **held;
+    for (;;)
+    {
+        std::vector<std::shared_ptr<const void>> items;
+        {
+            const std::lock_guard lock(core.mutex);
+            if (core.freeing.empty())
+            {
+                core.free_alive = false;
+                --core.alive;
+                return nullptr;
+            }
+            items.swap(core.freeing);
+        }
+        items.clear();
+    }
+}
+
+void detach(Scheduler::Core &core, void *thread, const char *name)
+{
+    if (platform::thread_detach(thread) == 0)
+        return;
+    diag::log("[jobs] %s: detach failed; joined at shutdown", name);
+    const std::lock_guard lock(core.mutex);
+    core.undetached.push_back(thread);
+}
+
+// Freed on the free worker, which starts itself when none is alive.
+void dispose_on(const std::shared_ptr<Scheduler::Core> &core, std::shared_ptr<const void> item)
+{
+    if (!item)
+        return;
+    {
+        const std::lock_guard lock(core->mutex);
+        core->freeing.push_back(std::move(item));
+        if (core->free_alive)
+            return;
+        core->free_alive = true;
+        ++core->alive;
+    }
+    const auto &about = info(JobClass::free);
+    auto *held = new std::shared_ptr<Scheduler::Core>(core);
+    if (void *thread = platform::thread_start(free_work, held, about.stack_bytes, about.name))
+    {
+        detach(*core, thread, about.name);
+        return;
+    }
+    delete held;
+    std::vector<std::shared_ptr<const void>> items; // no worker to be had: here, then
+    {
+        const std::lock_guard lock(core->mutex);
+        items.swap(core->freeing);
+        core->free_alive = false;
+        --core->alive;
+    }
+}
+
+// The UI thread is done with a job it copied out of active_. When the job's thread let go of it
+// meanwhile, this copy is the last: ~Job goes to the free worker, never the UI thread.
+void put_down(const std::shared_ptr<Scheduler::Core> &core, std::shared_ptr<Job> &&job)
+{
+    if (job && job.use_count() == 1)
+        dispose_on(core, std::move(job));
+    job.reset();
+}
+} // namespace
+
+Job::Job(JobClass job_class, std::int64_t source_row, const void *tag)
+    : class_(job_class), source_(source_row), tag_(tag), id_(g_next_job.fetch_add(1)),
+      request_{[](void *self) { return static_cast<const Job *>(self)->cancelled(); }, this, this},
+      store_{[](void *self)
+             {
+                 const auto *job = static_cast<const Job *>(self);
+                 return job->interrupted() || job->cancelled();
+             },
+             this}
+{
+}
+Job::~Job() = default;
+
+bool Job::cancelled() const
+{
+    const unsigned flags = flags_.load(std::memory_order_acquire);
+    return (flags & flag_let_go) != 0 && (flags & flag_saving) == 0;
+}
+bool Job::interrupted() const
+{
+    return interrupted_.load(std::memory_order_acquire);
+}
+bool Job::checkpoint(const char *at)
+{
+    jobs::checkpoint(info(class_).name, at, id_, &cancel_flag_);
+    return !cancelled();
+}
+void Job::leave_network()
+{
+    on_network_.store(false, std::memory_order_release);
+}
+bool Job::begin_save()
+{
+    unsigned flags = flags_.load(std::memory_order_acquire);
+    do
+    {
+        if ((flags & flag_let_go) != 0)
+            return false;
+    } while (!flags_.compare_exchange_weak(flags, flags | flag_saving, std::memory_order_acq_rel));
+    return true;
+}
+bool Job::queued() const
+{
+    return (flags_.load(std::memory_order_acquire) & flag_queued) != 0 && !ended();
+}
+bool Job::running() const
+{
+    return (flags_.load(std::memory_order_acquire) & flag_started) != 0 && !ended();
+}
+bool Job::saving() const
+{
+    return (flags_.load(std::memory_order_acquire) & flag_saving) != 0 && !ended();
+}
+bool Job::let_go() const
+{
+    return (flags_.load(std::memory_order_acquire) & flag_let_go) != 0;
+}
+void Job::end_unrun()
+{
+    flags_.fetch_and(~flag_queued, std::memory_order_acq_rel);
+    on_network_.store(false, std::memory_order_release);
+    ended_.store(true, std::memory_order_release);
+}
+
+Job::Resource::Resource(Job &job) : job_(job)
+{
+    job_.resources_.fetch_add(1, std::memory_order_acq_rel);
+}
+Job::Resource::~Resource()
+{
+    job_.resources_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void *Job::trampoline(void *argument)
+{
+    std::shared_ptr<Job> job;
+    std::shared_ptr<Scheduler::Core> core;
+    {
+        const std::unique_ptr<Launch> launch(static_cast<Launch *>(argument));
+        job = std::move(launch->job);
+        core = std::move(launch->core);
+    }
+    const char *name = info(job->class_).name;
+    (void)job->checkpoint(point::start);
+    job->ran_.store(true, std::memory_order_release);
+    job->run();
+    if (const auto left = job->resources(); left != 0)
+    {
+        diag::log("[jobs] %s ended its run holding %u resource(s)", name, left);
+        if (mode() == Mode::abort)
+        {
+            if (const auto flush = g_flush.load())
+                flush();
+            std::abort();
+        }
+    }
+    // A cancel() from here on hands the results to the free worker instead.
+    if ((job->flags_.fetch_or(flag_finishing, std::memory_order_acq_rel) & flag_let_go) != 0)
+        job->release_results();
+    (void)job->checkpoint(point::end);
+    job->on_network_.store(false, std::memory_order_release);
+    const auto live = static_cast<std::size_t>(job->class_);
+    job->ended_.store(true, std::memory_order_release);
+    job.reset(); // ~Job may run here, and is counted as alive
+    {
+        const std::lock_guard lock(core->mutex);
+        --core->alive;
+        --core->live[live];
+    }
+    return nullptr;
+}
+
+template <class Test> unsigned Scheduler::count_started(Test test) const
+{
+    unsigned count = 0;
+    for (const auto &weak : active_)
+    {
+        auto job = weak.lock();
+        if (job && test(*job))
+            ++count;
+        put_down(core_, std::move(job));
+    }
+    return count;
+}
+Scheduler::Started::~Started()
+{
+    for (auto &job : jobs)
+        put_down(core, std::move(job));
+}
+Scheduler::Started Scheduler::started() const
+{
+    Started started(core_);
+    for (const auto &weak : active_)
+    {
+        auto job = weak.lock();
+        if (job && !job->ended())
+            started.jobs.push_back(std::move(job));
+        else
+            put_down(core_, std::move(job));
+    }
+    return started;
+}
+
+bool View::network_free(const void *except_tag) const
+{
+    return scheduler_->count_started(
+               [&](const Job &job) {
+                   return job.on_network() && (except_tag == nullptr || job.tag() != except_tag);
+               }) == 0;
+}
+unsigned View::queued(JobClass job_class) const
+{
+    return static_cast<unsigned>(std::count_if(scheduler_->queue_.begin(), scheduler_->queue_.end(),
+                                               [&](const auto &job)
+                                               { return job->job_class() == job_class; }));
+}
+unsigned View::running(JobClass job_class) const
+{
+    return scheduler_->count_started(
+        [&](const Job &job)
+        { return job.job_class() == job_class && job.running() && !job.let_go(); });
+}
+unsigned View::stopping(JobClass job_class) const
+{
+    return scheduler_->count_started(
+        [&](const Job &job)
+        { return job.job_class() == job_class && job.running() && job.let_go(); });
+}
+unsigned View::stopping() const
+{
+    return scheduler_->count_started([](const Job &job) { return job.running() && job.let_go(); });
+}
+bool View::freeing() const
+{
+    return scheduler_->freeing();
+}
+
+Scheduler::Scheduler(Policy *policy) : policy_(policy), core_(std::make_shared<Core>())
+{
+}
+Scheduler::~Scheduler()
+{
+    shutdown();
+}
+
+std::uint64_t Scheduler::submit(std::shared_ptr<Job> job, std::vector<std::string> files)
+{
+    if (!job)
+        return 0;
+    job->files_ = std::move(files);
+    job->sequence_ = sequence_++;
+    job->flags_.fetch_or(Job::flag_queued, std::memory_order_acq_rel);
+    const auto id = job->id();
+    queue_.push_back(std::move(job));
+    return id;
+}
+void Scheduler::run_now(std::shared_ptr<Job> job)
+{
+    if (job)
+        launch(job);
+}
+
+void Scheduler::unqueue(const Job &job)
+{
+    std::erase_if(queue_, [&](const auto &queued) { return queued.get() == &job; });
+}
+
+void Scheduler::cancel(const std::shared_ptr<Job> &job)
+{
+    if (!job)
+        return;
+    if (job->ended())
+    {
+        if ((job->flags_.fetch_or(Job::flag_let_go) & Job::flag_let_go) == 0 && job->ran())
+            dispose(std::make_shared<ReleaseOnFree>(job));
+        return;
+    }
+    const unsigned before = job->flags_.fetch_or(Job::flag_let_go, std::memory_order_acq_rel);
+    if ((before & Job::flag_let_go) != 0)
+        return;
+    if ((before & Job::flag_saving) == 0)
+        job->cancel_flag_.store(true, std::memory_order_release);
+    if ((before & Job::flag_queued) != 0 && (before & Job::flag_started) == 0)
+    {
+        unqueue(*job);
+        job->end_unrun();
+        return;
+    }
+    if ((before & Job::flag_finishing) != 0)
+    {
+        dispose(std::make_shared<ReleaseOnFree>(job)); // past its own release_results()
+        return;
+    }
+    if (job->on_network())
+        platform::network_cancel(job.get());
+}
+void Scheduler::cancel_class(JobClass job_class, std::int64_t source)
+{
+    Started chosen(core_);
+    auto all = started();
+    all.jobs.insert(all.jobs.end(), queue_.begin(), queue_.end());
+    for (const auto &job : all.jobs)
+        if (job->job_class() == job_class && (source == 0 || job->source() == source))
+            chosen.jobs.push_back(job);
+    for (const auto &job : chosen.jobs)
+        if (!job->ended())
+            cancel(job);
+}
+void Scheduler::interrupt(std::string_view prefix)
+{
+    auto all = started();
+    all.jobs.insert(all.jobs.end(), queue_.begin(), queue_.end());
+    for (const auto &job : all.jobs)
+        if (prefix.empty() ||
+            std::any_of(job->files_.begin(), job->files_.end(),
+                        [&](const std::string &file) { return file.starts_with(prefix); }))
+            job->interrupted_.store(true, std::memory_order_release);
+}
+
+void Scheduler::resend_cancels()
+{
+    for (const auto &job : started().jobs)
+        if (job->let_go() && job->on_network())
+            platform::network_cancel(job.get());
+}
+
+void Scheduler::poll()
+{
+    std::erase_if(active_,
+                  [&](const auto &weak)
+                  {
+                      auto job = weak.lock();
+                      const bool gone = !job || job->ended();
+                      put_down(core_, std::move(job));
+                      return gone;
+                  });
+    resend_cancels();
+    if (policy_ != nullptr)
+        for (const auto &job : started().jobs)
+            if (!job->let_go() && policy_->cancel_running(*job, view()))
+                cancel(job);
+    if (closed_ || held_ || queue_.empty())
+        return;
+    auto waiting = queue_;
+    std::stable_sort(waiting.begin(), waiting.end(),
+                     [&](const auto &first, const auto &second)
+                     {
+                         const auto a = policy_ ? policy_->order(*first) : 0u;
+                         const auto b = policy_ ? policy_->order(*second) : 0u;
+                         return a != b ? a < b : first->sequence_ < second->sequence_;
+                     });
+    for (const auto &job : waiting)
+    {
+        if (!job->queued())
+            continue;
+        const auto admit = policy_ ? policy_->admit(*job, view()) : Admit::start;
+        if (admit == Admit::wait)
+            continue;
+        if (admit == Admit::drop)
+        {
+            unqueue(*job);
+            job->end_unrun();
+            continue;
+        }
+        if (info(job->job_class()).network_slot && !view().network_free(job->tag()))
+            continue;
+        unqueue(*job);
+        launch(job);
+    }
+}
+
+void Scheduler::launch(const std::shared_ptr<Job> &job)
+{
+    if (!job->admitted())
+    {
+        job->end_unrun();
+        return;
+    }
+    const auto &about = info(job->job_class());
+    job->on_network_.store(about.network_slot, std::memory_order_release);
+    job->flags_.fetch_or(Job::flag_started, std::memory_order_acq_rel);
+    job->flags_.fetch_and(~Job::flag_queued, std::memory_order_acq_rel);
+    active_.push_back(job);
+    const auto live = static_cast<std::size_t>(job->job_class());
+    {
+        const std::lock_guard lock(core_->mutex);
+        ++core_->alive;
+        ++core_->live[live];
+    }
+    auto launch = std::make_unique<Launch>(Launch{job, core_});
+    void *thread =
+        platform::thread_start(&Job::trampoline, launch.get(), about.stack_bytes, about.name);
+    if (thread == nullptr)
+    {
+        launch.reset();
+        diag::log("[jobs] %s: no thread", about.name);
+        {
+            const std::lock_guard lock(core_->mutex);
+            --core_->alive;
+            --core_->live[live];
+        }
+        job->end_unrun();
+        return;
+    }
+    (void)launch.release(); // the thread's now
+    detach(*core_, thread, about.name);
+}
+
+void Scheduler::close()
+{
+    closed_ = true;
+    for (const auto &job : started().jobs)
+    {
+        switch (info(job->job_class()).on_close)
+        {
+        case OnClose::cancel:
+            cancel(job);
+            break;
+        case OnClose::interrupt:
+            job->interrupted_.store(true, std::memory_order_release);
+            break;
+        case OnClose::finish:
+            break;
+        }
+    }
+}
+void Scheduler::open()
+{
+    closed_ = false;
+}
+void Scheduler::hold_admission(bool on)
+{
+    held_ = on;
+}
+
+void Scheduler::dispose(std::shared_ptr<const void> item)
+{
+    dispose_on(core_, std::move(item));
+}
+bool Scheduler::freeing() const
+{
+    const std::lock_guard lock(core_->mutex);
+    return core_->free_alive || !core_->freeing.empty();
+}
+
+unsigned Scheduler::alive() const
+{
+    const std::lock_guard lock(core_->mutex);
+    return core_->alive;
+}
+unsigned Scheduler::alive_with(bool ClassInfo::*flag) const
+{
+    unsigned count = 0;
+    const std::lock_guard lock(core_->mutex);
+    for (std::size_t i = 0; i < core_->live.size(); ++i)
+        if (info(static_cast<JobClass>(i)).*flag)
+            count += core_->live[i];
+    return count;
+}
+Scheduler::Stats Scheduler::stats() const
+{
+    Stats stats{static_cast<unsigned>(queue_.size()), 0, 0, 0, alive(), sequence_};
+    for (const auto &job : started().jobs)
+    {
+        ++(job->let_go() ? stats.stopping : stats.running);
+        stats.saving += job->saving() ? 1u : 0u;
+    }
+    return stats;
+}
+
+void Scheduler::shutdown()
+{
+    closed_ = true;
+    for (const auto &job : std::exchange(queue_, {}))
+        job->end_unrun();
+    for (const auto &job : started().jobs)
+    {
+        job->interrupted_.store(true, std::memory_order_release);
+        cancel(job);
+    }
+    const AllowBlocking teardown("shutdown");
+    while (alive() != 0)
+    {
+        resend_cancels();
+        platform::sleep_ms(5);
+    }
+    std::vector<void *> undetached;
+    {
+        const std::lock_guard lock(core_->mutex);
+        undetached.swap(core_->undetached);
+    }
+    for (void *thread : undetached)
+        platform::thread_join(thread);
+    active_.clear();
+}
 } // namespace ptv::jobs
 
 namespace ptv
@@ -314,45 +901,4 @@ void CacheGate::wait_until_free(const std::string &prefix)
     }
 }
 
-Disposer::~Disposer()
-{
-    const jobs::AllowBlocking teardown("~Disposer");
-    wait();
-}
-void Disposer::add(std::shared_ptr<const void> item)
-{
-    if (item)
-        waiting_.push_back(std::move(item));
-}
-void Disposer::poll()
-{
-    if (thread_ && done_.load())
-    {
-        const jobs::KnownStall known("Disposer::poll join");
-        platform::thread_join(thread_);
-        thread_ = nullptr;
-    }
-    if (thread_ || waiting_.empty())
-        return;
-    freeing_.swap(waiting_);
-    done_.store(false);
-    thread_ = platform::thread_start(work, this, 256u * 1024u, "ptv-free");
-    if (!thread_)
-        freeing_.clear(); // no worker to be had: here, then
-}
-void Disposer::wait()
-{
-    if (thread_)
-        platform::thread_join(thread_);
-    thread_ = nullptr;
-    freeing_.clear();
-    waiting_.clear();
-}
-void *Disposer::work(void *self)
-{
-    auto &disposer = *static_cast<Disposer *>(self);
-    disposer.freeing_.clear();
-    disposer.done_.store(true);
-    return nullptr;
-}
 } // namespace ptv

@@ -12,7 +12,10 @@
 #include <atomic>
 #include <cstdio>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -309,6 +312,581 @@ TEST_F(JobHolds, HoldWorkerStillWorks)
     const ptv::jobs::AllowBlocking test("test");
     ptv::platform::thread_join(thread);
     EXPECT_FALSE(host::worker_held());
+}
+
+// ---- the scheduler ----
+using ptv::jobs::Admit;
+using ptv::jobs::JobClass;
+
+std::uintptr_t this_thread()
+{
+    return ptv::platform::current_thread();
+}
+
+// Thread ids come back once a thread has ended; this does not.
+thread_local bool t_ran_a_job = false;
+
+// A job whose body the test writes; it says where it ran and where its results went.
+struct Fake : ptv::jobs::Job
+{
+    explicit Fake(JobClass job_class = JobClass::address_check, std::int64_t source = 0)
+        : Job(job_class, source)
+    {
+    }
+    std::function<void(Fake &)> body;
+    int result = 0;
+    std::atomic<bool> finished{false};
+    std::atomic<std::uintptr_t> run_thread{0}, release_thread{0};
+    std::atomic<int> releases{0};
+    std::atomic<bool> released_where_run{false};
+    void run() override
+    {
+        t_ran_a_job = true;
+        run_thread.store(this_thread());
+        if (body)
+            body(*this);
+        result = 42;
+        finished.store(true);
+    }
+    void release_results() override
+    {
+        release_thread.store(this_thread());
+        released_where_run.store(t_ran_a_job);
+        releases.fetch_add(1);
+    }
+};
+
+struct FakePolicy : ptv::jobs::Policy
+{
+    std::function<Admit(const ptv::jobs::Job &, const ptv::jobs::View &)> admits;
+    std::function<std::uint32_t(const ptv::jobs::Job &)> orders;
+    std::function<bool(const ptv::jobs::Job &)> cancels;
+    Admit admit(const ptv::jobs::Job &job, const ptv::jobs::View &view) override
+    {
+        return admits ? admits(job, view) : Admit::start;
+    }
+    bool cancel_running(const ptv::jobs::Job &job, const ptv::jobs::View &) override
+    {
+        return cancels && cancels(job);
+    }
+    std::uint32_t order(const ptv::jobs::Job &job) const override
+    {
+        return orders ? orders(job) : 0u;
+    }
+};
+
+class Scheduler : public UiThreadChecked
+{
+  protected:
+    void SetUp() override
+    {
+        host::reset();
+    }
+    void TearDown() override
+    {
+        host::reset(); // lets go whatever a failed test still holds
+        jobs.shutdown();
+    }
+    // The job is held at `point` of its body, by id.
+    static std::shared_ptr<Fake> held_at(const char *point)
+    {
+        auto job = std::make_shared<Fake>();
+        job->body = [point](Fake &self) { (void)self.checkpoint(point); };
+        return job;
+    }
+    // True when `call` came back while `hold` still held; a call that waits is let go after a
+    // second, so the test fails instead of hanging.
+    static bool returns_while_held(unsigned hold, const std::function<void()> &call)
+    {
+        std::atomic<bool> finished{false}, let_go{false};
+        std::thread watchdog(
+            [&]
+            {
+                if (!soon([&] { return finished.load(); }, std::chrono::seconds(1)))
+                {
+                    let_go.store(true);
+                    host::release(hold);
+                }
+            });
+        call();
+        finished.store(true);
+        watchdog.join();
+        return !let_go.load() && host::held(hold);
+    }
+    bool poll_until(const std::function<bool()> &done)
+    {
+        return soon(
+            [&]
+            {
+                jobs.poll();
+                return done();
+            });
+    }
+    FakePolicy policy;
+    ptv::jobs::Scheduler jobs{&policy};
+};
+
+TEST_F(Scheduler, CancelNeverWaits)
+{
+    auto job = held_at("network.transfer");
+    const auto hold = host::hold({"iptv-probe", "network.transfer"});
+    jobs.submit(job);
+    ASSERT_TRUE(poll_until([&] { return host::held(hold); }));
+    EXPECT_TRUE(returns_while_held(hold, [&] { jobs.cancel(job); }));
+    EXPECT_TRUE(job->let_go());
+    EXPECT_FALSE(job->ended());
+    EXPECT_EQ(jobs.stats().stopping, 1u);
+    host::release(hold);
+    EXPECT_TRUE(soon([&] { return job->ended(); }));
+}
+
+TEST_F(Scheduler, PollNeverJoinsAndShutdownIsTheOnlyWait)
+{
+    const auto hold = host::hold({"iptv-probe", "network.transfer"});
+    auto held = held_at("network.transfer");
+    jobs.submit(held);
+    std::vector<std::shared_ptr<Fake>> quick;
+    for (int i = 0; i < 1000; ++i)
+    {
+        if (i % 50 == 0)
+        {
+            quick.push_back(std::make_shared<Fake>(JobClass::discovery));
+            jobs.submit(quick.back());
+        }
+        jobs.poll();
+        if (i % 50 == 49)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(host::held(hold));
+    EXPECT_TRUE(soon(
+        [&]
+        {
+            jobs.poll();
+            return std::all_of(quick.begin(), quick.end(),
+                               [](const auto &job) { return job->ended(); });
+        }));
+    EXPECT_TRUE(ptv::jobs::take_violations().empty()); // ended threads are never joined
+    std::thread later(
+        [&]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            host::release(hold);
+        });
+    jobs.shutdown(); // it waits, and is allowed to
+    later.join();
+    EXPECT_TRUE(held->ended());
+    EXPECT_EQ(jobs.alive(), 0u);
+    EXPECT_TRUE(ptv::jobs::take_violations().empty());
+}
+
+TEST_F(Scheduler, EndedIsSetOnlyAfterRunReturns)
+{
+    auto job = std::make_shared<Fake>();
+    const auto hold = host::hold({"iptv-probe", "end", job->id()});
+    jobs.submit(job);
+    ASSERT_TRUE(poll_until([&] { return host::held(hold); }));
+    EXPECT_TRUE(job->finished.load());
+    EXPECT_EQ(job->result, 42);
+    EXPECT_FALSE(job->ended());
+    EXPECT_TRUE(job->running());
+    host::release(hold);
+    EXPECT_TRUE(soon([&] { return job->ended(); }));
+}
+
+TEST_F(Scheduler, ALetGoJobKeepsTheSlotUntilItLeaves)
+{
+    auto first = std::make_shared<Fake>();
+    first->body = [](Fake &self)
+    {
+        (void)self.checkpoint("network.transfer");
+        self.leave_network();
+        (void)self.checkpoint("network.left");
+    };
+    const auto transfer = host::hold({"iptv-probe", "network.transfer", first->id()});
+    const auto left = host::hold({"iptv-probe", "network.left", first->id()});
+    jobs.submit(first);
+    ASSERT_TRUE(poll_until([&] { return host::held(transfer); }));
+    auto second = std::make_shared<Fake>();
+    jobs.submit(second);
+    jobs.cancel(first);
+    for (int i = 0; i < 20; ++i)
+        jobs.poll();
+    EXPECT_TRUE(first->on_network());
+    EXPECT_TRUE(second->queued()); // let go, it still holds the slot
+    host::release(transfer);
+    ASSERT_TRUE(soon([&] { return host::held(left); }));
+    EXPECT_FALSE(first->on_network());
+    EXPECT_TRUE(poll_until([&] { return second->ended(); }));
+    EXPECT_TRUE(second->ran());
+    host::release(left);
+}
+
+TEST_F(Scheduler, ACancelledQueuedJobEndsUnrun)
+{
+    policy.admits = [](const auto &, const auto &) { return Admit::wait; };
+    auto job = std::make_shared<Fake>();
+    jobs.submit(job);
+    jobs.poll();
+    EXPECT_TRUE(job->queued());
+    jobs.cancel(job);
+    EXPECT_TRUE(job->ended());
+    EXPECT_FALSE(job->ran());
+    EXPECT_FALSE(job->queued());
+    EXPECT_EQ(jobs.stats().queued, 0u);
+    EXPECT_EQ(jobs.alive(), 0u);
+    EXPECT_TRUE(host::started_threads().empty());
+}
+
+TEST_F(Scheduler, CancelsAreResentEveryPoll)
+{
+    auto job = held_at("network.transfer");
+    const auto hold = host::hold({"iptv-probe", "network.transfer"});
+    jobs.submit(job);
+    ASSERT_TRUE(poll_until([&] { return host::held(hold); }));
+    const auto before = host::cancels();
+    jobs.cancel(job);
+    EXPECT_EQ(host::cancels(), before + 1);
+    for (int i = 0; i < 10; ++i)
+        jobs.poll();
+    EXPECT_EQ(host::cancels(), before + 11);
+    host::release(hold);
+    ASSERT_TRUE(soon([&] { return job->ended(); }));
+    const auto ended = host::cancels();
+    for (int i = 0; i < 10; ++i)
+        jobs.poll();
+    EXPECT_EQ(host::cancels(), ended); // off the network: no more
+}
+
+TEST_F(Scheduler, ReleaseResultsRunsOnTheWorkerWhenLetGo)
+{
+    auto kept = std::make_shared<Fake>();
+    jobs.submit(kept);
+    ASSERT_TRUE(poll_until([&] { return kept->ended(); }));
+    EXPECT_EQ(kept->releases.load(), 0); // the owner reads them
+
+    auto job = held_at("network.transfer");
+    const auto hold = host::hold({"iptv-probe", "network.transfer"});
+    jobs.submit(job);
+    ASSERT_TRUE(poll_until([&] { return host::held(hold); }));
+    jobs.cancel(job);
+    host::release(hold);
+    ASSERT_TRUE(soon([&] { return job->ended(); }));
+    EXPECT_EQ(job->releases.load(), 1);
+    EXPECT_TRUE(job->released_where_run.load());
+    EXPECT_NE(job->release_thread.load(), this_thread());
+}
+
+TEST_F(Scheduler, CancellingAnEndedJobHandsItToTheFreeWorker)
+{
+    auto job = std::make_shared<Fake>();
+    jobs.submit(job);
+    ASSERT_TRUE(poll_until([&] { return job->ended(); }));
+    jobs.cancel(job);
+    ASSERT_TRUE(soon([&] { return job->releases.load() == 1; }));
+    EXPECT_NE(job->release_thread.load(), this_thread());
+    EXPECT_FALSE(job->released_where_run.load());
+    const auto threads = host::started_threads();
+    EXPECT_TRUE(std::any_of(threads.begin(), threads.end(),
+                            [](const auto &thread) { return thread.name == "ptv-free"; }));
+    EXPECT_TRUE(soon([&] { return !jobs.freeing() && jobs.alive() == 0; }));
+}
+
+// Something freed: where, and that it was.
+struct Freed
+{
+    explicit Freed(std::atomic<std::uintptr_t> *where) : where(where)
+    {
+    }
+    Freed(const Freed &) = delete;
+    Freed &operator=(const Freed &) = delete;
+    std::atomic<std::uintptr_t> *where;
+    ~Freed()
+    {
+        where->store(this_thread());
+    }
+};
+
+TEST_F(Scheduler, FreeWorkerStartsWithoutPollAndDuringClose)
+{
+    jobs.close();
+    jobs.hold_admission(true);
+    static std::atomic<std::uintptr_t> where; // outlives a failed test's item
+    where.store(0);
+    jobs.dispose(std::make_shared<Freed>(&where));
+    EXPECT_TRUE(soon([&] { return where.load() != 0; })); // no poll()
+    EXPECT_NE(where.load(), this_thread());
+    EXPECT_TRUE(soon([&] { return !jobs.freeing() && jobs.alive() == 0; }));
+}
+
+TEST_F(Scheduler, NothingIsAdmittedWhileClosed)
+{
+    auto job = std::make_shared<Fake>();
+    jobs.close();
+    jobs.submit(job);
+    for (int i = 0; i < 20; ++i)
+        jobs.poll();
+    EXPECT_TRUE(job->queued());
+    jobs.open();
+    jobs.hold_admission(true);
+    for (int i = 0; i < 20; ++i)
+        jobs.poll();
+    EXPECT_TRUE(job->queued());
+    EXPECT_TRUE(host::started_threads().empty());
+    jobs.hold_admission(false);
+    EXPECT_TRUE(poll_until([&] { return job->ended(); }));
+    EXPECT_TRUE(job->ran());
+}
+
+TEST_F(Scheduler, RefreshesOfSeveralSourcesRunOneAtATimeInSourceOrder)
+{
+    const std::vector<std::int64_t> sources{7, 3, 5}; // the user's order
+    policy.orders = [&](const ptv::jobs::Job &job)
+    {
+        return static_cast<std::uint32_t>(std::find(sources.begin(), sources.end(), job.source()) -
+                                          sources.begin());
+    };
+    policy.admits = [](const ptv::jobs::Job &job, const ptv::jobs::View &view)
+    {
+        return job.job_class() != JobClass::channels ||
+                       view.running(JobClass::channels) + view.stopping(JobClass::channels) == 0
+                   ? Admit::start
+                   : Admit::wait;
+    };
+    std::mutex mutex;
+    std::vector<std::int64_t> began;
+    std::atomic<int> at_once{0}, most{0};
+    std::vector<std::shared_ptr<Fake>> refreshes;
+    for (const std::int64_t source : {5, 3, 7})
+    {
+        auto job = std::make_shared<Fake>(JobClass::channels, source);
+        job->body = [&](Fake &self)
+        {
+            const int now = at_once.fetch_add(1) + 1;
+            most.store(std::max(most.load(), now));
+            {
+                const std::lock_guard lock(mutex);
+                began.push_back(self.source());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            at_once.fetch_sub(1);
+        };
+        refreshes.push_back(job);
+        jobs.submit(job);
+    }
+    EXPECT_TRUE(poll_until(
+        [&]
+        {
+            return std::all_of(refreshes.begin(), refreshes.end(),
+                               [](const auto &job) { return job->ended(); });
+        }));
+    EXPECT_EQ(began, sources);
+    EXPECT_EQ(most.load(), 1);
+}
+
+TEST_F(Scheduler, StackAndNameComeFromTheClassTable)
+{
+    auto probe = std::make_shared<Fake>(JobClass::address_check);
+    auto search = std::make_shared<Fake>(JobClass::discovery);
+    jobs.submit(probe);
+    jobs.submit(search);
+    ASSERT_TRUE(poll_until([&] { return probe->ended() && search->ended(); }));
+    jobs.dispose(std::make_shared<int>(1));
+    ASSERT_TRUE(soon([&] { return jobs.alive() == 0; }));
+    const auto threads = host::started_threads();
+    const auto started = [&](const std::string &name, std::size_t stack)
+    {
+        return std::any_of(threads.begin(), threads.end(), [&](const auto &thread)
+                           { return thread.name == name && thread.stack_bytes == stack; });
+    };
+    EXPECT_TRUE(started("iptv-probe", 512u * 1024u));
+    EXPECT_TRUE(started("ptv-search", 512u * 1024u));
+    EXPECT_TRUE(started("ptv-free", 256u * 1024u));
+    EXPECT_EQ(ptv::jobs::info(JobClass::channels).stack_bytes, 4u * 1024u * 1024u);
+    EXPECT_STREQ(ptv::jobs::info(JobClass::channels).name, "iptv-catalog");
+}
+
+TEST_F(Scheduler, ADetachFailureIsJoinedAtShutdown)
+{
+    host::fail_next_detach();
+    auto job = std::make_shared<Fake>();
+    jobs.submit(job);
+    ASSERT_TRUE(poll_until([&] { return job->ended(); }));
+    EXPECT_EQ(host::joins(), 0u);
+    jobs.shutdown();
+    EXPECT_EQ(host::joins(), 1u);
+    EXPECT_TRUE(ptv::jobs::take_violations().empty());
+}
+
+// A job that frees what it holds as it goes: it is alive until then.
+struct Leaky : ptv::jobs::Job
+{
+    Leaky() : Job(JobClass::address_check)
+    {
+    }
+    ~Leaky() override
+    {
+        ptv::jobs::checkpoint("iptv-probe", "destroy");
+        kept.reset();
+    }
+    void run() override
+    {
+        kept = std::make_unique<Resource>(*this); // still held as run() returns
+    }
+    std::unique_ptr<Resource> kept;
+};
+
+class Jobs : public Scheduler
+{
+};
+
+TEST_F(Jobs, AliveStaysAboveZeroUntilResourcesAreReleased)
+{
+    g_lines.clear();
+    const auto before = ptv::diag::set_log([](const char *line) { g_lines.emplace_back(line); });
+    const auto hold = host::hold({"iptv-probe", "destroy"});
+    unsigned start = 0;
+    {
+        auto job = std::make_shared<Leaky>();
+        start = host::hold({"iptv-probe", "start", job->id()});
+        jobs.submit(job);
+        jobs.poll();
+        ASSERT_TRUE(soon([&] { return host::held(start); }));
+    } // its thread has the last of it before run() even begins
+    host::release(start);
+    ASSERT_TRUE(soon([&] { return host::held(hold); }));
+    EXPECT_EQ(jobs.alive(), 1u); // ~Job runs before the count goes down
+    host::release(hold);
+    EXPECT_TRUE(soon([&] { return jobs.alive() == 0; }));
+    ptv::diag::set_log(before);
+    EXPECT_TRUE(
+        std::any_of(g_lines.begin(), g_lines.end(), [](const std::string &line)
+                    { return line.starts_with("[jobs] iptv-probe ended its run holding 1"); }));
+}
+
+// A job with big results whose thread is slow to free it.
+struct Lingering : ptv::jobs::Job
+{
+    Lingering() : Job(JobClass::discovery)
+    {
+    }
+    ~Lingering() override
+    {
+        ptv::jobs::checkpoint("ptv-search", "destroy");
+    }
+    void run() override
+    {
+    }
+};
+
+// A job that has ended still counts until its thread has freed it: its memory is not back yet.
+TEST_F(Jobs, AliveWithCountsAJobUntilItsThreadHasFreedIt)
+{
+    const auto destroy = host::hold({"ptv-search", "destroy"});
+    unsigned start = 0;
+    {
+        auto job = std::make_shared<Lingering>();
+        start = host::hold({"ptv-search", "start", job->id()});
+        jobs.submit(job);
+        jobs.poll();
+        ASSERT_TRUE(soon([&] { return host::held(start); }));
+        EXPECT_EQ(jobs.alive_with(&ptv::jobs::ClassInfo::big_results), 1u);
+    } // its thread has the last of it
+    host::release(start);
+    ASSERT_TRUE(soon([&] { return host::held(destroy); })); // ended, and in ~Job
+    EXPECT_EQ(jobs.alive_with(&ptv::jobs::ClassInfo::big_results), 1u);
+    EXPECT_EQ(jobs.alive_with(&ptv::jobs::ClassInfo::decoder), 0u);
+    host::release(destroy);
+    EXPECT_TRUE(soon([&] { return jobs.alive_with(&ptv::jobs::ClassInfo::big_results) == 0; }));
+    EXPECT_TRUE(soon([&] { return jobs.alive() == 0; }));
+}
+
+// A job that says on which thread it was freed.
+struct Witnessed : ptv::jobs::Job
+{
+    explicit Witnessed(std::atomic<std::uintptr_t> *where)
+        : Job(JobClass::address_check), where(where)
+    {
+    }
+    ~Witnessed() override
+    {
+        where->store(this_thread());
+    }
+    void run() override
+    {
+    }
+    std::atomic<std::uintptr_t> *where;
+};
+
+// The UI thread holds a copy of a job for a moment inside poll(). When the job's thread lets go
+// of it meanwhile, that copy is the last, and ~Job runs on the free worker, not the UI thread.
+TEST_F(Jobs, AJobTheUiThreadHeldLastIsFreedOnTheFreeWorker)
+{
+    static std::atomic<std::uintptr_t> where; // outlives a failed test's job
+    where.store(0);
+    unsigned end = 0;
+    {
+        auto job = std::make_shared<Witnessed>(&where);
+        end = host::hold({"iptv-probe", "end", job->id()});
+        jobs.submit(job);
+        jobs.poll();
+    } // its thread has the last of it
+    ASSERT_TRUE(soon([&] { return host::held(end); }));
+    bool asked = false, thread_let_go = false;
+    policy.cancels = [&](const ptv::jobs::Job &)
+    {
+        if (asked)
+            return false;
+        asked = true;
+        host::release(end);
+        thread_let_go = soon([&] { return jobs.alive() == 0; }); // past its job.reset()
+        return false;
+    };
+    jobs.poll();
+    EXPECT_TRUE(asked);
+    EXPECT_TRUE(thread_let_go);
+    ASSERT_TRUE(soon([&] { return where.load() != 0; }));
+    EXPECT_NE(where.load(), this_thread());
+    EXPECT_TRUE(soon([&] { return !jobs.freeing() && jobs.alive() == 0; }));
+}
+
+// What the process does last: whatever is left of the network is counted here.
+struct Witness
+{
+    ~Witness()
+    {
+        std::fprintf(stderr, "network users at exit=%u\n", host::network_users());
+    }
+};
+
+// A job detached at the end of the process: shutdown() waits for its NetworkShutdown, which
+// therefore runs before the static destructors.
+TEST(SchedulerDeathTest, ShutdownWaitsForEachNetworkShutdownBeforeTheProcessEnds)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            static Witness witness;
+            auto *jobs = new ptv::jobs::Scheduler(nullptr); // never destroyed: shutdown() alone
+            auto job = std::make_shared<Fake>();
+            job->body = [](Fake &)
+            {
+                (void)ptv::platform::network_init();
+                ptv::platform::sleep_ms(50);
+                ptv::platform::network_shutdown();
+            };
+            jobs->submit(job);
+            jobs->poll();
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (host::network_users() == 0)
+            {
+                if (std::chrono::steady_clock::now() > until)
+                    std::_Exit(2); // the job never came up: fail, never hang
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            jobs->shutdown();
+            std::exit(0);
+        },
+        ::testing::ExitedWithCode(0), "network users at exit=0");
 }
 
 } // namespace

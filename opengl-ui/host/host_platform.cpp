@@ -18,12 +18,15 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 namespace
 {
@@ -104,6 +107,8 @@ struct Holds
 };
 Holds g_holds;
 thread_local std::string t_worker;
+// The host passed "start" for this thread and its job has not passed it yet (see run_worker).
+thread_local bool t_start_unclaimed = false;
 
 const char *point_of(host::HoldAt at)
 {
@@ -139,12 +144,17 @@ Armed *find_hold(unsigned number)
 void pass_checkpoint(const char *job, const char *point, std::uint64_t id,
                      const std::atomic<bool> *cancelled)
 {
+    // A scheduler job's thread passes "start" twice: the host's, with no id, then the job's, with
+    // its id. Each hold sees one of them: one with no id the first, one with an id the second.
+    const bool second_start = id != 0 && t_start_unclaimed && std::string_view(point) == "start";
+    if (second_start)
+        t_start_unclaimed = false;
     std::unique_lock lock(g_holds.mutex);
     unsigned number = 0;
     for (auto &hold : g_holds.holds)
     {
         if (hold.holding || hold.released || hold.spec.job != job || hold.spec.point != point ||
-            (hold.spec.id != 0 && hold.spec.id != id))
+            (hold.spec.id != 0 && hold.spec.id != id) || (second_start && hold.spec.id == 0))
             continue;
         if (hold.passes++ < hold.spec.skip)
             continue;
@@ -185,6 +195,12 @@ void pass_hold(host::HoldAt at)
 [[maybe_unused]] const bool g_hooked = (ptv::jobs::set_checkpoint_hook(pass_checkpoint), true);
 
 std::atomic<unsigned> g_cancels{0};
+std::mutex g_cancel_hook_mutex;
+std::function<void()> g_cancel_hook;
+std::atomic<unsigned> g_joins{0};
+std::atomic<bool> g_fail_detach{false};
+std::mutex g_started_mutex;
+std::vector<host::StartedThread> g_started;
 std::atomic<unsigned> g_networks{0}, g_most_networks{0};
 thread_local bool t_left_network = false;
 // As the console's HTTP template: up from the first NetworkInit() to the last NetworkShutdown().
@@ -251,6 +267,8 @@ void *run_worker(void *self)
     t_worker = worker->name;
     t_left_network = false;
     pass_hold(host::HoldAt::start);
+    t_start_unclaimed = true; // a scheduler job passes it again, with its id
+
     return worker->entry(worker->argument);
 }
 
@@ -493,6 +511,33 @@ unsigned cancels()
     return g_cancels.load();
 }
 
+void on_next_cancel(std::function<void()> call)
+{
+    const std::lock_guard lock(g_cancel_hook_mutex);
+    g_cancel_hook = std::move(call);
+}
+
+unsigned network_users()
+{
+    return g_network_users.Users();
+}
+
+std::vector<StartedThread> started_threads()
+{
+    const std::lock_guard lock(g_started_mutex);
+    return g_started;
+}
+
+void fail_next_detach()
+{
+    g_fail_detach.store(true);
+}
+
+unsigned joins()
+{
+    return g_joins.load();
+}
+
 unsigned most_networks()
 {
     return g_most_networks.load();
@@ -540,6 +585,13 @@ void reset()
 {
     release_workers();
     g_most_networks.store(0);
+    g_joins.store(0);
+    g_fail_detach.store(false);
+    on_next_cancel({});
+    {
+        const std::lock_guard lock(g_started_mutex);
+        g_started.clear();
+    }
     if (const unsigned left = g_network_users.Users(); left != 0)
         std::fprintf(stderr,
                      "host::reset(): LEAK: %u network user(s) left: a network_init() with no "
@@ -647,12 +699,17 @@ void *thread_start(void *(*entry)(void *), void *argument, std::size_t stack_byt
         delete thread;
         return nullptr;
     }
+    {
+        const std::lock_guard lock(g_started_mutex);
+        g_started.push_back({name ? name : "", stack_bytes});
+    }
     return thread;
 }
 
 int thread_join(void *thread)
 {
     ptv::jobs::blocking(ptv::jobs::Block::join, "thread_join");
+    g_joins.fetch_add(1);
     if (g_clock != nullptr)
         return g_clock->thread_join(thread);
     auto *handle = static_cast<pthread_t *>(thread);
@@ -666,6 +723,8 @@ int thread_detach(void *thread)
 {
     if (g_clock != nullptr)
         return g_clock->thread_detach(thread);
+    if (g_fail_detach.exchange(false))
+        return 22; // EINVAL, and still joinable
     auto *handle = static_cast<pthread_t *>(thread);
     const int result = pthread_detach(*handle);
     delete handle;
@@ -767,6 +826,13 @@ void network_cancel(const void *owner)
     if (!owner)
         return;
     g_cancels.fetch_add(1);
+    std::function<void()> hook;
+    {
+        const std::lock_guard lock(g_cancel_hook_mutex);
+        hook = std::exchange(g_cancel_hook, {});
+    }
+    if (hook)
+        hook();
     const std::lock_guard<std::mutex> lock(g_network.mutex);
     for (auto *request : g_network.active)
         if (request->owner == owner)

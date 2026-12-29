@@ -8,7 +8,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace host
 {
@@ -101,7 +103,8 @@ void release_workers();
 // and point; id 0 is any instance; the first `skip` passes go by; until_cancelled ends the hold
 // once the job's cancel flag is set (or after 5 s). Each holds one pass, then is spent.
 // The points hold_worker() uses: start, network.transfer, network.silent, network.end,
-// network.left, save.begin.
+// network.left, save.begin. A scheduler job's "start" is one pass for each hold: one with no id
+// holds before the job's trampoline, one with the job's id inside it.
 struct Hold
 {
     std::string job, point;
@@ -113,6 +116,20 @@ unsigned hold(const Hold &hold);
 bool held(unsigned hold);
 void release(unsigned hold);
 unsigned cancels(); // calls of network_cancel()
+// Runs once, on the thread of the next network_cancel(), before it aborts anything.
+void on_next_cancel(std::function<void()> call);
+// Network users counted now (NetworkInit without its NetworkShutdown).
+unsigned network_users();
+// Threads started with no Clock set, since reset(): their names and stacks.
+struct StartedThread
+{
+    std::string name;
+    std::size_t stack_bytes = 0;
+};
+std::vector<StartedThread> started_threads();
+// The next thread_detach() fails and keeps the thread joinable.
+void fail_next_detach();
+unsigned joins(); // calls of thread_join() since reset()
 // The most workers between network_init() and network_shutdown() at once since reset().
 unsigned most_networks();
 // The network up for a test's own fetch, as a worker's network_init() brings it up:
