@@ -98,6 +98,10 @@ std::size_t heap_live_bytes()
     hui_heap_stats(&live, &peak, &blocks, &failures);
     return live;
 }
+std::size_t heap_capacity_bytes()
+{
+    return 1024u * 1024u * 1024u; // HUI_HEAP_SIZE (runtime/app_heap.c)
+}
 
 std::uint64_t monotonic_us()
 {

@@ -7,6 +7,7 @@
 #include "tv/workers.hpp"
 #include <sqlite3.h>
 #include <chrono>
+#include <utility>
 #include <sys/stat.h>
 #include <algorithm>
 #include <cstring>
@@ -255,80 +256,100 @@ void CheckStore::apply(const std::string &path, iptv::Catalog &catalog, std::uin
     sqlite3_finalize(statement);
     sqlite3_close(db);
 }
+struct SourceCheck::Job final : jobs::Job
+{
+    explicit Job(PlayRequest request)
+        : jobs::Job(jobs::JobClass::source_check), request(std::move(request))
+    {
+    }
+    PlayRequest request;
+    std::atomic<bool> frame{false};
+    ProbeResult result; // read once ended
+    void run() override;
+};
+void SourceCheck::Job::run()
+{
+    struct Control
+    {
+        Job &job;
+        std::chrono::steady_clock::time_point until;
+    } state{*this, std::chrono::steady_clock::now() + std::chrono::seconds(15)};
+    const iptv::http::RequestControl control{[](void *p)
+                                             {
+                                                 auto &s = *static_cast<Control *>(p);
+                                                 return s.job.cancelled() || s.job.frame.load() ||
+                                                        std::chrono::steady_clock::now() >= s.until;
+                                             },
+                                             &state};
+    platform::preview(
+        request, control,
+        [](void *p, const iptv_native_picture_t *picture)
+        {
+            auto &job = *static_cast<Job *>(p);
+            ImagePixels pixels;
+            if (picture && preview_pixels(*picture, &pixels, 2))
+                job.frame.store(true);
+        },
+        this, nullptr, &result);
+    if (cancelled())
+        result = {ProbeOutcome::cancelled, 0};
+    else if (frame.load())
+        result = {ProbeOutcome::frame, 0};
+    else if (std::chrono::steady_clock::now() >= state.until)
+        result = {ProbeOutcome::timeout, 0};
+}
+
+SourceCheck::SourceCheck(jobs::Scheduler *jobs) : jobs_(jobs)
+{
+}
 SourceCheck::~SourceCheck()
 {
-    const jobs::AllowBlocking teardown("~SourceCheck");
     stop();
+    if (own_)
+    {
+        const jobs::AllowBlocking teardown("~SourceCheck");
+        own_.reset();
+    }
+}
+jobs::Scheduler &SourceCheck::jobs()
+{
+    if (jobs_)
+        return *jobs_;
+    if (!own_)
+        own_ = std::make_unique<jobs::Scheduler>(nullptr);
+    return *own_;
 }
 bool SourceCheck::start(const PlayRequest &request)
 {
     if (busy())
         return false;
-    request_ = std::make_shared<PlayRequest>(request);
-    cancel_.store(false);
-    done_.store(false);
-    frame_.store(false);
-    result_ = {};
-    thread_ = platform::thread_start(work, this, 2u * 1024u * 1024u, "ptv-check");
-    return thread_ != nullptr;
+    job_ = std::make_shared<Job>(request);
+    auto &scheduler = jobs();
+    scheduler.submit(job_);
+    scheduler.admit_now(job_); // no network turn: the queue's order is not its
+    if (job_->ended() && !job_->ran())
+    {
+        job_.reset();
+        return false;
+    }
+    return true;
 }
+// ~Job runs on the free worker, or the job's own thread, never here.
 void SourceCheck::stop()
 {
-    cancel_.store(true);
-    if (thread_)
-    {
-        const jobs::KnownStall known("SourceCheck::stop");
-        platform::thread_join(thread_);
-    }
-    thread_ = nullptr;
-    request_.reset();
+    if (!job_)
+        return;
+    auto job = std::exchange(job_, {});
+    jobs().cancel(job);
+    jobs().dispose(std::move(job));
 }
 bool SourceCheck::take(ProbeResult &result)
 {
-    if (!thread_ || !done_.load())
+    if (!job_ || !job_->ended())
         return false;
-    {
-        const jobs::KnownStall known("SourceCheck::take join");
-        platform::thread_join(thread_);
-    }
-    thread_ = nullptr;
-    request_.reset();
-    result = result_;
+    auto job = std::exchange(job_, {});
+    result = std::move(job->result);
+    jobs().dispose(std::move(job));
     return true;
-}
-void *SourceCheck::work(void *self)
-{
-    auto &check = *static_cast<SourceCheck *>(self);
-    struct Control
-    {
-        SourceCheck &check;
-        std::chrono::steady_clock::time_point until;
-    } state{check, std::chrono::steady_clock::now() + std::chrono::seconds(15)};
-    const iptv::http::RequestControl control{[](void *p)
-                                             {
-                                                 auto &s = *static_cast<Control *>(p);
-                                                 return s.check.cancel_.load() ||
-                                                        s.check.frame_.load() ||
-                                                        std::chrono::steady_clock::now() >= s.until;
-                                             },
-                                             &state};
-    platform::preview(
-        *check.request_, control,
-        [](void *p, const iptv_native_picture_t *picture)
-        {
-            auto &check = *static_cast<SourceCheck *>(p);
-            ImagePixels pixels;
-            if (picture && preview_pixels(*picture, &pixels, 2))
-                check.frame_.store(true);
-        },
-        &check, nullptr, &check.result_);
-    if (check.cancel_.load())
-        check.result_ = {ProbeOutcome::cancelled, 0};
-    else if (check.frame_.load())
-        check.result_ = {ProbeOutcome::frame, 0};
-    else if (std::chrono::steady_clock::now() >= state.until)
-        check.result_ = {ProbeOutcome::timeout, 0};
-    check.done_.store(true);
-    return nullptr;
 }
 } // namespace ptv

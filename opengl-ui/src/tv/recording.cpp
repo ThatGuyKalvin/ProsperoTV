@@ -7,6 +7,8 @@
 #include "tv/workers.hpp"
 #include <sqlite3.h>
 #include <algorithm>
+#include <atomic>
+#include <utility>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
@@ -133,6 +135,18 @@ bool ProgrammeJobs::finish(std::int64_t id, int state, const std::string &result
     sqlite3_finalize(s);
     return ok;
 }
+bool ProgrammeJobs::restart(std::int64_t id)
+{
+    const jobs::DiskScope disk(jobs::Disk::small, "ProgrammeJobs::restart");
+    sqlite3_stmt *s = nullptr;
+    if (sqlite3_prepare_v2(db_, "UPDATE jobs SET state=0,result='' WHERE id=?", -1, &s, nullptr) !=
+        SQLITE_OK)
+        return false;
+    sqlite3_bind_int64(s, 1, id);
+    const bool ok = sqlite3_step(s) == SQLITE_DONE && sqlite3_changes(db_) == 1;
+    sqlite3_finalize(s);
+    return ok;
+}
 bool ProgrammeJobs::remove(std::int64_t id)
 {
     sqlite3_stmt *s = nullptr;
@@ -143,23 +157,63 @@ bool ProgrammeJobs::remove(std::int64_t id)
     sqlite3_finalize(s);
     return ok;
 }
+struct Recorder::Job final : jobs::Job
+{
+    Job() : jobs::Job(jobs::JobClass::recording)
+    {
+    }
+    RecordingInput input_;
+    std::string drive_, filename_;
+    std::int64_t end_ = 0;
+    std::atomic<std::uint64_t> bytes_{0};
+    // Read once ended.
+    std::string result_;
+    bool success_ = false;
+    void run() override;
+};
+
+Recorder::Recorder(jobs::Scheduler *jobs) : jobs_(jobs)
+{
+}
 Recorder::~Recorder()
 {
-    const jobs::AllowBlocking teardown("~Recorder");
     cancel();
-    join();
+    if (own_)
+    {
+        const jobs::AllowBlocking teardown("~Recorder");
+        own_.reset();
+    }
+}
+jobs::Scheduler &Recorder::jobs()
+{
+    if (jobs_)
+        return *jobs_;
+    if (!own_)
+        own_ = std::make_unique<jobs::Scheduler>(nullptr);
+    return *own_;
 }
 void Recorder::cancel()
 {
-    stop_.store(true);
+    if (job_ && !job_->ended())
+        jobs().cancel(job_);
 }
-void Recorder::join()
+bool Recorder::done() const
 {
-    if (thread_)
-    {
-        platform::thread_join(thread_);
-        thread_ = nullptr;
-    }
+    return job_ && job_->ended();
+}
+void Recorder::finish()
+{
+    if (!done())
+        return;
+    auto job = std::exchange(job_, {});
+    result_ = job->ran() ? std::move(job->result_) : "Recording could not start";
+    success_ = job->ran() && job->success_;
+    bytes_ = job->bytes_.load();
+    jobs().dispose(std::move(job)); // ~Job off the UI thread
+}
+std::uint64_t Recorder::bytes() const
+{
+    return job_ ? job_->bytes_.load() : bytes_;
 }
 bool Recorder::start(RecordingInput input, const std::string &drive, std::int64_t end,
                      std::uint64_t now, std::int64_t job)
@@ -172,21 +226,26 @@ bool Recorder::start(RecordingInput input, const std::string &drive, std::int64_
     };
     if (lstat(drive.c_str(), &info) != 0 || !S_ISDIR(info.st_mode))
         return false;
-    input_ = std::move(input);
-    drive_ = drive;
-    end_ = end;
+    auto next = std::make_shared<Job>();
+    next->input_ = std::move(input);
+    next->drive_ = drive;
+    next->end_ = end;
+    next->filename_ =
+        drive + "/ProsperoTV-" + std::to_string(now) + "-" + std::to_string(job) + ".ts";
     result_.clear();
     success_ = false;
-    filename_ = drive + "/ProsperoTV-" + std::to_string(now) + "-" + std::to_string(job) + ".ts";
-    stop_.store(false);
-    done_.store(false);
-    bytes_.store(0);
-    thread_ = platform::thread_start(run, this, 2u * 1024u * 1024u, "iptv-record");
-    return thread_ != nullptr;
+    bytes_ = 0;
+    auto &scheduler = jobs();
+    scheduler.submit(next);
+    scheduler.admit_now(next); // no network turn: the queue's order is not its
+    if (next->ended() && !next->ran())
+        return false;
+    job_ = std::move(next);
+    return true;
 }
-void *Recorder::run(void *context)
+void Recorder::Job::run()
 {
-    auto &r = *static_cast<Recorder *>(context);
+    auto &r = *this;
     const std::string partial = r.filename_ + ".partial";
     struct stat mount
     {
@@ -196,24 +255,24 @@ void *Recorder::run(void *context)
     if (fd < 0)
     {
         r.result_ = "Cannot create recording on the USB drive";
-        r.done_.store(true, std::memory_order_release);
-        return nullptr;
+        return;
     }
     struct Sink
     {
-        Recorder *r;
+        Job *r;
         int fd;
         dev_t device;
         bool failed = false;
         std::uint64_t synced = 0;
     } sink{&r, fd, mount.st_dev};
-    const iptv::http::RequestControl control{
-        [](void *p)
-        {
-            auto &r = *static_cast<Recorder *>(p);
-            return r.stop_.load() || platform::unix_time() >= static_cast<std::uint64_t>(r.end_);
-        },
-        &r};
+    const iptv::http::RequestControl control{[](void *p)
+                                             {
+                                                 auto &r = *static_cast<Job *>(p);
+                                                 return r.cancelled() || r.interrupted() ||
+                                                        platform::unix_time() >=
+                                                            static_cast<std::uint64_t>(r.end_);
+                                             },
+                                             &r};
     const iptv::http::ListSink output{
         [](void *p, const char *data, std::size_t size)
         {
@@ -287,7 +346,5 @@ void *Recorder::run(void *context)
         if (r.result_.empty())
             r.result_ = "Recording failed; a partial file was retained";
     }
-    r.done_.store(true, std::memory_order_release);
-    return nullptr;
 }
 } // namespace ptv

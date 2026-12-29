@@ -2,6 +2,7 @@
 // Copyright (C) 2026 ThatGuyKalvin
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "host_platform.hpp"
+#include "host_preview.hpp"
 #include "ui_thread_check.hpp"
 #include "iptv_store.h"
 #include "tv/diag.hpp"
@@ -117,6 +118,38 @@ class UiStall : public UiThreadChecked
     static bool hold(ptv::Model &model)
     {
         return poll_until(model, host::worker_held);
+    }
+    // close() waits for nothing: what it let go is taken in once it has ended.
+    static bool settled(ptv::Model &model, int seconds = 10)
+    {
+        const auto until = Clock::now() + std::chrono::seconds(seconds);
+        while (Clock::now() < until)
+        {
+            if (model.settle())
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return false;
+    }
+    static std::size_t saved_titles(const std::string &file)
+    {
+        iptv::Catalog list;
+        iptv::StoreLimits limits;
+        limits.allow_empty = true;
+        return iptv::LoadCatalog(file, &list, limits) == iptv::StoreStatus::ok ? list.size() : 0;
+    }
+    // A backup or restore, the way main.cpp drives it.
+    static bool storage(ptv::Model &model)
+    {
+        model.begin_storage();
+        const auto until = Clock::now() + std::chrono::seconds(10);
+        while (!model.poll_storage())
+        {
+            if (Clock::now() >= until)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return model.close_for_storage();
     }
     // True when the call came back with the worker still held. A call that waits for the
     // worker is let go after a second, so the test fails instead of hanging.
@@ -369,15 +402,26 @@ TEST_F(UiStall, AskingForAListDoesNotWaitForTheGuide)
 
 // ---- what has to stay true ----
 
-TEST_F(UiStall, ClosingTheModelStillWaitsForTheWorker)
+TEST_F(UiStall, ClosingTheModelDoesNotWaitForTheWorker)
 {
     small_lists();
+    save_lists();
     ptv::Model model(dir);
     ASSERT_TRUE(model.open());
+    const auto file = model.vod().cache_file(ptv::VodKind::movies);
     host::hold_worker("ptv-vod", host::HoldAt::saving);
-    model.begin_search();
+    model.vod().select(ptv::VodKind::movies, {}, true);
     ASSERT_TRUE(hold(model));
-    EXPECT_FALSE(returns_while_held([&] { model.close(); }));
+    EXPECT_TRUE(returns_while_held([&] { model.close(); }));
+    EXPECT_FALSE(model.settle()); // still held
+    host::release_workers();
+    ASSERT_TRUE(settled(model));
+    EXPECT_FALSE(std::filesystem::exists(file + ".new"));
+    EXPECT_EQ(saved_titles(file), 2u); // the old list
+    ASSERT_TRUE(model.open());
+    EXPECT_TRUE(model.refetching_on_demand()); // the list it cut is due again
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    model.close();
 }
 
 TEST_F(UiStall, TypingWhileAListLoadsDoesNotWaitForIt)
@@ -480,6 +524,31 @@ class UiRetired : public UiStall
         const auto drive = dir + "/mnt/usb0";
         std::filesystem::create_directories(drive);
         return drive;
+    }
+    // A recording of channel one, due `start` seconds after `now`, for `length` seconds.
+    void schedule_recording(const std::string &drive, std::uint64_t now, std::int64_t start,
+                            std::int64_t length) const
+    {
+        iptv::Catalog live;
+        ASSERT_EQ(iptv::LoadCatalog(dir + "/prosperotv-xtream-catalog.sqlite3", &live),
+                  iptv::StoreStatus::ok);
+        ptv::ProgrammeJobs jobs;
+        ASSERT_TRUE(jobs.open(dir + "/prosperotv-programmes.sqlite3"));
+        ptv::ProgrammeJob job;
+        job.source = 3;
+        job.channel = live[0].id;
+        job.title = "Programme";
+        job.start = static_cast<std::int64_t>(now) + start;
+        job.end = job.start + length;
+        job.recording = true;
+        job.drive = drive;
+        ASSERT_TRUE(jobs.save(job));
+    }
+    // As the model has it: opening the file again would mark a running one interrupted.
+    static int programme_state(const ptv::Model &model)
+    {
+        const auto jobs = model.programme_jobs();
+        return jobs.size() == 1 ? jobs[0].state : -1;
     }
     static std::size_t asked(const std::string &action)
     {
@@ -693,7 +762,7 @@ TEST_F(UiRetired, ADeletedSourcesSaveIsEndedAndLeavesNoFile)
     const auto file = model.vod().cache_file(ptv::VodKind::movies);
     ASSERT_TRUE(poll_until(model, [&] { return std::filesystem::exists(file + ".new"); }, 60));
     ASSERT_TRUE(model.remove_source(6));
-    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model) && !model.removing_files(); }));
     for (const auto &entry : std::filesystem::directory_iterator(dir))
         EXPECT_FALSE(entry.path().filename().string().starts_with("prosperotv-source-6"))
             << entry.path();
@@ -747,6 +816,7 @@ TEST_F(UiRetired, ADeletedSourceLeavesNoFilesAndItsNeighboursKeepTheirs)
     ASSERT_GE(others.size(), 8u); // the first account's lists too
     ASSERT_TRUE(model.remove_source(6));
     ASSERT_TRUE(settle());
+    ASSERT_TRUE(poll_until(model, [&] { return !model.removing_files(); })); // off the UI thread
     for (const auto &entry : std::filesystem::directory_iterator(dir))
         EXPECT_FALSE(entry.path().filename().string().starts_with("prosperotv-source-6."))
             << entry.path();
@@ -768,6 +838,7 @@ TEST_F(UiRetired, ClosingEndsASaveAndKeepsTheOldList)
     const auto from = Clock::now();
     model.close();
     EXPECT_LT(Clock::now() - from, std::chrono::seconds(1));
+    ASSERT_TRUE(settled(model));
     EXPECT_FALSE(std::filesystem::exists(file + ".new"));
     EXPECT_EQ(titles_in(file), 2u);
 }
@@ -784,14 +855,9 @@ TEST_F(UiRetired, AListWhoseSaveWasEndedIsFetchedAgainAfterwards)
     const auto end_a_save = [&]
     {
         ASSERT_TRUE(hold(model));
-        std::thread later(
-            []
-            {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                host::release_workers();
-            });
         model.close();
-        later.join();
+        host::release_workers();
+        ASSERT_TRUE(settled(model));
         ASSERT_EQ(titles_in(file), 2u); // the old list
         ASSERT_TRUE(model.open());
     };
@@ -1070,7 +1136,7 @@ TEST_F(UiRetired, SavesAndStallsAreLoggedWhateverTheSwitchSays)
     EXPECT_TRUE(has("[stall] just over: 250 ms"));
     EXPECT_TRUE(has("[save] on-demand films: done; 2 titles, "));
     EXPECT_TRUE(has("[save] on-demand shows: done; 1 titles, "));
-    EXPECT_TRUE(has("[stall] workers joined for closing in "));
+    EXPECT_TRUE(has("[jobs] closing: running="));
     for (const auto &line : g_lines)
         EXPECT_EQ(line.find("invalid"), std::string::npos) << line;
 }
@@ -1384,6 +1450,7 @@ TEST_F(UiRetired, AForcedUpdateCutShortWhileDownloadingIsStartedAgainTwice)
     {
         ASSERT_TRUE(hold(model)) << tries;
         model.close();
+        ASSERT_TRUE(settled(model)) << tries; // its request was aborted: it ends by itself
         ASSERT_TRUE(model.open());
         EXPECT_EQ(model.refetching_on_demand(), tries < 2) << tries;
         host::hold_worker("ptv-vod", host::HoldAt::silent);
@@ -1408,6 +1475,7 @@ TEST_F(UiRetired, AChannelUpdateKeepsACutListQueued)
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(hold(model));
     model.close();
+    ASSERT_TRUE(settled(model)); // its request was aborted: it ends by itself
     ASSERT_FALSE(std::filesystem::exists(file));
     ASSERT_TRUE(model.open());
     ASSERT_TRUE(model.refetching_on_demand());
@@ -1479,7 +1547,7 @@ TEST_F(UiRetired, ARecordingWaitsForAnAddressCheckLetGo)
     host::release_workers();
     EXPECT_TRUE(poll_until(model, [&] { return model.programme_jobs()[0].state != 0; }));
     EXPECT_NE(model.programme_jobs()[0].result, "The selected USB drive is unavailable");
-    ASSERT_TRUE(model.close_for_storage());
+    ASSERT_TRUE(storage(model));
 }
 
 // A server that never answers: the request has to be aborted, asking to stop is not enough.
@@ -1667,7 +1735,7 @@ TEST_F(UiRetired, AnAddressCheckStopsForARecordingACheckAndMultiview)
         if (what == "recording")
         {
             EXPECT_TRUE(poll_until(model, [&] { return model.programme_jobs()[0].state != 0; }));
-            ASSERT_TRUE(model.close_for_storage());
+            ASSERT_TRUE(storage(model));
         }
         else
             model.close();
@@ -1715,7 +1783,7 @@ TEST_F(UiRetired, AQueuedAddressCheckNeverHoldsBackARecording)
     EXPECT_TRUE(model.recording());
     host::release_workers();
     ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
-    ASSERT_TRUE(model.close_for_storage());
+    ASSERT_TRUE(storage(model));
 }
 
 // While a preview, multiview or share holds the address check back, App::update() blocks it every
@@ -1903,7 +1971,8 @@ TEST_F(UiRetired, ClosingStopsAChannelDownload)
     ASSERT_TRUE(poll_until(model, [&] { return host::held(silent); }));
     const auto started = Clock::now();
     model.close();
-    EXPECT_LT(Clock::now() - started, std::chrono::seconds(2)); // the hold gives up after 5 s
+    EXPECT_LT(Clock::now() - started, std::chrono::seconds(2));
+    ASSERT_TRUE(settled(model, 2)); // the cancel ends it: the hold gives up only after 5 s
     EXPECT_FALSE(host::held(silent));
     EXPECT_GT(host::cancels(), cancels);
     EXPECT_FALSE(model.refreshing());
@@ -2157,21 +2226,67 @@ TEST_F(UiRetired, AListSavedAsTheMenuClosesIsReadAtTheNextOpen)
     const auto ending = host::hold({"iptv-catalog", "end"}); // saved, not yet taken in
     model.refresh();
     ASSERT_TRUE(poll_until(model, [&] { return host::held(ending); }));
-    std::thread later(
-        [&]
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            host::release(ending);
-        });
     model.close();
-    later.join();
+    host::release(ending);
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; })); // ended, not taken in
     EXPECT_FALSE(model.refreshing());
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(model.open()); // settles first: the file is read
     ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
     EXPECT_EQ(model.channel_count(), 2u);
     model.close();
     ASSERT_TRUE(model.open()); // once: the next open takes the list from memory again
     EXPECT_EQ(model.channel_count(), 2u);
+    // Open again before it ends: the list in memory first, the saved one once it has ended.
+    response("get_live_streams", R"([{"stream_id":1,"name":"Channel one"},
+                                    {"stream_id":2,"name":"Channel two"},
+                                    {"stream_id":3,"name":"Channel three"}])");
+    const auto again = host::hold({"iptv-catalog", "end"});
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(again); }));
+    model.close();
+    ASSERT_TRUE(model.open());
+    EXPECT_EQ(model.channel_count(), 2u);
+    host::release(again);
+    // P-S3: ended while browsing: not read in the middle of it, but at the next open.
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; }));
+    ASSERT_TRUE(settled(model));
+    polls(model);
+    EXPECT_EQ(model.channel_count(), 2u);
+    model.close();
+    ASSERT_TRUE(model.open());
+    EXPECT_EQ(model.channel_count(), 3u);
+    model.close();
+}
+
+// O3: a list taken in after the save as the menu closed is newer; the next open keeps it.
+TEST_F(UiRetired, AListTakenInAfterASaveAsTheMenuClosedIsKept)
+{
+    small_lists();
+    response("get_live_streams",
+             R"([{"stream_id":1,"name":"Channel one"},{"stream_id":2,"name":"Channel two"}])");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto ending = host::hold({"iptv-catalog", "end"});
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(ending); }));
+    model.close();
+    ASSERT_TRUE(model.open());
+    host::release(ending);
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; }));
+    ASSERT_TRUE(settled(model)); // the two channels saved: read at the next open
+    // A newer list, taken in from memory because its save failed.
+    response("get_live_streams", R"([{"stream_id":1,"name":"Channel one"},
+                                    {"stream_id":2,"name":"Channel two"},
+                                    {"stream_id":3,"name":"Channel three"}])");
+    std::filesystem::create_directories(dir + "/prosperotv-xtream-catalog.sqlite3.new/in-the-way");
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model) && model.channel_count() == 3u; }));
+    ASSERT_EQ(model.source_title(), "Downloaded, but not saved");
+    std::filesystem::remove_all(dir + "/prosperotv-xtream-catalog.sqlite3.new");
+    model.close();
+    ASSERT_TRUE(model.open());
+    EXPECT_EQ(model.channel_count(), 3u);
     model.close();
 }
 
@@ -2202,6 +2317,517 @@ TEST_F(UiRetired, ASaveCutShortByCloseKeepsTheOldList)
     ASSERT_TRUE(fresh.open());
     EXPECT_EQ(fresh.channel_count(), 1u);
     fresh.close();
+}
+
+// ---- 1g: close, the player, storage and shutdown wait for nothing but what they must ----
+
+// P-S5: a second close before the first has settled counts the cut list once.
+TEST_F(UiRetired, TwoClosesBeforeSettlingCountOnce)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    // The films alone are fetched again after the channels: the refetch, cut while downloading.
+    // Both it and its library name the films, so close() alone counts them, once.
+    ASSERT_TRUE(std::filesystem::remove(model.vod().cache_file(ptv::VodKind::series)));
+    host::set_unix_time(static_cast<std::uint64_t>(std::time(nullptr)) + 60);
+    host::hold_worker("ptv-vod", host::HoldAt::silent);
+    model.refresh();
+    for (int tries = 0; tries < 3; ++tries)
+    {
+        ASSERT_TRUE(hold(model)) << tries;
+        model.close();
+        model.close();
+        ASSERT_TRUE(settled(model)) << tries;
+        ASSERT_TRUE(model.open());
+        EXPECT_EQ(model.refetching_on_demand(), tries < 2) << tries; // as with one close each
+        host::hold_worker("ptv-vod", host::HoldAt::silent);
+    }
+    host::release_workers();
+    model.close();
+}
+
+TEST_F(UiRetired, NoJobFinishesIntoTheModelWhilePlaying)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto transfer = host::hold({"ptv-vod", "network.transfer"});
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(transfer); }));
+    model.close();
+    const auto after_close = model.vod().revision();
+    host::release(transfer);
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; }));
+    EXPECT_EQ(model.vod().revision(), after_close); // nobody polls: nothing was taken in
+    EXPECT_TRUE(model.vod().catalog().empty());
+    ASSERT_TRUE(settled(model));
+    EXPECT_TRUE(model.vod().catalog().empty()); // let go: dropped, not taken in late
+}
+
+TEST_F(UiRetired, ThePlayerWaitsForACutListToFreeItself)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const auto saving = host::hold({"ptv-vod", "save.begin"});
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(saving); }));
+    model.close();
+    constexpr std::size_t kGiB = 1024u * 1024u * 1024u, kMiB = 1024u * 1024u;
+    host::set_heap(kGiB - 300 * kMiB, kGiB); // 300 MB free: short of kPlayerNeed
+    EXPECT_FALSE(model.settle_for_player(50));
+    EXPECT_TRUE(host::held(saving));
+    host::set_heap(100 * kMiB, kGiB); // room enough: the cut list need not be waited for
+    EXPECT_TRUE(model.settle_for_player(50));
+    host::set_heap(kGiB - 300 * kMiB, kGiB);
+    host::release(saving);
+    EXPECT_TRUE(model.settle_for_player(10000));
+    EXPECT_EQ(model.job_stats().alive, 0u);
+}
+
+TEST_F(UiRetired, ThePlayerStartsAfterTheBudgetAndSaysSo)
+{
+    static std::mutex mutex;
+    static std::vector<std::string> lines;
+    lines.clear();
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const auto saving = host::hold({"ptv-vod", "save.begin"});
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(saving); }));
+    model.close();
+    ptv::diag::set_log(
+        [](const char *line)
+        {
+            const std::lock_guard lock(mutex);
+            lines.emplace_back(line);
+        });
+    const auto from = Clock::now();
+    EXPECT_FALSE(model.settle_for_player(50));
+    EXPECT_LT(Clock::now() - from, std::chrono::seconds(2));
+    ptv::diag::set_log(nullptr);
+    host::release(saving);
+    const std::lock_guard lock(mutex);
+    ASSERT_FALSE(lines.empty());
+    EXPECT_TRUE(lines.front().starts_with("[stall] [jobs] player start: waited ")) << lines.front();
+    EXPECT_NE(lines.front().find("alive 1 (ptv-vod)"), std::string::npos) << lines.front();
+}
+
+// 1a: a job that outlives close() keeps its own share of the network, and the player's ends
+// only the player's.
+TEST_F(UiRetired, AJobStillAliveAfterCloseDoesNotKeepTheNetworkFromThePlayer)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto transfer = host::hold({"ptv-vod", "network.transfer"});
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(transfer); }));
+    model.close();
+    const auto users = host::network_users();
+    ASSERT_GE(users, 1u);
+    {
+        const host::NetworkScope player;
+        EXPECT_EQ(host::network_users(), users + 1);
+        std::string url;
+        ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, "get_live_categories", &url));
+        std::vector<char> buffer(1u << 16);
+        EXPECT_EQ(ptv::platform::fetch(url.c_str(), buffer.data(), buffer.size(), buffer.size() - 1,
+                                       nullptr)
+                      .status,
+                  iptv::http::Status::ok);
+    }
+    EXPECT_EQ(host::network_users(), users); // the job's is left
+    host::release(transfer);
+    ASSERT_TRUE(settled(model));
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; }));
+    EXPECT_EQ(host::network_users(), 0u);
+}
+
+TEST_F(UiRetired, StorageWaitsVisiblyAndStartsOnlyWhenNothingIsAlive)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const auto file = model.vod().cache_file(ptv::VodKind::movies);
+    const auto saving = host::hold({"ptv-vod", "save.begin"});
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(saving); }));
+    model.begin_storage();
+    EXPECT_TRUE(model.storage_waiting());
+    for (int i = 0; i < 20; ++i)
+        EXPECT_FALSE(model.poll_storage());
+    EXPECT_TRUE(host::held(saving));
+    host::release(saving);
+    ASSERT_TRUE(soon([&] { return model.poll_storage(); }));
+    EXPECT_FALSE(std::filesystem::exists(file + ".new"));
+    EXPECT_EQ(titles_in(file), 2u); // the save was ended: the old list
+    EXPECT_TRUE(model.close_for_storage());
+    EXPECT_FALSE(model.storage_waiting());
+}
+
+// S2: Back while storage waits opens the model again, and nothing stays held back.
+TEST_F(UiRetired, StorageGivenUpWhileWaitingOpensTheModelAgain)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const auto saving = host::hold({"ptv-vod", "save.begin"});
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(saving); }));
+    model.begin_storage();
+    EXPECT_FALSE(model.poll_storage());
+    model.cancel_storage();
+    EXPECT_FALSE(model.storage_waiting());
+    host::release(saving);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    model.vod().select(ptv::VodKind::series, {}, true); // admitted again
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_FALSE(model.vod().catalog().empty());
+    model.close();
+}
+
+TEST_F(UiRetired, StorageWaitsForARecordingToEnd)
+{
+    const auto drive = usb_drive();
+    small_lists();
+    const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+    host::set_unix_time(now);
+    {
+        iptv::Catalog live;
+        ASSERT_EQ(iptv::LoadCatalog(dir + "/prosperotv-xtream-catalog.sqlite3", &live),
+                  iptv::StoreStatus::ok);
+        ptv::ProgrammeJobs jobs;
+        ASSERT_TRUE(jobs.open(dir + "/prosperotv-programmes.sqlite3"));
+        ptv::ProgrammeJob job;
+        job.source = 3;
+        job.channel = live[0].id;
+        job.title = "Programme";
+        job.start = static_cast<std::int64_t>(now) + 100;
+        job.end = job.start + 60;
+        job.recording = true;
+        job.drive = drive;
+        ASSERT_TRUE(jobs.save(job));
+    }
+    ptv::Model model(dir);
+    model.set_usb_root(dir + "/mnt");
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto recording = host::hold({"iptv-record", "start"});
+    host::set_unix_time(now + 101);
+    ASSERT_TRUE(poll_until(model, [&] { return model.recording() && host::held(recording); }));
+    model.begin_storage();
+    EXPECT_EQ(model.job_stats().stopping, 1u); // the recording, let go
+    for (int i = 0; i < 20; ++i)
+        EXPECT_FALSE(model.poll_storage());
+    host::release(recording);
+    ASSERT_TRUE(soon([&] { return model.poll_storage(); }));
+    EXPECT_TRUE(model.close_for_storage());
+    ptv::ProgrammeJobs jobs;
+    ASSERT_TRUE(jobs.open(dir + "/prosperotv-programmes.sqlite3"));
+    ASSERT_EQ(jobs.list().size(), 1u);
+    EXPECT_EQ(jobs.list()[0].state, 3); // it was stopped, and its end written down
+}
+
+// S3: Back after a backup stopped a recording: it records on, into a new file.
+TEST_F(UiRetired, StorageGivenUpRestartsTheRecordingItStopped)
+{
+    const auto drive = usb_drive();
+    small_lists();
+    const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+    host::set_unix_time(now);
+    schedule_recording(drive, now, 100, 600);
+    ptv::Model model(dir);
+    model.set_usb_root(dir + "/mnt");
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto first = host::hold({"iptv-record", "start"});
+    host::set_unix_time(now + 101);
+    ASSERT_TRUE(poll_until(model, [&] { return model.recording() && host::held(first); }));
+    model.begin_storage();
+    EXPECT_FALSE(model.poll_storage());
+    model.cancel_storage();
+    host::release(first);
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; }));
+    const auto second = host::hold({"iptv-record", "start"});
+    host::set_unix_time(now + 102);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(second); }));
+    EXPECT_TRUE(model.recording());
+    EXPECT_EQ(programme_state(model), 1); // running again, not failed
+    EXPECT_EQ(threads_named("iptv-record"), 2);
+    model.cancel_programme_job(model.programme_jobs().front().id);
+    host::release(second);
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; }));
+    host::set_unix_time(now + 103);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.recording(); }));
+    model.close();
+}
+
+// Back once the programme has ended: the recording keeps its result, and is not restarted.
+TEST_F(UiRetired, StorageGivenUpAfterTheProgrammeEndedKeepsTheRecording)
+{
+    const auto drive = usb_drive();
+    small_lists();
+    const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+    host::set_unix_time(now);
+    schedule_recording(drive, now, 100, 10);
+    ptv::Model model(dir);
+    model.set_usb_root(dir + "/mnt");
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto first = host::hold({"iptv-record", "start"});
+    host::set_unix_time(now + 101);
+    ASSERT_TRUE(poll_until(model, [&] { return model.recording() && host::held(first); }));
+    model.begin_storage();
+    EXPECT_FALSE(model.poll_storage());
+    host::set_unix_time(now + 120); // over
+    model.cancel_storage();
+    host::release(first);
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; }));
+    host::set_unix_time(now + 121);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.recording(); }));
+    EXPECT_EQ(threads_named("iptv-record"), 1);
+    ASSERT_EQ(model.programme_jobs().size(), 1u);
+    EXPECT_EQ(model.programme_jobs()[0].state, 3);
+    EXPECT_NE(model.programme_jobs()[0].result, "Missed while the app was closed");
+    model.close();
+}
+
+// A removal still waiting for a job with its files is not left behind by a backup.
+TEST_F(UiRetired, StorageWaitsForAQueuedRemoval)
+{
+    small_lists();
+    many_films(20, second);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.use_saved_source(6);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    host::hold_worker("ptv-vod", host::HoldAt::saving);
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(hold(model));
+    std::ofstream(dir + "/prosperotv-source-6.sqlite3.bak") << "old";
+    ASSERT_TRUE(model.remove_source(6));
+    model.begin_storage();
+    EXPECT_FALSE(model.poll_storage());
+    const auto left = [&]
+    {
+        unsigned count = 0;
+        for (const auto &entry : std::filesystem::directory_iterator(dir))
+            count += entry.path().filename().string().starts_with("prosperotv-source-6") ? 1 : 0;
+        return count;
+    };
+    EXPECT_GT(left(), 0u);
+    host::release_workers();
+    const auto until = Clock::now() + std::chrono::seconds(10);
+    while (!model.poll_storage() && Clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    ASSERT_FALSE(model.removing_files());
+    EXPECT_EQ(left(), 0u); // gone before the USB work may start
+    EXPECT_TRUE(model.close_for_storage());
+}
+
+// S2: a backup that did not wait is refused, and says so.
+TEST_F(UiRetired, StorageIsRefusedBeforeItWaited)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_FALSE(model.close_for_storage()); // never begun
+    const auto saving = host::hold({"ptv-vod", "save.begin"});
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(saving); }));
+    model.begin_storage();
+    EXPECT_FALSE(model.close_for_storage()); // still alive
+    host::release(saving);
+    ASSERT_TRUE(soon([&] { return model.poll_storage(); }));
+    EXPECT_TRUE(model.close_for_storage());
+}
+
+// P-M1: a recording asked for while playing (the menu closed) runs at once.
+TEST_F(UiRetired, ARecordingStartedWhilePlayingRuns)
+{
+    const auto drive = usb_drive();
+    small_lists();
+    std::ofstream(dir + "/stream.ts") << std::string(188 * 400, 'G');
+    host::set_network(true, dir + "/stream.ts");
+    const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+    host::set_unix_time(now);
+    schedule_recording(drive, now, 100, 600);
+    ptv::Model model(dir);
+    model.set_usb_root(dir + "/mnt");
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    model.close(); // the player
+    host::set_unix_time(now + 101);
+    model.poll_programme_jobs(); // as the OSD does
+    ASSERT_TRUE(model.recording());
+    EXPECT_EQ(programme_state(model), 1);
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; })); // the stream's end
+    host::set_unix_time(now + 102);
+    model.poll_programme_jobs();
+    EXPECT_FALSE(model.recording());
+    EXPECT_EQ(programme_state(model), 2) << "recorded and saved";
+    std::size_t bytes = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(drive))
+        bytes += entry.file_size();
+    EXPECT_EQ(bytes, 188u * 400u);
+}
+
+// Closed, a list asked for waits for the next open; a recording does not (above).
+TEST_F(UiRetired, NothingButWhatRunsOnIsLetInWhileClosed)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    model.close();
+    const auto before = threads_named("ptv-vod");
+    model.vod().select(ptv::VodKind::movies);
+    polls(model); // polled while closed, it still waits
+    EXPECT_EQ(threads_named("ptv-vod"), before);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return threads_named("ptv-vod") > before; }));
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    model.close();
+}
+
+// M1, S1: a source check let go holds a decoder and the connection until it ends. The player
+// waits for it, a preview does not start, and a recording starts only after it.
+TEST_F(UiRetired, ASourceCheckLetGoIsWaitedForByThePlayerAndARecording)
+{
+    static std::mutex mutex;
+    static std::vector<std::string> lines;
+    lines.clear();
+    const auto drive = usb_drive();
+    small_lists();
+    host::set_preview(true);
+    const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+    host::set_unix_time(now);
+    schedule_recording(drive, now, 100, 600);
+    ptv::Model model(dir);
+    model.set_usb_root(dir + "/mnt");
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    host::hold_worker("ptv-check", host::HoldAt::start);
+    model.toggle_source_check();
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(model.source_check_alive());
+    EXPECT_FALSE(model.releasing());
+    host::set_unix_time(now + 101); // due: the check is let go, the recording waits for it
+    polls(model);
+    EXPECT_FALSE(model.checking_source());
+    EXPECT_TRUE(model.releasing());
+    EXPECT_TRUE(model.source_check_alive());
+    EXPECT_EQ(threads_named("iptv-record"), 0);
+    model.close();
+    ptv::diag::set_log(
+        [](const char *line)
+        {
+            const std::lock_guard lock(mutex);
+            lines.emplace_back(line);
+        });
+    EXPECT_FALSE(model.settle_for_player(50));
+    ptv::diag::set_log(nullptr);
+    {
+        const std::lock_guard lock(mutex);
+        ASSERT_FALSE(lines.empty());
+        EXPECT_TRUE(lines.front().starts_with("[stall] [jobs] player start: ")) << lines.front();
+        EXPECT_NE(lines.front().find("ptv-check"), std::string::npos) << lines.front();
+    }
+    EXPECT_EQ(threads_named("iptv-record"), 0);
+    host::release_workers();
+    EXPECT_TRUE(model.settle_for_player(10000));
+    EXPECT_FALSE(model.releasing());
+    const auto recording = host::hold({"iptv-record", "start"});
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(recording); }));
+    EXPECT_EQ(threads_named("iptv-record"), 1);
+    model.cancel_programme_job(model.programme_jobs().front().id);
+    host::release(recording);
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; }));
+    host::set_unix_time(now + 102);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.recording(); }));
+    host::set_preview(false);
+    model.close();
+}
+
+TEST_F(UiRetired, ShutdownInterruptsASaveThenWaits)
+{
+    small_lists();
+    save_lists();
+    many_films(60000, account);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    const auto file = model.vod().cache_file(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return std::filesystem::exists(file + ".new"); }, 60));
+    const auto from = Clock::now();
+    model.shutdown();
+    EXPECT_LT(Clock::now() - from, std::chrono::seconds(2)); // ended early, not saved whole
+    EXPECT_EQ(model.job_stats().alive, 0u);
+    EXPECT_FALSE(std::filesystem::exists(file + ".new"));
+    EXPECT_EQ(titles_in(file), 2u);
+}
+
+TEST_F(UiRetired, RemovingASourceDoesNotWaitForItsFiles)
+{
+    small_lists();
+    many_films(20, second);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.use_saved_source(6);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    host::hold_worker("ptv-vod", host::HoldAt::saving); // the list's file is queued for
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { ASSERT_TRUE(model.remove_source(6)); }));
+    EXPECT_TRUE(model.removing_files());
+    polls(model);
+    EXPECT_EQ(threads_named("ptv-remove"), 0); // O1: not while a job with its files is alive
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model) && !model.removing_files(); }));
+    for (const auto &entry : std::filesystem::directory_iterator(dir))
+        EXPECT_FALSE(entry.path().filename().string().starts_with("prosperotv-source-6"))
+            << entry.path();
+    model.close();
+}
+
+TEST_F(UiRetired, CancellingASourceCheckDoesNotWait)
+{
+    small_lists();
+    host::set_preview(true);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    host::hold_worker("ptv-check", host::HoldAt::start);
+    model.toggle_source_check();
+    ASSERT_TRUE(model.checking_source());
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.cancel_source_check(); }));
+    EXPECT_FALSE(model.checking_source());
+    // The next check waits for the one let go: one probe at a time.
+    model.toggle_source_check();
+    ASSERT_TRUE(model.checking_source());
+    polls(model);
+    EXPECT_EQ(threads_named("ptv-check"), 1);
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return threads_named("ptv-check") == 2; }));
+    model.cancel_source_check();
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; }));
+    host::set_preview(false);
+    model.close();
 }
 
 // S2: with no thread to be had the download says so, and an ask made meanwhile is not left

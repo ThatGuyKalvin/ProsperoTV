@@ -94,6 +94,15 @@ class App
     {
         return storage_busy_;
     }
+    // While the Model's jobs end before a backup or restore: Back gives it up.
+    void set_storage_waiting(bool waiting)
+    {
+        storage_waiting_ = waiting;
+    }
+    bool take_storage_cancelled()
+    {
+        return std::exchange(storage_cancelled_, false);
+    }
     bool storage_open() const
     {
         return storage_dialog_.is_open() || share_sheet_.is_open();
@@ -249,7 +258,7 @@ class App
     std::size_t usb_choice_ = 0;
     StorageAction storage_action_ = StorageAction::none;
     StorageRequest storage_request_;
-    bool storage_busy_ = false;
+    bool storage_busy_ = false, storage_waiting_ = false, storage_cancelled_ = false;
     UpdateSheet update_;
     // What the app itself announces (a newer version): top right, for longer.
     ui::ToastStack announcements_;

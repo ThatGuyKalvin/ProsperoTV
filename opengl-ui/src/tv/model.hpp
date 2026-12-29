@@ -157,13 +157,34 @@ class Model final : private jobs::Policy
 
     // ---- one menu session ----
     // open() reads the sources, the lists and the saved catalog, and starts a
-    // download when the saved copy is old. close() ends the keyboard and the
-    // download. Both may be called again and again; the filters and the view
-    // survive.
+    // download when the saved copy is old. close() ends the keyboard and lets
+    // the downloads go without waiting for them. Both may be called again and
+    // again; the filters and the view survive.
     bool open();
     void close();
-    // A backup/restore ends this model's lifetime. Recreate it before browsing again.
+    // What close() let go, taken in once it has ended: the lists it cut are queued again once.
+    // Never waits; true once nothing close() cut is alive. open() and poll() call it too.
+    bool settle();
+    // Before the player: settles until no job with big results or a decoder is alive, or the heap
+    // has kPlayerNeed free, or `budget_ms` has gone by. No menu frame is drawn meanwhile. False
+    // when the budget ran out.
+    bool settle_for_player(unsigned budget_ms = 3000);
+    static constexpr std::size_t kPlayerNeed = 384u * 1024u * 1024u;
+    // A backup or restore: begin_storage() closes and holds every job back; poll_storage(), each
+    // frame, is true once no job is alive; then close_for_storage() ends this model's lifetime.
+    // Recreate it before browsing again. cancel_storage() instead opens it again, and a recording
+    // begin_storage() stopped starts again into a new file. close_for_storage() refuses, logged,
+    // before begin_storage() or while a job is alive.
+    void begin_storage();
+    bool poll_storage();
+    void cancel_storage();
     bool close_for_storage();
+    bool storage_waiting() const
+    {
+        return storage_wait_;
+    }
+    // A removed source's files are still being deleted.
+    bool removing_files() const;
     bool export_shared_library(SharedLibrary &out);
     // Once per frame: keyboard answers, the steps of the account form, and
     // the result of a download.
@@ -285,10 +306,22 @@ class Model final : private jobs::Policy
     {
         return kind == VodKind::movies ? search_movies_ : search_shows_;
     }
-    // An address check let go has not left the network yet: whoever connects next waits.
+    // An address or source check let go has not left the network yet: whoever connects next
+    // waits.
     bool releasing() const
     {
-        return jobs_.view().stopping(jobs::JobClass::address_check) > 0;
+        const auto view = jobs_.view();
+        return view.stopping(jobs::JobClass::address_check) +
+                   view.stopping(jobs::JobClass::source_check) >
+               0;
+    }
+    // A source check holds a decoder and a connection: a preview starts once none is alive.
+    bool source_check_alive() const
+    {
+        const auto view = jobs_.view();
+        return view.running(jobs::JobClass::source_check) +
+                   view.stopping(jobs::JobClass::source_check) >
+               0;
     }
     // Turns at the saved lists' files, shared by every worker.
     CacheGate &cache_gate()
@@ -583,6 +616,7 @@ class Model final : private jobs::Policy
     bool play_programme(unsigned catalog_index, const Programme &programme);
     bool schedule_programme(unsigned index, const Programme &programme, bool record);
     void poll_programme_jobs();
+    bool programme_on(std::int64_t id) const; // a programme job not yet ended
     void toggle_recording(std::string_view channel);
     void toggle_source_check();
     void cancel_source_check(ModelStatus reason = ModelStatus::check_stopped);
@@ -733,7 +767,6 @@ class Model final : private jobs::Policy
     void poll_source_check();
     void load_source_checks();
     std::uint64_t source_check_identity() const;
-    SourceCheck source_check_;
     CheckStore check_store_;
     bool check_active_ = false, check_blocked_ = false;
     std::uint64_t check_source_ = 0, check_fingerprint_ = 0, check_next_ = 0;
@@ -779,7 +812,7 @@ class Model final : private jobs::Policy
 
     std::string path(const char *name) const;
     SourcePaths paths() const; // the selected source's
-    void remove_cache_files(const SourcePaths &paths) const;
+    static void remove_cache_files(const SourcePaths &paths);
     std::uint64_t source_id(iptv::SourceKind source) const;
     void load_cache();
     void adopt_catalog(bool inspect);
@@ -873,10 +906,8 @@ class Model final : private jobs::Policy
     void tell_libraries();
     void leave_search_lists();
     void stop_search_lists();
-    // Lets every worker go; wait_for_workers() then blocks until the last has gone. For
-    // closing, storage and deleting only.
+    // Lets every worker go, without waiting. For closing, storage and deleting only.
     void release_workers();
-    void wait_for_workers();
     void interrupt_files(const std::string &prefix = {});
     bool reap_workers();
 
@@ -896,7 +927,6 @@ class Model final : private jobs::Policy
     bool keyboard_ready_ = false;
     Library library_;
     ProgrammeJobs programme_jobs_;
-    Recorder recorder_;
     std::int64_t recording_job_ = 0;
     std::uint64_t next_job_check_ = 0;
     std::optional<Notice> programme_notice_;
@@ -921,6 +951,22 @@ class Model final : private jobs::Policy
     CacheGate cache_gate_;
     // Before the libraries: it outlives them, and its jobs end before what they use goes.
     jobs::Scheduler jobs_{this};
+    // After the scheduler: their jobs are its, and they let go of them before it ends.
+    SourceCheck source_check_{&jobs_};
+    Recorder recorder_{&jobs_};
+    // close(): what it cut, taken in by settle().
+    bool closing_ = false;
+    std::vector<VodKind> closing_unfinished_;
+    std::vector<std::shared_ptr<RefreshJob>> closing_refreshes_;
+    bool settle_closing();
+    // begin_storage() .. close_for_storage() or cancel_storage().
+    bool storage_wait_ = false;
+    std::uint64_t storage_logged_us_ = 0;
+    std::int64_t storage_cut_ = 0;       // the programme job begin_storage() stopped
+    std::int64_t restart_recording_ = 0; // set pending again once its recorder has ended
+    // A removed source's files, deleted off the UI thread.
+    struct RemoveFilesJob;
+    std::vector<std::shared_ptr<jobs::Job>> removals_;
     VodLibrary vod_;
     VodLibrary home_series_;
     ResumeItem home_playback_;
@@ -996,7 +1042,7 @@ class Model final : private jobs::Policy
     void count_saved(VodKind kind);
     // By file: lists whose download playback or closing ended before they were saved.
     InterruptedLists interrupted_saves_;
-    std::array<bool, 2> saved_closing_{}; // by kind: saved while close() waited
+    std::array<bool, 2> saved_closing_{}; // by kind: saved since close(), until settle()
     static constexpr unsigned kAutomaticTries = 2;
     void requeue_interrupted(std::vector<VodKind> unfinished);
     // Saved on-demand lists to fetch again after a live refresh, one at a time.

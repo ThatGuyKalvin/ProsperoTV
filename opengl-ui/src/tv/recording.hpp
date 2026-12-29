@@ -5,6 +5,7 @@
 #include "iptv_http.h"
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 struct sqlite3;
@@ -27,6 +28,8 @@ class ProgrammeJobs
     std::vector<ProgrammeJob> list() const;
     bool save(ProgrammeJob &job);
     bool finish(std::int64_t id, int state, const std::string &result);
+    // Pending again: it starts at the next poll if its programme is still on.
+    bool restart(std::int64_t id);
     bool remove(std::int64_t id);
 
   private:
@@ -43,26 +46,33 @@ namespace platform
 int record_stream(const RecordingInput &, const iptv::http::ListSink &,
                   const iptv::http::RequestControl &, std::string &error);
 }
+namespace jobs
+{
+class Scheduler;
+}
+// One recording at a time, as a recording job: it runs on through playback and the menu's close.
+// Nothing here waits for it.
 class Recorder
 {
   public:
+    // Null: a scheduler of its own (tests), which ~Recorder waits for.
+    explicit Recorder(jobs::Scheduler *jobs = nullptr);
     ~Recorder();
+    Recorder(const Recorder &) = delete;
+    Recorder &operator=(const Recorder &) = delete;
     bool start(RecordingInput input, const std::string &drive, std::int64_t end, std::uint64_t now,
                std::int64_t job);
+    // Asks it to stop; returns at once.
     void cancel();
+    // Started and not taken in by finish().
     bool active() const
     {
-        return thread_ != nullptr;
+        return job_ != nullptr;
     }
-    bool done() const
-    {
-        return done_.load(std::memory_order_acquire);
-    }
-    void join();
-    std::uint64_t bytes() const
-    {
-        return bytes_.load();
-    }
+    // Its job has ended: finish() takes the result in.
+    bool done() const;
+    void finish();
+    std::uint64_t bytes() const;
     const std::string &result() const
     {
         return result_;
@@ -71,15 +81,15 @@ class Recorder
     {
         return success_;
     }
+    struct Job;
 
   private:
-    static void *run(void *);
-    void *thread_ = nullptr;
-    std::atomic<bool> stop_{false}, done_{false};
-    std::atomic<std::uint64_t> bytes_{0};
-    RecordingInput input_;
-    std::string drive_, filename_, result_;
-    std::int64_t end_ = 0;
+    jobs::Scheduler &jobs();
+    jobs::Scheduler *jobs_;
+    std::unique_ptr<jobs::Scheduler> own_;
+    std::shared_ptr<Job> job_;
+    std::string result_;
+    std::uint64_t bytes_ = 0;
     bool success_ = false;
 };
 } // namespace ptv

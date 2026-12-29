@@ -87,6 +87,7 @@ Update g_update;
 std::atomic<std::uint64_t> g_unix_time{0};
 std::atomic<std::uint64_t> g_monotonic_us{0};
 std::atomic<std::uint64_t> g_body_stall_us{0};
+std::atomic<std::size_t> g_heap_live{0}, g_heap_capacity{0};
 host::Clock *g_clock = nullptr;
 
 // Holds by job, point and instance: several at once, each let go on its own.
@@ -528,6 +529,12 @@ void on_next_cancel(std::function<void()> call)
     g_cancel_hook = std::move(call);
 }
 
+void set_heap(std::size_t live, std::size_t capacity)
+{
+    g_heap_live.store(live);
+    g_heap_capacity.store(capacity);
+}
+
 unsigned network_users()
 {
     return g_network_users.Users();
@@ -601,6 +608,7 @@ void add_playlist_source(const std::string &data_dir)
 void reset()
 {
     release_workers();
+    set_heap(0, 0);
     {
         const std::lock_guard lock(g_holds.mutex);
         g_holds.passed.clear();
@@ -813,7 +821,11 @@ std::uint64_t unix_time()
 
 std::size_t heap_live_bytes()
 {
-    return 0; // the PC has no bounded heap of its own
+    return g_heap_live.load(); // the PC has no bounded heap of its own: 0 unless a test sets one
+}
+std::size_t heap_capacity_bytes()
+{
+    return g_heap_capacity.load();
 }
 
 std::uint64_t monotonic_us()

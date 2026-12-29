@@ -45,23 +45,35 @@ class CheckStore
     unsigned pending_ = 0, count_ = 0, capacity_ = 250000;
     std::uint64_t flushed_ = 0;
 };
+namespace jobs
+{
+class Scheduler;
+}
+// One channel probe at a time, as a source_check job. Nothing here waits for it.
 class SourceCheck
 {
   public:
+    // Null: a scheduler of its own (tests), which ~SourceCheck waits for.
+    explicit SourceCheck(jobs::Scheduler *jobs = nullptr);
     ~SourceCheck();
+    SourceCheck(const SourceCheck &) = delete;
+    SourceCheck &operator=(const SourceCheck &) = delete;
+    // False when one is held, or no thread could be had.
     bool start(const PlayRequest &request);
+    // Once its job has ended.
     bool take(ProbeResult &result);
+    // Lets it go; it ends on its own thread.
     void stop();
     bool busy() const
     {
-        return thread_ != nullptr;
+        return job_ != nullptr;
     }
+    struct Job;
 
   private:
-    static void *work(void *self);
-    std::shared_ptr<PlayRequest> request_;
-    std::atomic<bool> cancel_{false}, done_{false}, frame_{false};
-    void *thread_ = nullptr;
-    ProbeResult result_;
+    jobs::Scheduler &jobs();
+    jobs::Scheduler *jobs_;
+    std::unique_ptr<jobs::Scheduler> own_;
+    std::shared_ptr<Job> job_;
 };
 } // namespace ptv

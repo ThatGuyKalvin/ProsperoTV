@@ -357,6 +357,7 @@ TEST_F(VodTest, MissingHomeSeriesFetchCanCancelAndFallsBackToSavedEpisode)
     EXPECT_FALSE(model.take_play_request(&request));
     model.close();
     model.use_saved_source(3);
+    ASSERT_TRUE(model.open()); // nothing is let in while closed
     ASSERT_TRUE(model.play_home(id, true));
     const auto started = std::chrono::steady_clock::now();
     bool ready = false;

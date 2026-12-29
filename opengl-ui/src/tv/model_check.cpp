@@ -23,9 +23,8 @@ std::uint64_t Model::source_check_identity() const
 }
 void Model::cancel_source_check(ModelStatus reason)
 {
-    const jobs::KnownStall known("cancel_source_check");
     const bool was_active = check_active_;
-    source_check_.stop();
+    source_check_.stop(); // let go: it ends on its own thread
     const bool saved = [this]
     {
         const jobs::DiskScope disk(jobs::Disk::small, "CheckStore::flush");

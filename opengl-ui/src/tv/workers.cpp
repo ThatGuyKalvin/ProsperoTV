@@ -263,7 +263,7 @@ constexpr ClassInfo kClasses[] = {
     {"ptv-usb", 512 * kKiB, false, false, false, OnClose::cancel},          // usb_scan
     {"ptv-check-flush", 512 * kKiB, false, false, false, OnClose::finish},  // check_flush
     {"ptv-remove", 512 * kKiB, false, false, false, OnClose::finish},       // remove_files
-    {"ptv-check", 2 * kMiB, false, false, false, OnClose::cancel},          // source_check
+    {"ptv-check", 2 * kMiB, false, false, true, OnClose::cancel},           // source_check
     {"ptv-preview", 2 * kMiB, false, false, true, OnClose::cancel},         // preview
     {"ptv-image", 1 * kMiB, false, false, false, OnClose::cancel},          // image
     {"iptv-record", 2 * kMiB, false, false, false, OnClose::finish},        // recording
@@ -564,6 +564,16 @@ unsigned View::stopping() const
 {
     return scheduler_->count_started([](const Job &job) { return job.running() && job.let_go(); });
 }
+unsigned View::touching(std::string_view prefix) const
+{
+    return scheduler_->count_started(
+        [&](const Job &job)
+        {
+            return !job.ended() &&
+                   std::any_of(job.files().begin(), job.files().end(),
+                               [&](const std::string &file) { return file.starts_with(prefix); });
+        });
+}
 bool View::freeing() const
 {
     return scheduler_->freeing();
@@ -677,7 +687,7 @@ void Scheduler::poll()
         for (const auto &job : started().jobs)
             if (!job->let_go() && policy_->cancel_running(*job, view()))
                 cancel(job);
-    if (closed_ || held_ || queue_.empty())
+    if (queue_.empty())
         return;
     auto waiting = queue_;
     std::stable_sort(waiting.begin(), waiting.end(),
@@ -688,12 +698,20 @@ void Scheduler::poll()
                          return a != b ? a < b : first->sequence_ < second->sequence_;
                      });
     for (const auto &job : waiting)
-        admit_one(job);
+        if (admits(*job))
+            admit_one(job);
 }
 void Scheduler::admit_now(std::shared_ptr<Job> job)
 {
-    if (job && !closed_ && !held_)
+    if (job && admits(*job))
         admit_one(job);
+}
+// Closed: only what runs on through a close (a recording, a removal) is let in.
+bool Scheduler::admits(const Job &job) const
+{
+    // Held (storage): a removal still goes, as it touches only a removed source's files.
+    return !shut_ && (!held_ || job.job_class() == JobClass::remove_files) &&
+           (!closed_ || info(job.job_class()).on_close == OnClose::finish);
 }
 void Scheduler::admit_one(std::shared_ptr<Job> job)
 {
@@ -802,6 +820,23 @@ unsigned Scheduler::alive_with(bool ClassInfo::*flag) const
             count += core_->live[i];
     return count;
 }
+std::string Scheduler::alive_names() const
+{
+    std::string names;
+    const auto add = [&](const char *name, unsigned count)
+    {
+        if (count == 0)
+            return;
+        names += (names.empty() ? "" : ", ") + std::string(name);
+        if (count > 1)
+            names += " x" + std::to_string(count);
+    };
+    const std::lock_guard lock(core_->mutex);
+    for (std::size_t i = 0; i < core_->live.size(); ++i)
+        add(info(static_cast<JobClass>(i)).name, core_->live[i]);
+    add(info(JobClass::free).name, core_->free_alive ? 1u : 0u);
+    return names;
+}
 Scheduler::Stats Scheduler::stats() const
 {
     Stats stats{static_cast<unsigned>(queue_.size()), 0, 0, 0, alive(), sequence_};
@@ -815,7 +850,7 @@ Scheduler::Stats Scheduler::stats() const
 
 void Scheduler::shutdown()
 {
-    closed_ = true;
+    closed_ = shut_ = true;
     for (const auto &job : std::exchange(queue_, {}))
         job->end_unrun();
     for (const auto &job : started().jobs)

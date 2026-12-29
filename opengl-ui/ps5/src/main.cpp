@@ -517,6 +517,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
         std::int64_t last_frame_start = previous;
         ptv::PortalResolveJob portal_link;
         StorageJob storage;
+        bool storage_waiting = false; // the Model's jobs end first (Model::poll_storage)
         bool resolving_portal = false;
         float portal_age = 0;
         ptv::diag::FrameTimer timer(ptv::platform::monotonic_us, ptv::platform::heap_live_bytes);
@@ -680,6 +681,22 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
                 iptv_remote_set_sources_handler(nullptr, nullptr);
                 iptv_remote_set_browse_handler(nullptr, nullptr);
                 iptv_remote_enable_search(false);
+                model.begin_storage();
+                app.set_storage_waiting(true);
+                storage_waiting = true;
+            }
+            if (storage_waiting && app.take_storage_cancelled())
+            {
+                storage_waiting = false;
+                model.cancel_storage();
+                say("[TV] storage operation=%d given up while waiting",
+                    static_cast<int>(storage.request.action));
+                storage.request = {};
+            }
+            else if (storage_waiting && model.poll_storage())
+            {
+                storage_waiting = false;
+                app.set_storage_waiting(false);
                 if (model.close_for_storage())
                     storage.thread = ptv::platform::thread_start(StorageJob::run, &storage,
                                                                  1024u * 1024u, "tv-usb");
@@ -1489,6 +1506,9 @@ int main()
         }
         std::atomic<bool> viewing_blocked{false};
 
+        // What the menu let go frees its memory first, on every path here, chained channel
+        // switches included.
+        (void)model.settle_for_player();
         // The menu's display and the player's must never overlap: give the
         // closed one a moment to let go.
         sceKernelUsleep(100000);
