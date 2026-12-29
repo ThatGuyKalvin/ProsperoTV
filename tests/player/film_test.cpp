@@ -3,7 +3,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "player_test.h"
 
+#include "iptv_http.h"
+
+#include <memory>
 #include <set>
+#include <vector>
 
 namespace player_test
 {
@@ -143,6 +147,31 @@ TEST_F(FilmTest, StartsWhereItWasLeft)
     EXPECT_EQ(Stop(), 1);
     // The keyframe before it: only seeks in an open file land on the exact picture.
     EXPECT_EQ(console::Pictures().front().pts_us, kFileStart + 12 * kSecond);
+}
+
+// ---- the network, shared with the app's downloads ----
+
+// The player brings the network up and down itself; a download of the app's that is still
+// running keeps it, and it goes only with its last user.
+TEST_F(FilmTest, ThePlayersShutdownLeavesTheNetworkToItsOtherUsers)
+{
+    Reply list;
+    list.body = std::make_shared<const std::string>("#EXTM3U\n");
+    server.on("/list.m3u", list);
+    const auto url = server.url("/list.m3u");
+    std::vector<char> buffer(4096);
+    const auto request = [&]
+    {
+        return iptv::http::GetM3u(url.c_str(), buffer.data(), buffer.size(), buffer.size() - 1,
+                                  nullptr, nullptr)
+            .status;
+    };
+    ASSERT_EQ(iptv::http::NetworkInit(), iptv::http::Status::ok); // the download's
+    Play(Serve("film.mp4"));
+    EXPECT_EQ(Wait(), 0) << iptv_player_last_error();
+    EXPECT_EQ(request(), iptv::http::Status::ok);
+    iptv::http::NetworkShutdown();
+    EXPECT_EQ(request(), iptv::http::Status::not_initialized);
 }
 
 // ---- a connection that breaks ----

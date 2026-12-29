@@ -1004,7 +1004,7 @@ void trace_playback(const ptv::PlayRequest &request, const PlaybackOutcome &outc
         event("address %zu: %s", i + 1, ptv::redact_address(request.urls[i]).c_str());
     if (outcome.result < 0)
     {
-        // The player has closed the network behind it.
+        // The player has given up its own share of the network; others may still hold it.
         const iptv::http::Status network = ptv::platform::network_init();
         if (network != iptv::http::Status::ok)
             event("first bytes: the network did not start (%d)", static_cast<int>(network));

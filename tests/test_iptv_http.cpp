@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "iptv_http.h"
+#include "iptv_network_users.h"
 
 #include <gtest/gtest.h>
 
@@ -127,6 +128,66 @@ TEST(IptvHttpTest, PreservesNativeConnectionErrorForLogsAndUi)
 {
     EXPECT_EQ(Describe(iptv::http::Status::request_failed, 0, -42),
               "connection failed (native error 0xFFFFFFD6)");
+}
+
+TEST(NetworkUsers, TheLastReleaseTearsDown)
+{
+    iptv::http::NetworkUsers users;
+    int inits = 0, terms = 0;
+    const auto init = [&]
+    {
+        ++inits;
+        return iptv::http::Status::ok;
+    };
+    const auto term = [&] { ++terms; };
+    EXPECT_EQ(users.Acquire(init), iptv::http::Status::ok);
+    EXPECT_EQ(users.Acquire(init), iptv::http::Status::ok);
+    EXPECT_EQ(inits, 1);
+    EXPECT_EQ(users.Users(), 2u);
+    EXPECT_TRUE(users.Release(term));
+    EXPECT_EQ(terms, 0);
+    EXPECT_TRUE(users.Release(term));
+    EXPECT_EQ(terms, 1);
+    EXPECT_EQ(users.Users(), 0u);
+    EXPECT_EQ(users.Acquire(init), iptv::http::Status::ok);
+    EXPECT_EQ(inits, 2);
+}
+
+TEST(NetworkUsers, AFailedInitIsNotCounted)
+{
+    iptv::http::NetworkUsers users;
+    int inits = 0;
+    EXPECT_EQ(users.Acquire(
+                  [&]
+                  {
+                      ++inits;
+                      return iptv::http::Status::network_init_failed;
+                  }),
+              iptv::http::Status::network_init_failed);
+    EXPECT_EQ(users.Users(), 0u);
+    EXPECT_EQ(users.Acquire(
+                  [&]
+                  {
+                      ++inits;
+                      return iptv::http::Status::ok;
+                  }),
+              iptv::http::Status::ok);
+    EXPECT_EQ(inits, 2);
+    EXPECT_EQ(users.Users(), 1u);
+}
+
+TEST(NetworkUsers, AnExtraReleaseIsIgnored)
+{
+    iptv::http::NetworkUsers users;
+    int terms = 0;
+    const auto term = [&] { ++terms; };
+    EXPECT_FALSE(users.Release(term));
+    EXPECT_EQ(users.Users(), 0u);
+    EXPECT_EQ(users.Acquire([] { return iptv::http::Status::ok; }), iptv::http::Status::ok);
+    EXPECT_TRUE(users.Release(term));
+    EXPECT_FALSE(users.Release(term));
+    EXPECT_EQ(terms, 1);
+    EXPECT_EQ(users.Users(), 0u);
 }
 
 } // namespace

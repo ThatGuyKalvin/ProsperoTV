@@ -100,6 +100,15 @@ void release_workers();
 unsigned cancels(); // calls of network_cancel()
 // The most workers between network_init() and network_shutdown() at once since reset().
 unsigned most_networks();
+// The network up for a test's own fetch, as a worker's network_init() brings it up:
+// a fetch with no network user fails with not_initialized, as on the console.
+struct NetworkScope
+{
+    NetworkScope();
+    ~NetworkScope();
+    NetworkScope(const NetworkScope &) = delete;
+    NetworkScope &operator=(const NetworkScope &) = delete;
+};
 
 // The stand-in update. offer_update: what the next update_take() answers,
 // once. set_update_progress: what update_poll() answers from now on.

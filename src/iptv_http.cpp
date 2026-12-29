@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "iptv_http.h"
+#include "iptv_network_users.h"
 
 #include <atomic>
 #include <charconv>
@@ -798,6 +799,8 @@ extern "C"
     extern int sceHttpGetStatusCode(int request_id, int *status_code);
     extern int sceHttpGetAllResponseHeaders(int request_id, char **headers, std::size_t *size);
     extern int sceHttpReadData(int request_id, void *data, std::size_t size);
+    // The diagnostic log, where the app has one.
+    extern void tv_diag_line(const char *line) __attribute__((weak));
 }
 
 int g_net_pool = -1;
@@ -1130,36 +1133,36 @@ FetchResult OpenListRequest(RedirectHistory *history, const RequestHeaders *head
     }
 }
 
-} // namespace
+void TermContext();
 
-Status NetworkInit()
+Status InitContext()
 {
     if (g_http_template >= 0)
         return Status::ok;
 
-    NetworkShutdown();
+    TermContext();
     g_net_pool = sceNetPoolCreate("ps5_iptv_http", static_cast<int>(kNetPoolSize), 0);
     if (g_net_pool < 0)
     {
-        NetworkShutdown();
+        TermContext();
         return Status::network_init_failed;
     }
     g_ssl_context = sceSslInit(kSslPoolSize);
     if (g_ssl_context < 0)
     {
-        NetworkShutdown();
+        TermContext();
         return Status::network_init_failed;
     }
     g_http_context = sceHttpInit(g_net_pool, g_ssl_context, kHttpPoolSize);
     if (g_http_context < 0)
     {
-        NetworkShutdown();
+        TermContext();
         return Status::network_init_failed;
     }
     g_http_template = sceHttpCreateTemplate(g_http_context, "PS5IPTV/1.0", kHttpVersion11, 1);
     if (g_http_template < 0)
     {
-        NetworkShutdown();
+        TermContext();
         return Status::network_init_failed;
     }
     if (sceHttpSetAutoRedirect(g_http_template, 0) < 0 ||
@@ -1169,13 +1172,13 @@ Status NetworkInit()
         sceHttpSetSendTimeOut(g_http_template, kSendTimeoutUsec) < 0 ||
         sceHttpSetRecvTimeOut(g_http_template, kReceiveTimeoutUsec) < 0)
     {
-        NetworkShutdown();
+        TermContext();
         return Status::network_init_failed;
     }
     return Status::ok;
 }
 
-void NetworkShutdown()
+void TermContext()
 {
     if (g_http_template >= 0)
         sceHttpDeleteTemplate(g_http_template);
@@ -1189,6 +1192,21 @@ void NetworkShutdown()
     g_http_context = -1;
     g_ssl_context = -1;
     g_net_pool = -1;
+}
+
+NetworkUsers g_network_users;
+
+} // namespace
+
+Status NetworkInit()
+{
+    return g_network_users.Acquire(InitContext);
+}
+
+void NetworkShutdown()
+{
+    if (!g_network_users.Release(TermContext) && tv_diag_line)
+        tv_diag_line("[network] a shutdown with no user left was ignored");
 }
 
 void CancelActivePlaylistRequest(const void *owner)

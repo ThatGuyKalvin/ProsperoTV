@@ -637,6 +637,7 @@ TEST_F(VodTest, ParentalPolicyAppliesToProviderFlagsAndEpisodesOfTheSelectedShow
 
 TEST_F(VodTest, DownloadsNestedCategoriesAndEscapesMovieAndEpisodeCredentials)
 {
+    const host::NetworkScope network; // as the worker brings it up
     iptv::Catalog catalog;
     std::string error;
     ASSERT_TRUE(ptv::load_vod(account, ptv::VodKind::movies, {}, &catalog, nullptr, &error))
@@ -658,6 +659,7 @@ TEST_F(VodTest, DownloadsNestedCategoriesAndEscapesMovieAndEpisodeCredentials)
 
 TEST_F(VodTest, KeepsTheFirstTitlesOfAListLongerThanTheLimit)
 {
+    const host::NetworkScope network; // as the worker brings it up
     response("get_vod_categories", R"([{"category_id":3,"category_name":"Movies"}])");
     response(
         "get_vod_streams",
@@ -682,6 +684,7 @@ TEST_F(VodTest, KeepsTheFirstTitlesOfAListLongerThanTheLimit)
 
 TEST_F(VodTest, LeavesOutAnEntryTheReaderRefusesAndKeepsTheRest)
 {
+    const host::NetworkScope network; // as the worker brings it up
     response("get_vod_categories", R"([{"category_id":3,"category_name":"Movies"}])");
     const std::string oversized(iptv::kDefaultMaxFieldBytes + 1, 'k');
     response("get_vod_streams", R"([{"stream_id":10,"name":"First","category_id":3},)"
@@ -798,6 +801,7 @@ TEST_F(VodTest, CountsComeFromTheSavedSummaryAndTheListIsReadOnTheWorker)
 
 TEST_F(VodTest, LoadsBomPrefixedListsAndIndexedSeasonArrays)
 {
+    const host::NetworkScope network; // as the worker brings it up
     response("get_vod_categories",
              "\xef\xbb\xbf"
              R"([{"category_id":3,"category_name":"Movies","parent_id":null}])");
@@ -833,6 +837,7 @@ TEST_F(VodTest, LoadsBomPrefixedListsAndIndexedSeasonArrays)
 
 TEST_F(VodTest, LongProviderTextIsCutShortInsteadOfFailingTheList)
 {
+    const host::NetworkScope network; // as the worker brings it up
     // One show of thousands with a cast list longer than is kept used to fail the whole list.
     std::string cast;
     for (int i = 0; cast.size() < 1268; ++i)
@@ -2550,6 +2555,7 @@ TEST_F(VodTest, EmptyListsAreValidAndCancellationStopsTheWorker)
 
 TEST_F(VodTest, ProviderMetadataSurvivesCacheAndSeriesInfoInheritsIntoEpisodes)
 {
+    const host::NetworkScope network; // as the worker brings it up
     response(
         "get_vod_streams",
         R"([{"stream_id":10,"name":"Alpha","genre":"Drama / Mystery","releaseDate":"2024-03-09","rating":"8.2","rating_5based":1,"plot":"Provider synopsis","cast":["One","Two"]}])");

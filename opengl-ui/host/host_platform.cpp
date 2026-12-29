@@ -5,6 +5,7 @@
 #include "host_platform.hpp"
 
 #include "iptv_ime.h"
+#include "iptv_network_users.h"
 #include "iptv_origin.h"
 #include "iptv_source_state.h"
 #include "tv/platform.hpp"
@@ -107,6 +108,28 @@ void pass_hold(host::HoldAt at)
 std::atomic<unsigned> g_cancels{0};
 std::atomic<unsigned> g_networks{0}, g_most_networks{0};
 thread_local bool t_left_network = false;
+// As the console's HTTP template: up from the first NetworkInit() to the last NetworkShutdown().
+std::atomic<bool> g_network_up{false};
+
+// The stand-in's own count, as iptv_http.cpp keeps the console's.
+iptv::http::NetworkUsers g_network_users;
+
+// iptv::http::NetworkInit/NetworkShutdown, as the console counts them.
+iptv::http::Status network_up()
+{
+    return g_network_users.Acquire(
+        []
+        {
+            g_network_up.store(true);
+            return iptv::http::Status::ok;
+        });
+}
+
+void network_down()
+{
+    if (!g_network_users.Release([] { g_network_up.store(false); }))
+        std::fprintf(stderr, "[network] a shutdown with no user left was ignored\n");
+}
 
 // A request on the list of those an owner may have aborted.
 struct Active
@@ -375,6 +398,16 @@ unsigned most_networks()
     return g_most_networks.load();
 }
 
+NetworkScope::NetworkScope()
+{
+    (void)network_up(); // no worker: not counted in most_networks(), no hold points
+}
+
+NetworkScope::~NetworkScope()
+{
+    network_down();
+}
+
 void offer_update(const ptv::platform::UpdateOffer &offer)
 {
     g_update.offer = offer;
@@ -407,6 +440,13 @@ void reset()
 {
     release_workers();
     g_most_networks.store(0);
+    if (const unsigned left = g_network_users.Users(); left != 0)
+        std::fprintf(stderr,
+                     "host::reset(): LEAK: %u network user(s) left: a network_init() with no "
+                     "network_shutdown(), or a worker still running\n",
+                     left);
+    else
+        g_network_up.store(false);
     g_keyboard = {};
     g_update = {};
     set_network(false, "", 0);
@@ -585,6 +625,7 @@ std::uint64_t monotonic_us()
 
 iptv::http::Status network_init()
 {
+    (void)network_up();
     const unsigned now = g_networks.fetch_add(1) + 1;
     for (unsigned most = g_most_networks.load();
          now > most && !g_most_networks.compare_exchange_weak(most, now);)
@@ -597,6 +638,7 @@ void network_shutdown()
 {
     pass_hold(host::HoldAt::network_end);
     g_networks.fetch_sub(1);
+    network_down();
     t_left_network = true;
 }
 
@@ -648,6 +690,8 @@ iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacit
     record_request(url, headers);
     g_network.fetches.fetch_add(1);
     pass_hold(host::HoldAt::transfer);
+    if (!g_network_up.load())
+        return {iptv::http::Status::not_initialized, 0, 0, 0};
     const Active active(control);
     pass_blocked(active.request);
     if (active.request.aborted.load())
@@ -704,6 +748,8 @@ iptv::http::FetchResult fetch_list(const char *url, const iptv::http::ListSink &
     record_request(url, headers);
     g_network.fetches.fetch_add(1);
     pass_hold(host::HoldAt::transfer);
+    if (!g_network_up.load())
+        return {iptv::http::Status::not_initialized, 0, 0, 0};
     const Active active(control);
     pass_blocked(active.request);
     if (active.request.aborted.load())
@@ -830,8 +876,10 @@ int record_stream(const RecordingInput &input, const iptv::http::ListSink &sink,
     headers.extra_headers = input.extra_headers.c_str();
     headers.authorization = input.authorization.c_str();
     headers.credential_origin = input.credential_origin.c_str();
+    (void)network_up(); // the console's recorder brings the network up itself
     const auto result =
         fetch_list(input.url.c_str(), sink, iptv::http::kMaxListBytes, &control, &headers);
+    network_down();
     if (result.status == iptv::http::Status::ok || result.status == iptv::http::Status::cancelled)
         return 0;
     error = "Recording stream failed";
