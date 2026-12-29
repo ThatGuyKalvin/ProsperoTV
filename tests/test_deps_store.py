@@ -418,7 +418,7 @@ class DepsStoreTests(unittest.TestCase):
         recipes = json.loads(listing)
         from_kit = {"tools/fetch-opengl-sdk.sh"}
         # assemble.sh copies these into the build tree's own tools folder.
-        moved = {"tools/setup-native-text.sh", "tools/build-lapy-helper.py"}
+        moved = {"tools/setup-native-text.sh", "tools/setup-curl-ps5.sh", "tools/build-lapy-helper.py"}
         for name, (command, inputs, needs) in recipes.items():
             self.assertLessEqual(set(needs), set(recipes))
             for relative in set(inputs) - from_kit:

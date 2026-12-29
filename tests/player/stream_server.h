@@ -26,6 +26,7 @@ struct Request
     unsigned count = 0;        // of this path, from 1
     std::uint64_t at_us = 0;   // console clock
     std::string authorization; // as sent
+    std::string version;       // HTTP version on the request line
 };
 
 // What to answer. Positions (drop_at, stall_at) are in the whole body, not in the reply.

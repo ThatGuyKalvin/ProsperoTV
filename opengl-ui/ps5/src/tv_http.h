@@ -9,8 +9,8 @@
  * refuses every public certificate.
  *
  * The calls take what src/iptv_http.cpp passed to the system's library, so
- * ps5/patch_tree.py only changes the names it calls. A template holds the
- * defaults, a connection one socket and its TLS session, a request one GET.
+ * ps5/patch_tree.py only changes the names it calls. A template holds defaults
+ * and idle connections. A request is one GET on a borrowed curl multi handle.
  * Ids are small positive numbers; a negative return is a failure. A failed
  * transfer returns -(10000 + the libcurl code): -10028 is a timeout, -10060 a
  * certificate that could not be verified, -10042 an abort. */
@@ -40,7 +40,7 @@ extern "C"
                                uint64_t content_length);
     int tv_http_delete_request(int request_id);
     /* A header of the same name is replaced. */
-    int tv_http_add_header(int request_id, const char *name, const char *value, int mode);
+    int tv_http_add_header(int request_id, const char *name, const char *value, uint32_t mode);
 
     /* On a template or a request. Times are in microseconds. */
     int tv_http_set_redirect(int id, int enabled);
@@ -50,6 +50,10 @@ extern "C"
     int tv_http_set_receive_timeout(int id, uint32_t usec);
     int tv_http_set_block_size(int id, uint32_t bytes);
 
+    /* Queue one segment on an existing multiplexed transport. The usual send
+     * then waits for this transfer, and delete can cancel it at any time. */
+    int tv_http_multiplexed(int request_id);
+    int tv_http_queue(int request_id);
     /* Sends the request and waits for the response's headers. */
     int tv_http_send(int request_id, const void *body, size_t size);
     int tv_http_status(int request_id, int *status_code);

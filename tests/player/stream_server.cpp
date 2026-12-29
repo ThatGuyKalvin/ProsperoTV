@@ -257,6 +257,8 @@ void StreamServer::Answer(Client &client)
     Request request;
     const auto first = head.find(' ');
     request.path = head.substr(first + 1, head.find(' ', first + 1) - first - 1);
+    const auto version = first + request.path.size() + 2;
+    request.version = head.substr(version, head.find('\r') - version);
     request.at_us = console::Now();
     request.authorization = Header(head, "Authorization");
     if (const auto range = Header(head, "Range"); range.starts_with("bytes="))

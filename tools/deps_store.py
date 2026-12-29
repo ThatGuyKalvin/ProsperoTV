@@ -112,6 +112,10 @@ RECIPES = {
     "pacbrew": Recipe(
         "bash tools/setup-pacbrew-dependencies.sh --all",
         ("tools/setup-pacbrew-dependencies.sh",), {".deps/pacbrew/v*": LINK}),
+    "curl-ps5": Recipe(
+        "bash tools/setup-curl-ps5.sh",
+        ("tools/setup-curl-ps5.sh", SETUP_NATIVE, "tools/setup-pacbrew-dependencies.sh"),
+        {".deps/http-ps5/root": LINK}, needs=("native", "pacbrew"), probes=CONSOLE),
     "ps5-opengl": Recipe(
         "bash tools/fetch-opengl-sdk.sh", ("tools/fetch-opengl-sdk.sh",),
         {".deps/ps5-opengl/ps5-opengl-sdk-*": LINK}, drop=(".deps/ps5-opengl/*.tar.gz",)),
