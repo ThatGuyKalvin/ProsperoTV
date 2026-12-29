@@ -444,7 +444,7 @@ void PortalResolveJob::cancel()
     stop_.store(true);
     while (!done_.load())
     {
-        platform::network_cancel();
+        platform::network_cancel(this);
         platform::sleep_ms(5);
     }
     platform::thread_join(thread_);
@@ -454,7 +454,7 @@ void *PortalResolveJob::work(void *self)
 {
     auto &job = *static_cast<PortalResolveJob *>(self);
     const iptv::http::RequestControl control{
-        [](void *self) { return static_cast<PortalResolveJob *>(self)->stop_.load(); }, &job};
+        [](void *self) { return static_cast<PortalResolveJob *>(self)->stop_.load(); }, &job, &job};
     if (platform::network_init() == iptv::http::Status::ok)
     {
         PortalClient client(job.credentials_, &control);

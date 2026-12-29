@@ -76,7 +76,6 @@ struct Request
     bool done = false;
     bool paused = false;
     std::atomic<bool> aborted{false};
-    char error[CURL_ERROR_SIZE] = {};
 };
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -483,7 +482,6 @@ int tv_http_send(int id, const void *, std::size_t)
     curl_easy_setopt(easy, CURLOPT_HEADERDATA, request);
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, on_body);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, request);
-    curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, request->error);
     if (curl_multi_add_handle(request->connection->multi, easy) != CURLM_OK)
         return failure(CURLE_FAILED_INIT);
 
@@ -499,10 +497,10 @@ int tv_http_send(int id, const void *, std::size_t)
     }
     if (request->done && request->result != CURLE_OK)
     {
-        char line[400];
-        std::snprintf(line, sizeof(line), "[ProsperoTV][http] %s: %s (%s)\n",
-                      request->url.substr(0, 96).c_str(), curl_easy_strerror(request->result),
-                      request->error);
+        // Neither the URL nor libcurl's own text, which may name the host.
+        char line[160];
+        std::snprintf(line, sizeof(line), "[ProsperoTV][http] request failed: %d (%s)\n",
+                      static_cast<int>(request->result), curl_easy_strerror(request->result));
         say(line);
         return failure(request->result);
     }

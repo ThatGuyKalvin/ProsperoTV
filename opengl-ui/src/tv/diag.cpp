@@ -18,6 +18,7 @@ namespace
 std::atomic<bool> g_enabled{false};
 std::atomic<bool> g_forced{false};
 std::atomic<Sink> g_sink{nullptr};
+std::atomic<Sink> g_log{nullptr};
 std::mutex g_destination_mutex;
 std::string g_destination = "debug-trace.txt";
 
@@ -69,6 +70,38 @@ void event(const char *format, ...)
         sink(line);
 }
 
+void set_log(Sink sink)
+{
+    g_log.store(sink, std::memory_order_release);
+}
+void log(const char *format, ...)
+{
+    char line[256];
+    va_list arguments;
+    va_start(arguments, format);
+    const int length = std::vsnprintf(line, sizeof(line), format, arguments);
+    va_end(arguments);
+    if (length <= 0)
+        return;
+    if (const Sink sink = g_log.load(std::memory_order_acquire))
+        sink(line);
+    event("%s", line);
+}
+
+Section::Section(const char *name) : name_(name), started_(std::chrono::steady_clock::now())
+{
+}
+Section::~Section()
+{
+    tv_diag_slow(name_, elapsed_ms());
+}
+unsigned Section::elapsed_ms() const
+{
+    return static_cast<unsigned>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - started_)
+                                     .count());
+}
+
 } // namespace ptv::diag
 
 extern "C" int tv_diag_enabled(void)
@@ -80,4 +113,10 @@ extern "C" void tv_diag_line(const char *line)
 {
     if (line != nullptr)
         ptv::diag::event("%s", line);
+}
+
+extern "C" void tv_diag_slow(const char *what, unsigned ms)
+{
+    if (ms >= 250u)
+        ptv::diag::log("[stall] %s: %u ms", what, ms);
 }

@@ -616,7 +616,10 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
 
             feedback.clear();
             if (!resolving_portal)
+            {
+                const ptv::diag::Section timed("frame: app update");
                 app.update(input, dt, feedback);
+            }
             if (app.take_pair_phone_requested())
                 if (!iptv_remote_begin_pairing())
                     app.remote_notice("Phone pairing is unavailable");
@@ -1330,6 +1333,7 @@ int main()
     // The diagnostic log: the viewer's switch in Settings, a debug build, or
     // (test title) a dev/diagnostics.txt left beside the app.
     tv::diag::start(tv::storage::logs_dir());
+    ptv::diag::set_log([](const char *line) { hui::sys::log("%s", line); });
     {
         std::string unused;
         ptv::diag::set_forced(

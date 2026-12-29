@@ -288,13 +288,27 @@ class Model
                               std::string_view hop_url = {});
     bool probe_busy() const
     {
-        return probe_thread_ != nullptr;
+        return probe_ != nullptr;
     }
+    // An address check let go has not left the network yet: whoever connects next waits.
+    bool releasing() const
+    {
+        return probe_retired_ != nullptr;
+    }
+    // Turns at the saved lists' files, shared by every worker.
+    CacheGate &cache_gate()
+    {
+        return cache_gate_;
+    }
+    // Long on-demand lists in memory now, those on their way included.
+    unsigned long_lists() const;
+    // The saved guide of the source in use.
+    std::string guide_path() const;
     // Any download of the Model's own: refresh, probe, on demand, search, guide or check.
     bool network_busy() const
     {
         return refreshing() || probe_busy() || vod_.busy() || search_busy() ||
-               home_series_.busy() || guide_thread_ != nullptr || check_active_;
+               home_series_.busy() || guide_refreshing() || check_active_;
     }
     void use_saved_source(std::int64_t id);
     void add_source(iptv::SourceKind kind);
@@ -351,6 +365,8 @@ class Model
     std::vector<SearchResult> search_results(std::string_view query,
                                              bool *truncated = nullptr) const;
     std::string search_status() const;
+    // What an empty result list says: never "no matches" while anything is on its way.
+    std::string search_empty_text() const;
     unsigned search_revision() const
     {
         return search_movies_.revision() + search_shows_.revision() + discovery_revision_;
@@ -360,7 +376,7 @@ class Model
     bool channel_visible(unsigned index) const;
     bool search_loading() const
     {
-        return search_busy() || search_pending() || discovery_thread_ ||
+        return search_busy() || search_pending() || discovering() ||
                (searching_ && !query_.empty() && query_ != discovery_query_);
     }
     // Saved on-demand lists still to fetch again after a live refresh.
@@ -607,7 +623,7 @@ class Model
     }
     bool guide_refreshing() const
     {
-        return guide_thread_ != nullptr;
+        return guide_job_ != nullptr || guide_requested_;
     }
     const std::string &guide_status() const
     {
@@ -666,6 +682,11 @@ class Model
     }
     bool is_set_up(iptv::SourceKind source) const;
     bool refreshing() const
+    {
+        return refresh_thread_ != nullptr || refresh_queued_;
+    }
+    // The download itself has begun; until then the source can still be changed.
+    bool refresh_running() const
     {
         return refresh_thread_ != nullptr;
     }
@@ -776,9 +797,10 @@ class Model
     std::string path(const char *name) const;
     std::string cache_path(iptv::SourceKind source) const;
     std::string source_cache_path(std::int64_t id) const;
+    void remove_cache_files(const std::string &cache) const;
     std::uint64_t source_id(iptv::SourceKind source) const;
     void load_cache();
-    void adopt_catalog();
+    void adopt_catalog(bool inspect);
     void mark_lists();
     void recount_groups();
     void rebuild_visible();
@@ -823,16 +845,37 @@ class Model
     void flush_host_health(bool now);
     void poll_probe();
     void stop_probe();
-    static void *probe_entry(void *self);
-    void run_probe();
+    struct ProbeJob;
+    bool reap_probe();
+    void finish_probe(std::unique_ptr<ProbeJob> job);
     void mark_visibility();
     bool refresh_needed() const;
-    std::string guide_path() const;
     std::uint64_t guide_source_id() const;
     void stop_guide();
     void poll_guide();
-    static void *guide_entry(void *self);
-    void run_guide();
+    struct GuideJob;
+    bool reap_guide();
+    void apply_guide(GuideJob &job);
+    void load_guide();
+    // Nobody but `except` has, or is still letting go of, the app's one network turn.
+    bool network_free(const VodLibrary *except = nullptr) const;
+    // What those let go are still doing, for whoever waits for the network.
+    VodWait waiting_for() const;
+    void drop_queued_refresh();
+    // No other library is reading, downloading or letting go of a list.
+    bool lists_idle(const VodLibrary *except = nullptr) const;
+    void start_refresh();
+    void say_downloading();
+    void poll_libraries();
+    void tell_libraries();
+    void leave_search_lists();
+    void stop_search_lists();
+    // Lets every worker go; wait_for_workers() then blocks until the last has gone. For
+    // closing, storage and deleting only.
+    void release_workers();
+    void wait_for_workers();
+    void interrupt_files(const std::string &prefix = {});
+    bool reap_workers();
 
     static void on_query(const char *text, void *self);
     static void on_vod_query(const char *text, void *self);
@@ -868,10 +911,12 @@ class Model
     std::string folder_;
     bool hide_failed_ = false;
     bool resume_attempted_ = false;
-    Guide guide_, pending_guide_;
+    Guide guide_;
     mutable bool home_east_asian_ = false, home_korean_ = false;
-    // Before the libraries: their workers walk it until they are joined.
+    // Before the libraries and jobs: the workers use these until they are joined.
     HostRoutes routes_;
+    CacheGate cache_gate_;
+    Disposer disposer_;
     VodLibrary vod_;
     VodLibrary home_series_;
     ResumeItem home_playback_;
@@ -904,30 +949,59 @@ class Model
     };
     void poll_discovery();
     void stop_discovery();
-    static void *discover_saved(void *self);
+    bool reap_discovery();
     DiscoverySource discovery_policy(std::uint64_t source) const;
     bool discovery_allowed(const DiscoveryMatch &match,
                            const DiscoverySource *policy = nullptr) const;
-    std::vector<DiscoverySource> discovery_sources_;
-    std::vector<DiscoveryMatch> discovery_matches_, discovery_pending_;
-    std::string discovery_query_, discovery_requested_, discovery_running_;
-    std::string discovery_country_, discovery_category_, discovery_language_;
-    unsigned discovery_quality_ = 0;
-    void *discovery_thread_ = nullptr;
-    std::atomic<bool> discovery_done_{false}, discovery_stop_{false};
+    // One search of the other sources' files, with copies of all it needs.
+    struct DiscoveryJob
+    {
+        std::vector<DiscoverySource> sources;
+        std::string query, country, category, language;
+        unsigned quality = 0;
+        CacheGate *gate = nullptr;
+        std::atomic<bool> done{false}, stop{false};
+        // The answer, read once done.
+        std::vector<DiscoveryMatch> matches;
+        unsigned missing = 0;
+        bool truncated = false;
+        void *thread = nullptr;
+        void run();
+        static void *work(void *self)
+        {
+            static_cast<DiscoveryJob *>(self)->run();
+            return nullptr;
+        }
+    };
+    bool discovering() const
+    {
+        return discovery_job_ && !discovery_job_->stop.load();
+    }
+    // At work, or stopped and on its way out; the next one waits for it.
+    std::unique_ptr<DiscoveryJob> discovery_job_;
+    std::vector<DiscoveryMatch> discovery_matches_;
+    std::string discovery_query_, discovery_requested_;
     std::uint64_t discovery_due_ = 0;
-    unsigned discovery_revision_ = 0, discovery_missing_ = 0, discovery_pending_missing_ = 0;
-    bool discovery_truncated_ = false, discovery_pending_truncated_ = false;
+    unsigned discovery_revision_ = 0, discovery_missing_ = 0;
+    bool discovery_truncated_ = false;
     bool searching_ = false, vod_overview_ = false;
     CatalogCounts counts_;
-    bool vod_was_busy_ = false;
+    // By kind: the list's file was in use, and is counted once it is free.
+    std::array<bool, 2> counts_due_{};
+    std::uint64_t counts_retry_us_ = 0;
+    void count_saved(VodKind kind);
+    // By file: lists whose download playback or closing ended before they were saved.
+    InterruptedLists interrupted_saves_;
+    std::array<bool, 2> saved_closing_{}; // by kind: saved while close() waited
+    static constexpr unsigned kAutomaticTries = 2;
+    void requeue_interrupted(std::vector<VodKind> unfinished);
     // Saved on-demand lists to fetch again after a live refresh, one at a time.
     std::vector<VodKind> vod_refetch_;
     int vod_refetching_ = -1; // the kind downloading now, or -1
-    unsigned movies_saves_ = 0, shows_saves_ = 0;
     void refetch_on_demand();
     void poll_refetch();
-    void refresh_counts();
+    void take_saved_lists();
+    void refresh_counts(bool inspect = true);
     bool search_busy() const
     {
         return search_movies_.busy() || search_shows_.busy();
@@ -941,13 +1015,48 @@ class Model
     bool queue_home_vod(ResumeItem item);
     bool queue_vod(const iptv::ChannelView &item, const std::string &series,
                    bool inherit_series = true);
-    void *guide_thread_ = nullptr;
-    std::atomic<bool> guide_done_{false}, guide_stop_{false};
-    std::vector<std::string> guide_urls_;
-    std::string guide_file_, guide_status_;
-    std::string guide_authorization_, guide_origin_;
-    std::int64_t guide_row_ = 0;
-    bool guide_ok_ = false, guide_saved_ = false;
+    // One guide download, with copies of all it needs.
+    struct GuideJob
+    {
+        GuideChannels channels;
+        std::vector<std::string> urls;
+        std::map<std::string, std::string> mapping;
+        std::string file, authorization, origin;
+        std::int64_t row = 0;
+        SavedSource http;
+        std::uint64_t source = 0;
+        HostRoutes *routes = nullptr;
+        CacheGate *gate = nullptr;
+        // Letting go and beginning to save exclude each other.
+        enum class Stage
+        {
+            running,
+            saving,
+            cancelled
+        };
+        std::atomic<Stage> stage{Stage::running};
+        std::atomic<bool> interrupted{false}, left_network{false}, done{false};
+        // The answer, read once done.
+        Guide guide;
+        bool ok = false, saved = false;
+        void *thread = nullptr;
+        bool cancelled() const
+        {
+            return stage.load() == Stage::cancelled;
+        }
+        void let_go();
+        void cancel_request() const;
+        void run();
+        static void *work(void *self)
+        {
+            static_cast<GuideJob *>(self)->run();
+            return nullptr;
+        }
+    };
+    std::unique_ptr<GuideJob> guide_job_, guide_retired_;
+    std::string guide_status_;
+    // Asked for while the last one was letting go; the file was in use when it was wanted.
+    bool guide_requested_ = false, guide_load_due_ = false;
     std::uint64_t next_guide_check_ = 0, guide_minute_ = 0;
 
     // ---- catalog and lists ----
@@ -976,25 +1085,25 @@ class Model
     // ---- sources ----
     iptv::SourceKind active_source_ = iptv::SourceKind::BuiltIn;
     std::array<SourceHealth, kSourceCount> health_{};
-    std::uint64_t guide_expected_source_ = 0;
     std::int64_t guide_edit_source_ = 0;
     // The address the keyboard is editing; empty adds one.
     std::int64_t host_edit_source_ = 0;
     std::string host_edit_url_;
     std::string guide_edit_channel_;
-    std::map<std::string, std::string> guide_mapping_;
     std::string custom_url_;
     std::string usb_root_ = "/mnt";
     iptv::XtreamCredentials xtream_;
     iptv::XtreamCredentials account_form_;
     PortalCredentials portal_, portal_form_, refresh_portal_;
-    SavedSource local_source_, local_form_, refresh_local_, http_form_, refresh_http_, guide_http_;
+    SavedSource local_source_, local_form_, refresh_local_, http_form_, refresh_http_;
     AccountStep account_step_ = AccountStep::none;
     bool account_prompt_pending_ = false;
 
     // ---- the download in progress ----
     void *refresh_thread_ = nullptr;
-    bool refresh_queued_ = false;
+    bool refresh_queued_ = false; // waits for the running one, or for the workers let go
+    SourceHealth refresh_before_ = SourceHealth::empty;
+    bool refresh_wait_told_ = false;
     std::atomic<bool> refresh_done_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<unsigned> refresh_count_{0};
@@ -1019,14 +1128,26 @@ class Model
     // ---- server addresses ----
     std::map<std::int64_t, std::string> server_hints_;
     std::uint64_t next_health_flush_us_ = 0;
-    void *probe_thread_ = nullptr;
-    std::atomic<bool> probe_done_{false}, probe_stop_{false};
-    HostRoutes::Probe probe_;
-    std::string probe_url_;
-    std::vector<std::pair<std::string, std::string>> probe_others_; // sign-in URL, address
-    SavedSource probe_http_;
-    HostRoutes::ProbeResult probe_result_ = HostRoutes::ProbeResult::cancelled;
-    std::string probe_error_;
+    // One address check; it owns all it touches.
+    struct ProbeJob
+    {
+        HostRoutes::Probe probe;
+        std::string url;
+        std::vector<std::pair<std::string, std::string>> others; // sign-in URL, address
+        SavedSource http;
+        std::atomic<bool> done{false}, stop{false};
+        // The answer, read once done.
+        HostRoutes::ProbeResult result = HostRoutes::ProbeResult::cancelled;
+        std::string error;
+        void *thread = nullptr;
+        void run();
+        static void *work(void *self)
+        {
+            static_cast<ProbeJob *>(self)->run();
+            return nullptr;
+        }
+    };
+    std::unique_ptr<ProbeJob> probe_, probe_retired_;
 
     // ---- playback ----
     bool play_requested_ = false;

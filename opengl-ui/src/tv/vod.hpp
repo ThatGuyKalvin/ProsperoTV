@@ -3,13 +3,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "iptv_catalog.h"
+#include "iptv_store.h"
 #include "iptv_http.h"
 #include "iptv_xtream.h"
 #include "tv/library.hpp"
 #include "tv/source_hosts.hpp"
+#include "tv/workers.hpp"
 #include <atomic>
 #include <string>
 #include <map>
+#include <functional>
+#include <memory>
 #include <unordered_map>
 
 namespace ptv
@@ -24,10 +28,21 @@ struct VodDetails
 {
     std::string plot, cast, genre, year, rating, poster;
     bool complete = false;
+    std::uint32_t place = kNoPlace; // in its list, for details still to be written there
+    static constexpr std::uint32_t kNoPlace = 0xffffffffu;
 };
 using VodMetadata = std::unordered_map<std::string, VodDetails>;
-bool save_vod_metadata(const std::string &path, const VodMetadata &metadata);
-VodMetadata load_vod_metadata(const std::string &path, const iptv::Catalog &catalog);
+// Fills a new list's details from those not yet saved, then those known, within the size limit.
+// Stops as soon as `cancelled`: who deletes the list waits for this.
+void merge_vod_details(VodMetadata &metadata, std::size_t &bytes, const VodMetadata &unsaved,
+                       const std::function<const VodDetails *(const std::string &)> &known,
+                       const std::function<bool()> &cancelled);
+// Adds or replaces these titles' details in a saved list; their place, or `position` without
+// one, is where in the list to look for a title first. Titles the list does not hold are left out.
+bool save_vod_metadata(const std::string &path, const VodMetadata &metadata,
+                       std::size_t position = 0, const iptv::StoreControl *control = nullptr);
+VodMetadata load_vod_metadata(const std::string &path, const iptv::Catalog &catalog,
+                              const iptv::StoreControl *control = nullptr);
 // A list's titles per category, adult ones apart: the On Demand menu counts from this.
 struct VodSummary
 {
@@ -42,34 +57,80 @@ struct VodSummary
     bool valid = false;
 };
 VodSummary vod_summary(const iptv::Catalog &catalog, std::uint64_t saved_unix);
-// Saved beside the catalog in its cache file.
-bool save_vod_summary(const std::string &path, const VodSummary &summary);
-VodSummary load_vod_summary(const std::string &path);
+// The list, its details and its summary as one file, in place of the old one only when whole.
+// The old one may be read until before_swap, which waits for whoever does.
+bool save_vod_list(const std::string &path, const iptv::Catalog &catalog,
+                   const VodMetadata &metadata, const VodSummary &summary,
+                   const iptv::StoreControl *control = nullptr, iptv::StoreReport *report = nullptr,
+                   const std::function<bool()> &before_swap = {});
+inline bool save_vod_list(const std::string &path, const iptv::Catalog &catalog,
+                          const VodMetadata &metadata)
+{
+    return save_vod_list(path, catalog, metadata, vod_summary(catalog, 0));
+}
+VodSummary load_vod_summary(const std::string &path, const iptv::StoreControl *control = nullptr);
 std::vector<std::string> vod_genres(std::string_view genres);
 // Past the limit (the catalog's default, or `limit` if smaller) the first titles are kept.
 bool load_vod(const iptv::XtreamCredentials &account, VodKind kind, std::string_view series,
               iptv::Catalog *catalog, const iptv::http::RequestControl *control, std::string *error,
               VodMetadata *metadata = nullptr, const iptv::http::RequestHeaders *headers = nullptr,
               bool *truncated = nullptr, std::size_t limit = 0, std::uint64_t source_id = 0,
-              HostRoutes *routes = nullptr, std::int64_t source_row = 0);
+              HostRoutes *routes = nullptr, std::int64_t source_row = 0,
+              std::atomic<unsigned> *progress = nullptr);
+
+// What a list that is asked for but not started waits for.
+enum class VodWait
+{
+    download, // another list
+    stopping, // a download let go that has not ended yet
+    saving,   // one let go while it saves its list
+    channels,
+    guide
+};
+// The file of a source's on-demand list, named after its channel list's.
+std::string vod_cache_file(const std::string &cache, VodKind kind, std::string_view series = {});
+// A list on disk by its library's own download, or one whose save was ended early.
+struct SavedVodList
+{
+    VodKind kind = VodKind::movies;
+    std::uint64_t source_id = 0;
+    unsigned titles = 0;
+    std::string path{};
+};
+// Lists whose download was ended before it was saved, by file, and how often in a row.
+using InterruptedLists = std::map<std::string, unsigned>;
+struct VodJob;
 
 // Shares the app's network time with live-list and programme-guide downloads.
 // The Model grants that time through poll(can_download).
 class VodLibrary
 {
   public:
+    VodLibrary();
     ~VodLibrary();
+    VodLibrary(const VodLibrary &) = delete;
+    VodLibrary &operator=(const VodLibrary &) = delete;
     // fingerprint: stored identity (0 derives it); source_row: library row (0 for none).
     void configure(iptv::XtreamCredentials account, std::string cache, RefreshSchedule schedule,
                    std::string user_agent = {}, std::string referrer = {},
                    std::string extra_headers = {}, std::uint64_t fingerprint = 0,
                    std::int64_t source_row = 0);
     void configure_playlist(const iptv::Catalog *playlist);
-    // The address health its downloads go through (the Model's); null goes straight through.
+    // Shared with the other workers and outliving them all (the Model's); null does without.
+    // A list in `interrupted` is due, however new its saved copy.
+    void set_shared(HostRoutes *routes, CacheGate *gate, Disposer *disposer,
+                    const InterruptedLists *interrupted = nullptr)
+    {
+        interrupted_ = interrupted;
+        routes_ = routes;
+        gate_ = gate;
+        disposer_ = disposer;
+    }
     void set_routes(HostRoutes *routes)
     {
         routes_ = routes;
     }
+    // `reload` reads the saved list again; a list on its way is newer and is kept.
     void configure_like(const VodLibrary &source, bool reload = false);
     std::size_t find_series(std::string_view series, std::uint64_t source) const;
     void playlist_updated();
@@ -78,29 +139,46 @@ class VodLibrary
     {
         catalog_saved_ = unix;
     }
-    // Another library saved this kind's list: drop the parked copy and reread the held one.
+    // This kind's list was saved again: drop the parked copy and reread the held one.
     void invalidate(VodKind kind);
+    // No long list is on its way in another library. While one is, none is parked here.
+    void set_others_idle(bool idle)
+    {
+        others_idle_ = idle;
+        if (!idle)
+            drop_parked();
+    }
+    void drop_parked();
+    // Long lists on their way to this library or from it to the disk, and those it holds.
+    unsigned lists_coming() const;
+    unsigned lists_held() const;
     // Frees the held and parked lists; the next select reads the cache again.
     void release();
-    // How many lists this library has downloaded and saved.
-    unsigned list_saves() const
-    {
-        return list_saves_;
-    }
+    // The lists downloaded and saved since last asked, those let go while saving included.
+    std::vector<SavedVodList> take_saved();
+    // The lists whose save interrupt() ended.
+    std::vector<SavedVodList> take_interrupted();
     // The list itself, read from its cache on the worker (loading() until in place).
     void select(VodKind kind, std::string series = {}, bool force = false);
     // The counts only: the summary from the cache, or a download that leaves just that.
     void select_counts(VodKind kind, bool force = false);
-    void poll(bool can_download);
+    // can_fetch: the network is free, for one title's details, which go ahead of a list, and
+    // for episodes, which are few. can_download: no other long list is in memory either.
+    void poll(bool can_download, bool can_fetch = true);
+    // Lets go of whatever is on its way, without waiting for it: see retiring().
     void stop();
+    // Ends reads and saves of files whose name begins so, half done as they are; the old file
+    // stays. For closing and deleting: whatever else lets go of a save lets it finish.
+    void interrupt(const std::string &prefix = {});
+    // stop() and interrupt(), and waits until no worker of this library is left.
+    void shutdown();
+    // Waits for nothing: true once every worker let go before is gone.
+    bool settle_retired();
     const VodSummary &summary() const
     {
         return summary_;
     }
-    bool loading() const
-    {
-        return load_pending_ || (thread_ != nullptr && load_from_disk_);
-    }
+    bool loading() const;
     const VodDetails &details(std::string_view id) const;
     // When the provider added a movie or show (Unix seconds), kept in the row's otherwise
     // unused source_line so a large list costs nothing more; 0 when the provider did not say.
@@ -114,13 +192,31 @@ class VodLibrary
     {
         return playlist_ != nullptr || iptv::ValidateXtreamCredentials(account_);
     }
+    // Something still wanted is on its way.
     bool busy() const
     {
-        return thread_ != nullptr || load_pending_;
+        return job_ || read_ || detail_ || load_pending_;
     }
+    // A worker let go is still finishing: at most one on the network, and one read of a file.
+    // No long list is downloaded here before all have.
+    bool retiring() const
+    {
+        return !retired_.empty();
+    }
+    // What the download let go is doing, for whoever waits for it.
+    VodWait retired_wait() const;
+    // A worker of this library, wanted or let go, has the app's network time. A save has not.
+    bool on_network() const;
+    // The list chosen now is being downloaded.
+    bool downloading() const;
     bool requested() const
     {
         return requested_ || !wanted_id_.empty();
+    }
+    // The list itself is asked for, whatever is wanted besides.
+    bool list_requested() const
+    {
+        return requested_;
     }
     // The details of this title are on their way (asked for, or being downloaded).
     bool details_loading(std::string_view id) const;
@@ -132,9 +228,11 @@ class VodLibrary
     {
         return catalog_;
     }
-    const std::string &status() const
+    // What to say now. Progress is in the text alone: it never changes revision().
+    std::string status() const;
+    void set_wait(VodWait wait)
     {
-        return status_;
+        wait_ = wait;
     }
     unsigned revision() const
     {
@@ -158,54 +256,85 @@ class VodLibrary
     }
 
   private:
-    static void *work(void *);
     std::string file() const;
+    std::uint64_t source_id() const;
     void note_scripts();
-    void start_load();
-    void finish_load();
     void settle_status(bool force);
-    VodSummary summary_, pending_summary_;
+    bool same_source(const VodLibrary &other) const;
+    // A job for the list chosen now, with copies of everything it reads.
+    std::unique_ptr<VodJob> prepare() const;
+    void launch(std::unique_ptr<VodJob> job);
+    void start_load();
+    void start_download();
+    void start_details();
+    void start_flush();
+    void retire(std::unique_ptr<VodJob> &slot);
+    void reap(std::unique_ptr<VodJob> job);
+    void take_finished();
+    void finish_read(std::unique_ptr<VodJob> job);
+    void finish_download(std::unique_ptr<VodJob> job);
+    void finish_details(std::unique_ptr<VodJob> job);
+    void adopt(VodJob &job);
+    void note_saved(const VodJob &job);
+    void apply_details(VodJob &job);
+    void drop_details();
+    void drop_list();
+    VodMetadata pending_details() const;
+    void dispose(iptv::Catalog &&catalog);
+    void dispose(std::shared_ptr<const VodMetadata> &&metadata);
+
     // The list last left for another; dropped when a download starts.
     struct Parked
     {
         std::string key;
         VodKind kind = VodKind::movies;
         iptv::Catalog catalog;
-        VodMetadata metadata;
+        std::shared_ptr<const VodMetadata> metadata;
+        VodMetadata newer;
+        std::size_t metadata_bytes = 0;
         VodSummary summary;
         std::uint64_t saved = 0;
-        bool truncated = false;
+        bool truncated = false, east_asian = false, korean = false;
     };
     Parked parked_;
-    std::string load_path_;
-    std::uint64_t load_source_id_ = 0, pending_saved_ = 0;
-    unsigned load_catalog_ms_ = 0, load_details_ms_ = 0;
-    bool light_ = false, load_pending_ = false, load_from_disk_ = false, abandon_load_ = false,
-         force_after_load_ = false;
+    // At work for the list chosen now: its download, the read of its saved copy, which may go
+    // on beside it, and one title's details; and those let go. A job owns all it touches; the
+    // frame loop looks at its results only once it is done.
+    std::unique_ptr<VodJob> job_, read_, detail_;
+    std::vector<std::unique_ptr<VodJob>> retired_;
+    std::vector<SavedVodList> saved_lists_, interrupted_lists_;
+    const InterruptedLists *interrupted_ = nullptr;
+    HostRoutes *routes_ = nullptr;
+    CacheGate *gate_ = nullptr;
+    Disposer *disposer_ = nullptr;
     iptv::XtreamCredentials account_;
     std::uint64_t fingerprint_ = 0;
     std::int64_t source_row_ = 0;
-    HostRoutes *routes_ = nullptr;
-    std::uint64_t source_id() const;
     const iptv::Catalog *playlist_ = nullptr;
     std::string cache_, series_, key_, status_, user_agent_, referrer_, extra_headers_;
     RefreshSchedule schedule_ = RefreshSchedule::daily;
     VodKind kind_ = VodKind::movies;
-    iptv::Catalog catalog_, pending_;
-    VodMetadata metadata_, pending_metadata_;
-    std::string detail_id_, detail_provider_id_;
+    VodWait wait_ = VodWait::download;
+    iptv::Catalog catalog_;
+    // As read or downloaded, shared with the jobs and never changed; newer_ goes over it.
+    std::shared_ptr<const VodMetadata> metadata_;
+    VodMetadata newer_;
+    std::size_t metadata_bytes_ = 0;
+    VodSummary summary_;
+    // Fetched details not in the saved list yet, per list file: a save of the list had it, or
+    // the write failed. Written once that save ends, or with the next one.
+    std::unordered_map<std::string, VodMetadata> unsaved_;
+    bool flush_due_ = false, others_idle_ = true;
     // The details asked for last, fetched as soon as nothing else is downloading.
     std::string wanted_id_, wanted_provider_id_;
-    iptv::XtreamCredentials detail_account_, wanted_account_;
-    void start();
+    iptv::XtreamCredentials wanted_account_;
     std::uint64_t saved_ = 0, catalog_saved_ = 0;
-    unsigned revision_ = 0, list_saves_ = 0;
-    bool stale_ = false;
-    bool requested_ = false, loaded_ = false, ok_ = false, saved_ok_ = false;
-    bool truncated_ = false, pending_truncated_ = false;
+    unsigned revision_ = 0;
+    // light_: the counts alone are kept when a list arrives.
+    bool light_ = false, stale_ = false, load_pending_ = false, force_after_load_ = false;
+    bool requested_ = false, loaded_ = false, truncated_ = false;
+    // The download failed while the saved list was still being read: that one is used as it is.
+    bool download_failed_ = false;
     bool east_asian_ = false, korean_ = false;
-    std::string error_;
-    void *thread_ = nullptr;
-    std::atomic<bool> done_{false}, stop_{false};
 };
 } // namespace ptv

@@ -224,10 +224,15 @@ void Model::poll_programme_jobs()
             input.portal_mac = source->mac;
             input.portal_command = channel.portal_command;
         }
-        if (!programme_jobs_.finish(job.id, 1, "Recording"))
-            continue;
         cancel_source_check("Check stopped for recording");
         stop_probe();
+        if (releasing())
+        {
+            next_job_check_ = 0; // begins once it has gone, a few frames from now
+            return;
+        }
+        if (!programme_jobs_.finish(job.id, 1, "Recording"))
+            continue;
         if (recorder_.start(std::move(input), job.drive, job.end, now, job.id))
         {
             recording_job_ = job.id;

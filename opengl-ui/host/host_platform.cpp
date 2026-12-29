@@ -10,11 +10,13 @@
 #include "tv/platform.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <thread>
@@ -38,6 +40,12 @@ struct Keyboard
     void *user_data = nullptr;
 };
 
+struct ActiveRequest
+{
+    const void *owner = nullptr;
+    std::atomic<bool> aborted{false};
+};
+
 struct Network
 {
     std::mutex mutex;
@@ -49,7 +57,7 @@ struct Network
     std::vector<std::pair<std::string, std::string>> mirrors;
     unsigned delay_ms = 0;
     std::size_t piece_bytes = iptv::http::kListPieceBytes;
-    std::atomic<bool> cancelled{false};
+    std::vector<struct ActiveRequest *> active; // under the mutex, as the console keeps them
     std::atomic<int> fetches{0};
     std::atomic<std::size_t> delivered{0};
 };
@@ -74,6 +82,83 @@ std::atomic<std::uint64_t> g_unix_time{0};
 std::atomic<std::uint64_t> g_monotonic_us{0};
 std::atomic<std::uint64_t> g_body_stall_us{0};
 host::Clock *g_clock = nullptr;
+
+struct Hold
+{
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::string name;
+    host::HoldAt at = host::HoldAt::start;
+    bool armed = false, held = false;
+};
+Hold g_hold;
+thread_local std::string t_worker;
+
+void pass_hold(host::HoldAt at)
+{
+    std::unique_lock lock(g_hold.mutex);
+    if (!g_hold.armed || g_hold.at != at || g_hold.name != t_worker)
+        return;
+    g_hold.armed = false;
+    g_hold.held = true;
+    g_hold.changed.wait(lock, [] { return !g_hold.held; });
+}
+
+std::atomic<unsigned> g_cancels{0};
+std::atomic<unsigned> g_networks{0}, g_most_networks{0};
+thread_local bool t_left_network = false;
+
+// A request on the list of those an owner may have aborted.
+struct Active
+{
+    ActiveRequest request;
+    explicit Active(const iptv::http::RequestControl *control)
+    {
+        request.owner = control ? control->owner : nullptr;
+        const std::lock_guard<std::mutex> lock(g_network.mutex);
+        g_network.active.push_back(&request);
+    }
+    ~Active()
+    {
+        const std::lock_guard<std::mutex> lock(g_network.mutex);
+        std::erase(g_network.active, &request);
+    }
+    bool cancelled(const iptv::http::RequestControl *control) const
+    {
+        return request.aborted.load() ||
+               (control && control->cancelled && control->cancelled(control->context));
+    }
+};
+
+// A server that says nothing: only an abort of this very request, or the test, ends the wait;
+// a missing abort ends it after five seconds, for the test to fail instead of hanging.
+void pass_blocked(const ActiveRequest &request)
+{
+    std::unique_lock lock(g_hold.mutex);
+    if (!g_hold.armed || g_hold.at != host::HoldAt::silent || g_hold.name != t_worker)
+        return;
+    g_hold.armed = false;
+    g_hold.held = true;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (g_hold.held && !request.aborted.load() && std::chrono::steady_clock::now() < until)
+        g_hold.changed.wait_for(lock, std::chrono::milliseconds(2));
+    g_hold.held = false;
+}
+
+struct Worker
+{
+    void *(*entry)(void *);
+    void *argument;
+    std::string name;
+};
+void *run_worker(void *self)
+{
+    const std::unique_ptr<Worker> worker(static_cast<Worker *>(self));
+    t_worker = worker->name;
+    t_left_network = false;
+    pass_hold(host::HoldAt::start);
+    return worker->entry(worker->argument);
+}
 
 // A slow reply: the clock moves on once its first bytes are in.
 void stall_body()
@@ -259,6 +344,37 @@ void set_clock(Clock *clock)
     g_clock = clock;
 }
 
+void hold_worker(const std::string &name, HoldAt at)
+{
+    const std::lock_guard lock(g_hold.mutex);
+    g_hold.name = name;
+    g_hold.at = at;
+    g_hold.armed = true;
+}
+
+bool worker_held()
+{
+    const std::lock_guard lock(g_hold.mutex);
+    return g_hold.held;
+}
+
+void release_workers()
+{
+    const std::lock_guard lock(g_hold.mutex);
+    g_hold.armed = g_hold.held = false;
+    g_hold.changed.notify_all();
+}
+
+unsigned cancels()
+{
+    return g_cancels.load();
+}
+
+unsigned most_networks()
+{
+    return g_most_networks.load();
+}
+
 void offer_update(const ptv::platform::UpdateOffer &offer)
 {
     g_update.offer = offer;
@@ -289,6 +405,8 @@ void add_playlist_source(const std::string &data_dir)
 
 void reset()
 {
+    release_workers();
+    g_most_networks.store(0);
     g_keyboard = {};
     g_update = {};
     set_network(false, "", 0);
@@ -303,7 +421,6 @@ void reset()
     set_network_piece(0);
     g_network.fetches.store(0);
     g_network.delivered.store(0);
-    g_network.cancelled.store(false);
     g_unix_time.store(0);
     g_monotonic_us.store(0);
     g_body_stall_us.store(0);
@@ -371,7 +488,8 @@ extern "C" void iptv_ime_shutdown(void)
 namespace ptv::platform
 {
 
-void *thread_start(void *(*entry)(void *), void *argument, std::size_t stack_bytes, const char *)
+void *thread_start(void *(*entry)(void *), void *argument, std::size_t stack_bytes,
+                   const char *name)
 {
     if (g_clock != nullptr)
         return g_clock->thread_start(entry, argument, stack_bytes);
@@ -380,10 +498,12 @@ void *thread_start(void *(*entry)(void *), void *argument, std::size_t stack_byt
         return nullptr;
     pthread_attr_setstacksize(&attributes, stack_bytes);
     auto *thread = new pthread_t;
-    const int result = pthread_create(thread, &attributes, entry, argument);
+    auto *worker = new Worker{entry, argument, name ? name : ""};
+    const int result = pthread_create(thread, &attributes, run_worker, worker);
     pthread_attr_destroy(&attributes);
     if (result != 0)
     {
+        delete worker;
         delete thread;
         return nullptr;
     }
@@ -434,6 +554,9 @@ bool calendar_time(std::uint64_t seconds, bool local, std::tm &result)
 
 std::uint64_t unix_time()
 {
+    // The time a worker puts on what it saves, asked for once it may no longer be stopped.
+    if (t_left_network)
+        pass_hold(host::HoldAt::saving);
     const std::uint64_t set = g_unix_time.load();
     if (set == 0 && g_clock != nullptr)
         return g_clock->unix_time();
@@ -447,6 +570,9 @@ std::size_t heap_live_bytes()
 
 std::uint64_t monotonic_us()
 {
+    // A list's save measures itself from the moment its worker is off the network.
+    if (t_left_network)
+        pass_hold(host::HoldAt::network_left);
     const auto set = g_monotonic_us.load();
     if (set != 0)
         return set;
@@ -459,17 +585,31 @@ std::uint64_t monotonic_us()
 
 iptv::http::Status network_init()
 {
-    g_network.cancelled.store(false);
+    const unsigned now = g_networks.fetch_add(1) + 1;
+    for (unsigned most = g_most_networks.load();
+         now > most && !g_most_networks.compare_exchange_weak(most, now);)
+    {
+    }
     return iptv::http::Status::ok;
 }
 
 void network_shutdown()
 {
+    pass_hold(host::HoldAt::network_end);
+    g_networks.fetch_sub(1);
+    t_left_network = true;
 }
 
-void network_cancel()
+// As on the console: only what is active now, and only this owner's.
+void network_cancel(const void *owner)
 {
-    g_network.cancelled.store(true);
+    if (!owner)
+        return;
+    g_cancels.fetch_add(1);
+    const std::lock_guard<std::mutex> lock(g_network.mutex);
+    for (auto *request : g_network.active)
+        if (request->owner == owner)
+            request->aborted.store(true);
 }
 
 bool fetch_image(const char *url, std::vector<std::uint8_t> *bytes,
@@ -507,6 +647,11 @@ iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacit
 {
     record_request(url, headers);
     g_network.fetches.fetch_add(1);
+    pass_hold(host::HoldAt::transfer);
+    const Active active(control);
+    pass_blocked(active.request);
+    if (active.request.aborted.load())
+        return {iptv::http::Status::cancelled, 0, 0, 0};
     bool reachable = false;
     std::string playlist_path;
     unsigned delay_ms = 0;
@@ -522,8 +667,7 @@ iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacit
         buffer[0] = '\0';
     for (unsigned waited = 0; waited < delay_ms; waited += 5)
     {
-        if (g_network.cancelled.load() || (control != nullptr && control->cancelled != nullptr &&
-                                           control->cancelled(control->context)))
+        if (active.cancelled(control))
             return {iptv::http::Status::cancelled, 0, 0, 0};
         sleep_ms(5);
     }
@@ -545,8 +689,7 @@ iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacit
     if (bytes != 0 && g_body_stall_us.load() != 0)
     {
         stall_body();
-        if (g_network.cancelled.load() || (control != nullptr && control->cancelled != nullptr &&
-                                           control->cancelled(control->context)))
+        if (active.cancelled(control))
             return {iptv::http::Status::cancelled, bytes, 200, 0};
     }
     if (more)
@@ -560,6 +703,11 @@ iptv::http::FetchResult fetch_list(const char *url, const iptv::http::ListSink &
 {
     record_request(url, headers);
     g_network.fetches.fetch_add(1);
+    pass_hold(host::HoldAt::transfer);
+    const Active active(control);
+    pass_blocked(active.request);
+    if (active.request.aborted.load())
+        return {iptv::http::Status::cancelled, 0, 0, 0};
     bool reachable = false;
     std::string playlist_path;
     unsigned delay_ms = 0;
@@ -573,11 +721,7 @@ iptv::http::FetchResult fetch_list(const char *url, const iptv::http::ListSink &
         delay_ms = g_network.delay_ms;
         piece_bytes = g_network.piece_bytes;
     }
-    const auto cancelled = [control]()
-    {
-        return g_network.cancelled.load() || (control != nullptr && control->cancelled != nullptr &&
-                                              control->cancelled(control->context));
-    };
+    const auto cancelled = [&]() { return active.cancelled(control); };
     for (unsigned waited = 0; waited < delay_ms; waited += 5)
     {
         if (cancelled())

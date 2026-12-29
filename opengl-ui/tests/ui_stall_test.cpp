@@ -1,0 +1,2028 @@
+// ProsperoTV - The frame loop never waits for a list that is loading.
+// Copyright (C) 2026 ThatGuyKalvin
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "host_platform.hpp"
+#include "iptv_store.h"
+#include "tv/diag.hpp"
+#include "tv/images.hpp"
+#include "tv/model.hpp"
+#include "tv/search_sheet.hpp"
+#include "tv/vod.hpp"
+#include "tv/workers.hpp"
+#include <gtest/gtest.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+namespace
+{
+using Clock = std::chrono::steady_clock;
+
+class UiStall : public ::testing::Test
+{
+  protected:
+    void SetUp() override
+    {
+        host::reset();
+        char pattern[] = "/tmp/prosperotv-stall-XXXXXX";
+        dir = mkdtemp(pattern);
+        host::set_network(true, "");
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source{3,
+                                2,
+                                "Test account",
+                                account.server_url,
+                                account.username,
+                                account.password,
+                                {},
+                                ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&source));
+        ptv::SavedSource other{6,
+                               2,
+                               "Second account",
+                               second.server_url,
+                               second.username,
+                               second.password,
+                               {},
+                               ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&other));
+        ASSERT_TRUE(library.select_source(3));
+    }
+    void TearDown() override
+    {
+        host::reset();
+        std::filesystem::remove_all(dir);
+    }
+    void reply(const std::string &url, std::string_view body)
+    {
+        const auto path = dir + "/response" + std::to_string(number++);
+        std::ofstream(path, std::ios::binary) << body;
+        host::set_network_response(url, path);
+    }
+    void response(std::string_view action, std::string_view body)
+    {
+        std::string url;
+        ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, action, &url));
+        reply(url, body);
+    }
+    void small_lists()
+    {
+        response("", R"({"user_info":{"auth":1}})");
+        response("get_live_categories", "[]");
+        response("get_live_streams", R"([{"stream_id":1,"name":"Channel one"}])");
+        response("get_vod_categories", R"([{"category_id":1,"category_name":"Group one"}])");
+        response("get_vod_streams",
+                 R"([{"stream_id":10,"name":"Title one","category_id":1},
+                     {"stream_id":11,"name":"Title two","category_id":1}])");
+        response("get_series_categories", R"([{"category_id":2,"category_name":"Group two"}])");
+        response("get_series", R"([{"series_id":20,"name":"Title three","category_id":2}])");
+        iptv::Catalog live =
+            iptv::ParseExtendedM3u("#EXTM3U\n#EXTINF:-1,Channel one\nhttps://stream.invalid/1.ts\n",
+                                   iptv::XtreamSourceId(account));
+        ASSERT_EQ(iptv::SaveCatalog(dir + "/prosperotv-xtream-catalog.sqlite3", live),
+                  iptv::StoreStatus::ok);
+    }
+    static bool poll_until(ptv::Model &model, const std::function<bool()> &done, int seconds = 10)
+    {
+        const auto until = Clock::now() + std::chrono::seconds(seconds);
+        while (Clock::now() < until)
+        {
+            model.poll();
+            if (done())
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return false;
+    }
+    static bool idle(const ptv::Model &model)
+    {
+        return !model.refreshing() && !model.guide_refreshing() && !model.vod().busy() &&
+               !model.vod().requested() && !model.search_loading() && !model.refetching_on_demand();
+    }
+    static bool hold(ptv::Model &model)
+    {
+        return poll_until(model, host::worker_held);
+    }
+    // True when the call came back with the worker still held. A call that waits for the
+    // worker is let go after a second, so the test fails instead of hanging.
+    static bool returns_while_held(const std::function<void()> &call)
+    {
+        if (!host::worker_held())
+            return false;
+        std::atomic<bool> finished{false}, let_go{false};
+        std::thread watchdog(
+            [&]
+            {
+                const auto until = Clock::now() + std::chrono::seconds(1);
+                while (!finished.load() && Clock::now() < until)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (finished.load())
+                    return;
+                let_go.store(true);
+                host::release_workers();
+            });
+        call();
+        finished.store(true);
+        watchdog.join();
+        return !let_go.load();
+    }
+    // Both lists saved, so what follows reads them.
+    void save_lists()
+    {
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        model.begin_search();
+        ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+        model.close();
+    }
+    // Whatever was let go, the lists that are wanted now arrive whole.
+    static void expect_both_lists(ptv::Model &model)
+    {
+        host::release_workers();
+        model.begin_search();
+        // A background refetch stays queued behind an open search: it is not waited for.
+        ASSERT_TRUE(poll_until(model, [&] { return !model.search_loading(); }));
+        const auto rows = model.search_results("Title");
+        EXPECT_EQ(rows.size(), 3u);
+    }
+    const iptv::XtreamCredentials account{"https://provider.invalid", "user", "pass"};
+    const iptv::XtreamCredentials second{"https://second.invalid", "user", "pass"};
+    std::string dir;
+    int number = 0;
+};
+
+// ---- search over a read of the saved lists ----
+
+TEST_F(UiStall, OpeningSearchDoesNotWaitForASavedCountsRead)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::start);
+    model.set_vod_overview(true);
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.begin_search(); }));
+    expect_both_lists(model);
+    model.close();
+}
+
+TEST_F(UiStall, ClosingSearchDoesNotWaitForASavedListRead)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::start);
+    model.begin_search();
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.end_search(); }));
+    expect_both_lists(model);
+    model.close();
+}
+
+// ---- search over a download ----
+
+TEST_F(UiStall, OpeningSearchDoesNotWaitForTheCountsDownload)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::transfer);
+    model.set_vod_overview(true);
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.begin_search(); }));
+    expect_both_lists(model);
+    model.close();
+}
+
+TEST_F(UiStall, OpeningSearchDoesNotWaitForTheCountsToBeSaved)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::saving);
+    model.set_vod_overview(true);
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.begin_search(); }));
+    expect_both_lists(model);
+    model.close();
+}
+
+TEST_F(UiStall, OpeningSearchDoesNotWaitForTheBackgroundRefetch)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::start);
+    model.refresh();
+    ASSERT_TRUE(hold(model));
+    ASSERT_TRUE(model.refetching_on_demand());
+    EXPECT_TRUE(returns_while_held([&] { model.begin_search(); }));
+    expect_both_lists(model);
+    model.close();
+}
+
+TEST_F(UiStall, ClosingSearchDoesNotWaitForADownload)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::transfer);
+    model.begin_search();
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.end_search(); }));
+    expect_both_lists(model);
+    model.close();
+}
+
+TEST_F(UiStall, ClosingSearchDoesNotWaitForAListToBeSaved)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::saving);
+    model.begin_search();
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.end_search(); }));
+    expect_both_lists(model);
+    model.close();
+}
+
+TEST_F(UiStall, ClosingSearchDoesNotWaitForTheOtherSourcesSearch)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-search", host::HoldAt::start);
+    model.begin_search();
+    model.set_query("Title");
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.end_search(); }));
+    expect_both_lists(model);
+    model.close();
+}
+
+// ---- the other ways to the same wait ----
+
+TEST_F(UiStall, LeavingOnDemandDoesNotWaitForTheCounts)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::saving);
+    model.set_vod_overview(true);
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.set_vod_overview(false); }));
+    expect_both_lists(model);
+    model.close();
+}
+
+TEST_F(UiStall, ChoosingAnotherListDoesNotWaitForTheOneBeingRead)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::start);
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.vod().select(ptv::VodKind::series); }));
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    ASSERT_EQ(model.vod().catalog().size(), 1u);
+    EXPECT_EQ(model.vod().catalog()[0].name, "Title three");
+    model.close();
+}
+
+TEST_F(UiStall, UpdatingTheChannelListDoesNotWaitForAnOnDemandDownload)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::saving);
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.refresh(); }));
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(model.channel_count(), 1u);
+    model.close();
+}
+
+TEST_F(UiStall, AskingForAListDoesNotWaitForTheGuide)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("iptv-guide", host::HoldAt::network_end);
+    ASSERT_TRUE(hold(model));
+    model.vod().select(ptv::VodKind::movies);
+    // The read of the saved list (there is none) comes first, then the download is asked for.
+    const auto ask = [&]
+    {
+        EXPECT_TRUE(poll_until(model, [&] { return model.vod().requested(); }));
+        model.poll();
+    };
+    EXPECT_TRUE(returns_while_held(ask));
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(model.vod().catalog().size(), 2u);
+    model.close();
+}
+
+// ---- what has to stay true ----
+
+TEST_F(UiStall, ClosingTheModelStillWaitsForTheWorker)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::saving);
+    model.begin_search();
+    ASSERT_TRUE(hold(model));
+    EXPECT_FALSE(returns_while_held([&] { model.close(); }));
+}
+
+TEST_F(UiStall, TypingWhileAListLoadsDoesNotWaitForIt)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const hui::ui::Fonts fonts{};
+    ptv::Shared shared(model, fonts, {});
+    ptv::SearchSheet sheet(shared);
+    hui::ui::Feedback feedback;
+    host::hold_worker("ptv-vod", host::HoldAt::start);
+    sheet.open(feedback);
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held(
+        [&]
+        {
+            for (const char *query : {"T", "Ti", "Tit"})
+            {
+                model.set_query(query);
+                model.poll();
+                sheet.update(0.016f);
+            }
+        }));
+    host::release_workers();
+    sheet.dismiss();
+    model.close();
+}
+
+// ---- what happens to the work let go ----
+
+class UiRetired : public UiStall
+{
+  protected:
+    static std::size_t asked(const std::string &action)
+    {
+        std::size_t count = 0;
+        for (const auto &request : host::requests())
+        {
+            const auto at = request.url.find("action=" + action);
+            const auto end = at + 7 + action.size();
+            if (at != std::string::npos && (end == request.url.size() || request.url[end] == '&'))
+                ++count;
+        }
+        return count;
+    }
+    // Enough films for a save that takes a while.
+    void many_films(unsigned count, const iptv::XtreamCredentials &from)
+    {
+        std::string text = "[", url;
+        for (unsigned i = 0; i < count; ++i)
+            text += (i ? "," : "") + std::string(R"({"stream_id":)") + std::to_string(100 + i) +
+                    R"(,"category_id":1,"plot":"Made up","name":"Long list title )" +
+                    std::to_string(i) + "\"}";
+        ASSERT_TRUE(iptv::BuildXtreamApiUrl(from, "get_vod_streams", &url));
+        reply(url, text + "]");
+        ASSERT_TRUE(iptv::BuildXtreamApiUrl(from, "get_vod_categories", &url));
+        reply(url, R"([{"category_id":1,"category_name":"Group one"}])");
+    }
+    static bool soon(const std::function<bool()> &done, int seconds = 60)
+    {
+        const auto until = Clock::now() + std::chrono::seconds(seconds);
+        while (Clock::now() < until)
+        {
+            if (done())
+                return true;
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        return false;
+    }
+    static std::size_t titles_in(const std::string &file)
+    {
+        iptv::Catalog list;
+        iptv::StoreLimits limits;
+        limits.allow_empty = true;
+        return iptv::LoadCatalog(file, &list, limits) == iptv::StoreStatus::ok ? list.size() : 0;
+    }
+};
+
+TEST_F(UiRetired, ADownloadIsKeptWhileSearchOpensAndCloses)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::transfer);
+    model.set_vod_overview(true);
+    ASSERT_TRUE(hold(model));
+    for (int i = 0; i < 3; ++i)
+    {
+        model.begin_search();
+        model.poll();
+        model.end_search();
+        model.poll();
+    }
+    expect_both_lists(model);
+    EXPECT_EQ(asked("get_vod_streams"), 1u);
+    EXPECT_EQ(asked("get_series"), 1u);
+    model.close();
+}
+
+TEST_F(UiRetired, AClosedSearchLeavesItsDownloadToFinish)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::transfer);
+    model.begin_search();
+    ASSERT_TRUE(hold(model));
+    model.end_search();
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(model.counts().movies, 2u);
+    expect_both_lists(model);
+    EXPECT_EQ(asked("get_vod_streams"), 1u);
+    model.close();
+}
+
+TEST_F(UiRetired, ACancelledDownloadSavesNothing)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::transfer);
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(hold(model));
+    const auto file = model.vod().cache_file(ptv::VodKind::movies);
+    EXPECT_TRUE(returns_while_held([&] { model.vod().select(ptv::VodKind::series); }));
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_FALSE(std::filesystem::exists(file));
+    EXPECT_FALSE(model.counts().movies.has_value());
+    // The one let go is not aimed at the next: that one arrives, at the first try.
+    ASSERT_EQ(model.vod().catalog().size(), 1u);
+    EXPECT_EQ(asked("get_series"), 1u);
+    const auto cancels = host::cancels();
+    for (int i = 0; i < 20; ++i)
+        model.poll();
+    EXPECT_EQ(host::cancels(), cancels);
+    model.close();
+}
+
+// The freeze as it was logged: another item chosen in On Demand while the films are saved.
+TEST_F(UiRetired, ChoosingAnotherItemWhileAListIsSavedReturnsAtOnce)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("ptv-vod", host::HoldAt::saving);
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(hold(model));
+    EXPECT_EQ(model.vod().status(), "Saving 2 films…");
+    EXPECT_TRUE(returns_while_held(
+        [&]
+        {
+            model.vod().select(ptv::VodKind::series);
+            EXPECT_NE(model.vod().status(), "Saving 2 films…");
+            for (int i = 0; i < 5; ++i)
+                model.poll();
+            model.vod().select(ptv::VodKind::movies);
+            for (int i = 0; i < 5; ++i)
+                model.poll();
+            EXPECT_EQ(model.vod().status(), "Saving 2 films…");
+        }));
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    // The save went on and counts: nothing is downloaded again.
+    EXPECT_EQ(model.vod().catalog().size(), 2u);
+    EXPECT_EQ(model.counts().movies, 2u);
+    EXPECT_EQ(asked("get_vod_streams"), 1u);
+    model.close();
+}
+
+TEST_F(UiRetired, SavedListsAreReadWhileADownloadLingers)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const hui::ui::Fonts fonts{};
+    ptv::Shared shared(model, fonts, {});
+    ptv::SearchSheet sheet(shared);
+    hui::ui::Feedback feedback;
+    host::hold_worker("ptv-vod", host::HoldAt::transfer);
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.vod().select(ptv::VodKind::series); }));
+    // It ignores its cancel for as long as the test likes; everything else goes on.
+    ASSERT_TRUE(poll_until(model, [&] { return model.vod().loaded(); }));
+    for (int turn = 0; turn < 3; ++turn)
+    {
+        sheet.open(feedback);
+        sheet.update(0.016f);
+        ASSERT_TRUE(poll_until(model, [&] { return model.search_results("Title").size() == 3; }));
+        sheet.dismiss();
+        sheet.update(0.016f);
+        model.poll();
+    }
+    model.vod().select(ptv::VodKind::series, {}, true);
+    model.poll();
+    EXPECT_EQ(model.vod().status(), "Waiting for the previous download to stop");
+    model.refresh(); // queued behind it, and given up when another source is chosen
+    model.poll();
+    EXPECT_TRUE(model.refreshing());
+    model.use_saved_source(6);
+    EXPECT_EQ(model.selected_source_id(), 6);
+    EXPECT_FALSE(model.refresh_running());
+    EXPECT_TRUE(host::worker_held());
+    host::release_workers();
+    model.close();
+}
+
+TEST_F(UiRetired, ASwitchedSourceNeverShowsTheOldOnesList)
+{
+    for (const auto at : {host::HoldAt::transfer, host::HoldAt::network_end, host::HoldAt::saving})
+    {
+        small_lists();
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        // The second account has no channel list: its update runs first, and fails.
+        ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+        model.use_saved_source(3);
+        ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+        host::hold_worker("ptv-vod", at);
+        model.vod().select(ptv::VodKind::movies, {}, true);
+        ASSERT_TRUE(hold(model));
+        EXPECT_TRUE(returns_while_held([&] { model.use_saved_source(6); }));
+        host::release_workers();
+        ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+        EXPECT_TRUE(model.vod().catalog().empty());
+        EXPECT_FALSE(model.counts().movies.has_value());
+        model.close();
+    }
+}
+
+TEST_F(UiRetired, ADeletedSourcesSaveIsEndedAndLeavesNoFile)
+{
+    small_lists();
+    many_films(20000, second);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.use_saved_source(6);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    model.vod().select(ptv::VodKind::movies);
+    const auto file = model.vod().cache_file(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return std::filesystem::exists(file + ".new"); }, 60));
+    ASSERT_TRUE(model.remove_source(6));
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    for (const auto &entry : std::filesystem::directory_iterator(dir))
+        EXPECT_FALSE(entry.path().filename().string().starts_with("prosperotv-source-6"))
+            << entry.path();
+    model.close();
+}
+
+TEST_F(UiRetired, ADeletedSourceLeavesNoFilesAndItsNeighboursKeepTheirs)
+{
+    small_lists();
+    many_films(20, second);
+    std::string url;
+    ASSERT_TRUE(iptv::BuildXtreamApiUrl(second, "get_series_categories", &url));
+    reply(url, R"([{"category_id":2,"category_name":"Group two"}])");
+    ASSERT_TRUE(iptv::BuildXtreamApiUrl(second, "get_series", &url));
+    reply(url, R"([{"series_id":20,"name":"Title three","category_id":2}])");
+    ASSERT_TRUE(iptv::BuildXtreamApiUrl(second, "get_series_info", &url));
+    reply(url + "&series_id=20", R"({"episodes":{"1":[{"id":"30","episode_num":1}]}})");
+    save_lists(); // the first account's
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const auto settle = [&]
+    { return poll_until(model, [&] { return idle(model) && !model.vod().retiring(); }); };
+    ASSERT_TRUE(settle());
+    model.use_saved_source(6);
+    ASSERT_TRUE(settle());
+    for (const auto kind : {ptv::VodKind::movies, ptv::VodKind::series})
+    {
+        model.vod().select(kind);
+        ASSERT_TRUE(settle());
+        ASSERT_TRUE(std::filesystem::exists(model.vod().cache_file(kind)));
+    }
+    model.vod().select(ptv::VodKind::episodes, "20");
+    ASSERT_TRUE(settle());
+    const auto base = dir + "/prosperotv-source-6.sqlite3";
+    const auto films = model.vod().cache_file(ptv::VodKind::movies);
+    std::vector<std::string> mine, others;
+    for (const char *suffix : {"", "-journal", ".bak", ".bak-journal", ".new"})
+        for (const auto &file : {base, films, base + ".guide.sqlite3"})
+            mine.push_back(file + suffix);
+    for (const char *name : {"prosperotv-source-60.sqlite3", "prosperotv-source-60.sqlite3.bak",
+                             "prosperotv-source-60.sqlite3.vod-0-1.sqlite3",
+                             "prosperotv-source-16.sqlite3", "prosperotv-custom-catalog.sqlite3"})
+        others.push_back(dir + "/" + name);
+    for (const auto *files : {&mine, &others})
+        for (const auto &file : *files)
+            std::ofstream(file, std::ios::app).flush();
+    for (const auto &entry : std::filesystem::directory_iterator(dir))
+        if (const auto name = entry.path().filename().string();
+            name.starts_with("prosperotv-xtream-catalog"))
+            others.push_back(entry.path().string());
+    ASSERT_GE(others.size(), 8u); // the first account's lists too
+    ASSERT_TRUE(model.remove_source(6));
+    ASSERT_TRUE(settle());
+    for (const auto &entry : std::filesystem::directory_iterator(dir))
+        EXPECT_FALSE(entry.path().filename().string().starts_with("prosperotv-source-6."))
+            << entry.path();
+    for (const auto &file : others)
+        EXPECT_TRUE(std::filesystem::exists(file)) << file;
+    model.close();
+}
+
+TEST_F(UiRetired, ClosingEndsASaveAndKeepsTheOldList)
+{
+    small_lists();
+    save_lists();
+    many_films(60000, account);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    const auto file = model.vod().cache_file(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return std::filesystem::exists(file + ".new"); }, 60));
+    const auto from = Clock::now();
+    model.close();
+    EXPECT_LT(Clock::now() - from, std::chrono::seconds(1));
+    EXPECT_FALSE(std::filesystem::exists(file + ".new"));
+    EXPECT_EQ(titles_in(file), 2u);
+}
+
+// Playback closes the lists: the list whose save it ended is due again afterwards, by itself
+// twice in a row and then once it is opened.
+TEST_F(UiRetired, AListWhoseSaveWasEndedIsFetchedAgainAfterwards)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const auto file = model.vod().cache_file(ptv::VodKind::movies);
+    const auto end_a_save = [&]
+    {
+        ASSERT_TRUE(hold(model));
+        std::thread later(
+            []
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                host::release_workers();
+            });
+        model.close();
+        later.join();
+        ASSERT_EQ(titles_in(file), 2u); // the old list
+        ASSERT_TRUE(model.open());
+    };
+    host::hold_worker("ptv-vod", host::HoldAt::saving);
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    end_a_save();
+    for (int i = 0; i < 2; ++i)
+    {
+        ASSERT_TRUE(model.refetching_on_demand()) << i;
+        host::hold_worker("ptv-vod", host::HoldAt::saving);
+        end_a_save();
+    }
+    // A viewer who goes on to the next video each time: no more by itself.
+    EXPECT_FALSE(model.refetching_on_demand());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto before = asked("get_vod_streams");
+    for (int i = 0; i < 20; ++i)
+        model.poll();
+    EXPECT_EQ(asked("get_vod_streams"), before);
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(asked("get_vod_streams"), before + 1);
+    // Saved whole: no longer due.
+    model.close();
+    ASSERT_TRUE(model.open());
+    EXPECT_FALSE(model.refetching_on_demand());
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(asked("get_vod_streams"), before + 1);
+    model.close();
+}
+
+TEST_F(UiRetired, ARefetchEndedBeforeItsSaveIsStartedAgain)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::set_unix_time(static_cast<std::uint64_t>(std::time(nullptr)) + 60);
+    host::hold_worker("ptv-vod", host::HoldAt::silent);
+    model.refresh();
+    ASSERT_TRUE(hold(model));
+    const auto from = Clock::now();
+    model.close();
+    EXPECT_LT(Clock::now() - from, std::chrono::seconds(3)); // its request was aborted
+    const auto before = asked("get_vod_streams");
+    ASSERT_TRUE(model.open());
+    EXPECT_TRUE(model.refetching_on_demand());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(asked("get_vod_streams"), before + 1);
+    model.close();
+}
+
+TEST_F(UiRetired, ASaveEndedAtAnyPointLeavesWhatWasThere)
+{
+    iptv::Catalog old, list;
+    old.source_id = list.source_id = 7;
+    ptv::VodMetadata before, details;
+    for (unsigned i = 0; i < 3000; ++i)
+    {
+        iptv::Channel item;
+        item.source_id = 7;
+        item.id = "id" + std::to_string(i);
+        item.name = "Title " + std::to_string(i);
+        item.url = "https://stream.invalid/" + std::to_string(i);
+        ASSERT_TRUE(list.Add(item));
+        details[item.id].plot = "Made up " + std::to_string(i);
+        if (i == 0)
+            ASSERT_TRUE(old.Add(item));
+    }
+    before["id0"].plot = "Before";
+    struct Countdown
+    {
+        long left;
+        bool ended = false;
+        static bool ask(void *self)
+        {
+            auto &countdown = *static_cast<Countdown *>(self);
+            countdown.ended |= countdown.left-- <= 0;
+            return countdown.ended;
+        }
+    };
+    const auto file = dir + "/list.sqlite3";
+    const auto each = [&](const std::function<bool(const iptv::StoreControl &)> &save,
+                          const std::function<void()> &unchanged)
+    {
+        Countdown all{1L << 40};
+        ASSERT_TRUE(save({Countdown::ask, &all}));
+        const long asked = (1L << 40) - all.left;
+        ASSERT_GT(asked, 3);
+        for (const long at : {0L, 1L, asked / 4, asked / 2, asked - 3, asked - 2, asked - 1})
+        {
+            ASSERT_TRUE(ptv::save_vod_list(file, old, before, ptv::vod_summary(old, 5)));
+            Countdown some{at};
+            EXPECT_FALSE(save({Countdown::ask, &some})) << at << " of " << asked;
+            unchanged();
+        }
+    };
+    const auto details_and_summary = [&]
+    {
+        const auto kept = ptv::load_vod_metadata(file, old);
+        ASSERT_EQ(kept.size(), 1u);
+        EXPECT_EQ(kept.at("id0").plot, "Before");
+        const auto summary = ptv::load_vod_summary(file);
+        EXPECT_TRUE(summary.valid);
+        EXPECT_EQ(summary.titles, 1u);
+    };
+    each(
+        [&](const iptv::StoreControl &control)
+        {
+            return ptv::save_vod_list(file, list, details, ptv::vod_summary(list, 6), &control,
+                                      nullptr, {});
+        },
+        [&]
+        {
+            EXPECT_EQ(titles_in(file), 1u);
+            EXPECT_FALSE(std::filesystem::exists(file + ".new"));
+            EXPECT_FALSE(std::filesystem::exists(file + ".bak"));
+            details_and_summary();
+        });
+    each([&](const iptv::StoreControl &control)
+         { return ptv::save_vod_metadata(file, details, 0, &control); },
+         [&] { details_and_summary(); });
+    // A read ended early never takes the .bak in the list's place, not even when nobody asks to
+    // stop any more by the time the backup would be read.
+    ASSERT_TRUE(ptv::save_vod_list(dir + "/older.sqlite3", old, before));
+    ASSERT_TRUE(ptv::save_vod_list(file, list, details));
+    struct Moment
+    {
+        long from, until, calls = 0;
+        static bool ask(void *self)
+        {
+            auto &moment = *static_cast<Moment *>(self);
+            const long call = moment.calls++;
+            return call >= moment.from && call < moment.until;
+        }
+    };
+    for (long length = 1; length <= 6; ++length)
+    {
+        std::filesystem::copy_file(dir + "/older.sqlite3", file + ".bak",
+                                   std::filesystem::copy_options::overwrite_existing);
+        Moment moment{2, 2 + length};
+        const iptv::StoreControl control{Moment::ask, &moment};
+        iptv::StoreLimits limits;
+        limits.control = &control;
+        iptv::Catalog read;
+        EXPECT_EQ(iptv::LoadCatalog(file, &read, limits), iptv::StoreStatus::cancelled) << length;
+        EXPECT_TRUE(std::filesystem::exists(file + ".bak")) << length;
+        EXPECT_EQ(titles_in(file), 3000u) << length;
+    }
+}
+
+TEST_F(UiRetired, DestroyingTheModelJoinsWhatWasLetGo)
+{
+    small_lists();
+    std::thread later;
+    {
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        host::hold_worker("ptv-vod", host::HoldAt::transfer);
+        model.vod().select(ptv::VodKind::movies);
+        ASSERT_TRUE(hold(model));
+        model.vod().select(ptv::VodKind::series);
+        later = std::thread(
+            []
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                host::release_workers();
+            });
+    }
+    later.join();
+}
+
+TEST(CacheGateTest, OneAtATimeInOrderAndACancelledOneLeaves)
+{
+    ptv::CacheGate gate;
+    const auto never = [] { return false; };
+    ASSERT_TRUE(gate.try_acquire("a"));
+    EXPECT_FALSE(gate.try_acquire("a"));
+    EXPECT_TRUE(gate.try_acquire("b")); // another file is another matter
+    gate.release("b");
+    std::atomic<bool> give_up{false}, second_in{false};
+    std::thread first([&] { EXPECT_FALSE(gate.acquire("a", [&] { return give_up.load(); })); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::thread second(
+        [&]
+        {
+            EXPECT_TRUE(gate.acquire("a", never));
+            second_in.store(true);
+            gate.release("a");
+        });
+    give_up.store(true);
+    first.join();
+    EXPECT_FALSE(second_in.load());
+    EXPECT_FALSE(gate.try_acquire("a")); // nobody goes ahead of whoever waits
+    gate.release("a");
+    gate.wait_until_free("a");
+    second.join();
+    EXPECT_FALSE(gate.held("a"));
+    int inside = 0, most = 0;
+    std::vector<std::thread> crowd;
+    for (int i = 0; i < 6; ++i)
+        crowd.emplace_back(
+            [&]
+            {
+                for (int n = 0; n < 5; ++n)
+                {
+                    const ptv::CacheTurn turn(&gate, "a", never);
+                    most = std::max(most, ++inside); // no lock: the gate is the lock
+                    --inside;
+                }
+            });
+    for (auto &thread : crowd)
+        thread.join();
+    EXPECT_EQ(most, 1);
+}
+
+TEST_F(UiRetired, SearchNeverSaysNoMatchesWhileSomethingLoads)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.set_query("nothing has this name");
+    host::hold_worker("ptv-vod", host::HoldAt::transfer);
+    model.begin_search();
+    ASSERT_TRUE(hold(model));
+    EXPECT_EQ(model.search_empty_text(), "No matches yet. Films and TV shows are still loading.");
+    EXPECT_NE(model.search_status().find("Movies: Downloading films…"), std::string::npos)
+        << model.search_status();
+    EXPECT_NE(model.search_status().find("TV shows: Waiting for another list"), std::string::npos)
+        << model.search_status();
+    // Progress is shown without a new search of everything on each step.
+    const auto revision = model.search_revision(), rows = model.revision();
+    for (int i = 0; i < 20; ++i)
+        model.poll();
+    EXPECT_EQ(model.search_revision(), revision);
+    EXPECT_EQ(model.revision(), rows);
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model,
+                           [&]
+                           {
+                               const bool pending = model.search_loading();
+                               if (pending)
+                                   EXPECT_NE(model.search_empty_text(),
+                                             "No matches in the available lists.");
+                               return !pending;
+                           }));
+    model.end_search();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(model.search_empty_text(), "No matches in the available lists.");
+    model.close();
+}
+
+std::vector<std::string> g_lines;
+TEST_F(UiRetired, SavesAndStallsAreLoggedWhateverTheSwitchSays)
+{
+    static std::mutex mutex;
+    g_lines.clear();
+    ptv::diag::set_log(
+        [](const char *line)
+        {
+            const std::lock_guard lock(mutex);
+            g_lines.emplace_back(line);
+        });
+    tv_diag_slow("just under", 249);
+    tv_diag_slow("just over", 250);
+    small_lists();
+    save_lists();
+    ptv::diag::set_log(nullptr);
+    const auto has = [](std::string_view start)
+    {
+        return std::any_of(g_lines.begin(), g_lines.end(),
+                           [&](const std::string &line) { return line.starts_with(start); });
+    };
+    EXPECT_FALSE(has("[stall] just under"));
+    EXPECT_TRUE(has("[stall] just over: 250 ms"));
+    EXPECT_TRUE(has("[save] on-demand films: done; 2 titles, "));
+    EXPECT_TRUE(has("[save] on-demand shows: done; 1 titles, "));
+    EXPECT_TRUE(has("[stall] workers joined for closing in "));
+    for (const auto &line : g_lines)
+        EXPECT_EQ(line.find("invalid"), std::string::npos) << line;
+}
+
+// ---- what two reviews found ----
+
+TEST_F(UiRetired, SavedTitlesStayInSearchWhileTheirUpdateRunsAndFails)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.set_vod_overview(true);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    host::hold_worker("ptv-vod", host::HoldAt::transfer);
+    model.set_vod_overview(true, true); // the counts alone, downloaded again
+    ASSERT_TRUE(hold(model));
+    model.begin_search();
+    EXPECT_TRUE(poll_until(model, [&] { return model.search_results("Title").size() >= 2; }));
+    EXPECT_TRUE(host::worker_held());
+    response("get_vod_streams", "broken");
+    response("get_series", "broken");
+    const auto films = asked("get_vod_streams") + 1; // held before it asks for the titles
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return !model.search_loading(); }));
+    EXPECT_EQ(model.search_results("Title").size(), 3u);
+    EXPECT_NE(model.search_status().find("Showing the saved titles."), std::string::npos)
+        << model.search_status();
+    for (int i = 0; i < 20; ++i)
+        model.poll();
+    EXPECT_EQ(asked("get_vod_streams"), films); // a failure asks for nothing more
+    model.close();
+}
+
+// The same with the download failing before the saved list could be read.
+TEST_F(UiRetired, SavedTitlesAreUsedWhenTheUpdateFailsFirst)
+{
+    small_lists();
+    save_lists();
+    response("get_vod_streams", "broken");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    auto &library = model.vod();
+    const auto file = library.cache_file(ptv::VodKind::movies);
+    library.select_counts(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    host::hold_worker("ptv-vod", host::HoldAt::transfer);
+    library.select_counts(ptv::VodKind::movies, true);
+    ASSERT_TRUE(hold(model));
+    ASSERT_TRUE(model.cache_gate().try_acquire(file));
+    library.select(ptv::VodKind::movies);
+    model.poll();
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return !library.downloading(); }));
+    EXPECT_TRUE(library.loading());
+    const auto films = asked("get_vod_streams");
+    model.cache_gate().release(file);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(library.catalog().size(), 2u);
+    EXPECT_NE(library.status().find("Showing the saved titles."), std::string::npos)
+        << library.status();
+    EXPECT_EQ(asked("get_vod_streams"), films);
+    model.close();
+}
+
+TEST_F(UiRetired, AFileInUseIsCountedLaterOnceASecond)
+{
+    small_lists();
+    save_lists();
+    host::set_monotonic_us(5000000);
+    ptv::Model model(dir);
+    ptv::Model other(dir); // names the files
+    ASSERT_TRUE(other.open());
+    const auto films = other.vod().cache_file(ptv::VodKind::movies);
+    other.close();
+    ASSERT_TRUE(model.cache_gate().try_acquire(films));
+    ASSERT_TRUE(model.open());
+    EXPECT_FALSE(model.counts().movies.has_value());
+    EXPECT_EQ(model.counts().shows, 1u); // only the busy one waits
+    model.cache_gate().release(films);
+    model.poll();
+    EXPECT_FALSE(model.counts().movies.has_value()); // not in every frame
+    host::set_monotonic_us(6100000);
+    model.poll();
+    EXPECT_EQ(model.counts().movies, 2u);
+    host::set_monotonic_us(0);
+    model.close();
+}
+
+TEST_F(UiRetired, ASourceWithoutListFilesHasNoCountDue)
+{
+    small_lists();
+    save_lists();
+    constexpr std::int64_t playlist = 9;
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source{playlist, 1,  "Playlist", host::kPlaylistUrl,
+                                {},       {}, {},         ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&source));
+        ASSERT_TRUE(library.select_source(3));
+    }
+    host::set_monotonic_us(5000000);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const auto films = model.vod().cache_file(ptv::VodKind::movies);
+    ASSERT_TRUE(model.cache_gate().try_acquire(films));
+    model.use_saved_source(6);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.refreshing(); }));
+    model.use_saved_source(3); // counted again: its films are in use
+    ASSERT_EQ(model.selected_source_id(), 3);
+    ASSERT_FALSE(model.counts().movies.has_value());
+    model.use_saved_source(playlist);
+    ASSERT_EQ(model.selected_source_id(), playlist);
+    const auto counts = model.counts();
+    model.cache_gate().release(films);
+    host::set_monotonic_us(9000000);
+    model.poll();
+    EXPECT_EQ(model.counts().movies, counts.movies); // the playlist's, not the last source's
+    EXPECT_NE(model.counts().movies, 2u);
+    host::set_monotonic_us(0);
+    model.close();
+}
+
+// Fetched after the new list left the network: into that list, not the one it replaces.
+TEST_F(UiRetired, DetailsFetchedJustBeforeASaveAreInTheNewList)
+{
+    small_lists();
+    save_lists();
+    std::string info;
+    ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, "get_vod_info", &info));
+    reply(info + "&vod_id=10", R"({"info":{"plot":"More of it"}})");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto file = model.vod().cache_file(ptv::VodKind::movies);
+    const auto id = std::string(model.vod().catalog()[0].id);
+    host::hold_worker("ptv-vod", host::HoldAt::network_left);
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    ASSERT_TRUE(hold(model));
+    model.vod().request_details(0);
+    ASSERT_TRUE(poll_until(model, [&] { return model.vod().details(id).complete; }));
+    EXPECT_TRUE(host::worker_held());
+    host::release_workers();
+    const auto on_disk = [&]
+    {
+        iptv::Catalog saved;
+        return iptv::LoadCatalog(file, &saved) == iptv::StoreStatus::ok &&
+               ptv::load_vod_metadata(file, saved)[id].plot == "More of it";
+    };
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    for (int i = 0; i < 20; ++i)
+        model.poll(); // what is pending is written behind the list
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_TRUE(model.vod().details(id).complete);
+    model.close();
+    EXPECT_TRUE(on_disk());
+}
+
+TEST_F(UiRetired, AQueuedSaveLetGoGivesUpItsPlace)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto turn = ptv::CacheGate::staging(model.vod().cache_file(ptv::VodKind::movies));
+    ASSERT_TRUE(model.cache_gate().try_acquire(turn));
+    host::hold_worker("ptv-vod", host::HoldAt::network_left);
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    ASSERT_TRUE(hold(model));
+    model.vod().select(ptv::VodKind::series);
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return !model.vod().retiring(); }));
+    model.cache_gate().release(turn);
+    EXPECT_FALSE(model.cache_gate().held(turn));
+    model.close();
+}
+
+// Deleting a source waits for its files, and a list being merged has a place there.
+TEST(VodDetailsMerge, StopsInEitherLoopOnceCancelled)
+{
+    constexpr unsigned kTitles = 100;
+    ptv::VodMetadata fresh, unsaved;
+    for (unsigned i = 0; i < kTitles; ++i)
+    {
+        fresh[std::to_string(i)].plot = "";
+        unsaved[std::to_string(i)].plot = "Unsaved";
+    }
+    ptv::VodDetails old;
+    old.cast = "Known";
+    // Cancelled at the `after`th question; returns how many titles each loop filled.
+    const auto merge = [&](unsigned after)
+    {
+        auto metadata = fresh;
+        std::size_t bytes = 0;
+        unsigned asked = 0, plots = 0, casts = 0;
+        ptv::merge_vod_details(
+            metadata, bytes, unsaved, [&](const std::string &) { return &old; },
+            [&] { return ++asked >= after; });
+        for (const auto &[id, detail] : metadata)
+        {
+            plots += !detail.plot.empty();
+            casts += !detail.cast.empty();
+        }
+        return std::pair{plots, casts};
+    };
+    EXPECT_EQ(merge(1), (std::pair{0u, 0u}));
+    EXPECT_EQ(merge(11), (std::pair{10u, 0u}));
+    EXPECT_EQ(merge(kTitles + 11), (std::pair{kTitles, 10u}));
+    EXPECT_EQ(merge(10 * kTitles), (std::pair{kTitles, kTitles}));
+}
+
+// One list on its way to the disk and one held: a third is not kept beside them.
+TEST_F(UiRetired, NoListIsParkedWhileAnotherLibrarySavesOne)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    model.vod().select(ptv::VodKind::series);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(model.long_lists(), 2u); // the films are parked
+    host::hold_worker("ptv-vod", host::HoldAt::saving);
+    model.set_vod_overview(true, true);
+    ASSERT_TRUE(hold(model));
+    EXPECT_EQ(model.long_lists(), 2u); // and no longer, for the list being saved
+    model.set_vod_overview(false);
+    unsigned most = 0;
+    for (const auto kind : {ptv::VodKind::movies, ptv::VodKind::series, ptv::VodKind::movies})
+    {
+        model.vod().select(kind);
+        ASSERT_TRUE(poll_until(model,
+                               [&]
+                               {
+                                   most = std::max(most, model.long_lists());
+                                   return model.vod().loaded();
+                               }));
+    }
+    EXPECT_TRUE(host::worker_held());
+    EXPECT_EQ(most, 2u);
+    host::release_workers();
+    model.close();
+}
+
+TEST_F(UiRetired, OpeningSearchFreesTheParkedList)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    for (const auto kind : {ptv::VodKind::movies, ptv::VodKind::series})
+    {
+        model.vod().select(kind);
+        ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    }
+    ASSERT_EQ(model.vod().lists_held(), 2u);
+    host::hold_worker("ptv-vod", host::HoldAt::transfer);
+    model.vod().select(ptv::VodKind::series, {}, true);
+    model.begin_search();
+    EXPECT_EQ(model.vod().lists_held(), 1u);
+    host::release_workers();
+    model.close();
+}
+
+// "To be saved" only when somebody writes the file; two readers in line are just reading.
+TEST_F(UiRetired, AReadBehindAnotherReadIsReading)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto films = model.vod().cache_file(ptv::VodKind::movies);
+    for (const auto use : {ptv::CacheGate::Use::read, ptv::CacheGate::Use::write})
+    {
+        ASSERT_TRUE(model.cache_gate().try_acquire(films, use));
+        model.vod().select(ptv::VodKind::movies);
+        for (int i = 0; i < 10; ++i)
+        {
+            model.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_EQ(model.vod().status(), use == ptv::CacheGate::Use::read
+                                            ? "Reading the saved films…"
+                                            : "Waiting for the list to be saved");
+        model.cache_gate().release(films);
+        model.vod().select(ptv::VodKind::series);
+        ASSERT_TRUE(poll_until(model, [&] { return idle(model) && !model.vod().retiring(); }));
+        model.vod().release(); // read again next time
+    }
+    model.close();
+}
+
+TEST_F(UiRetired, AForcedUpdateCutShortWhileDownloadingIsStartedAgainTwice)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    host::hold_worker("ptv-vod", host::HoldAt::silent);
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    for (int tries = 0; tries < 3; ++tries)
+    {
+        ASSERT_TRUE(hold(model)) << tries;
+        model.close();
+        ASSERT_TRUE(model.open());
+        EXPECT_EQ(model.refetching_on_demand(), tries < 2) << tries;
+        host::hold_worker("ptv-vod", host::HoldAt::silent);
+    }
+    host::release_workers();
+    const auto before = asked("get_vod_streams");
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(asked("get_vod_streams"), before + 1); // due once opened
+    model.close();
+}
+
+// A first save cut short leaves no file: updating the channels keeps the list queued.
+TEST_F(UiRetired, AChannelUpdateKeepsACutListQueued)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto file = model.vod().cache_file(ptv::VodKind::movies);
+    host::hold_worker("ptv-vod", host::HoldAt::silent);
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(hold(model));
+    model.close();
+    ASSERT_FALSE(std::filesystem::exists(file));
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(model.refetching_on_demand());
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_TRUE(std::filesystem::exists(file));
+    model.close();
+}
+
+TEST_F(UiRetired, ACountStaysDueOverAChannelUpdate)
+{
+    small_lists();
+    save_lists();
+    response("get_vod_streams", "broken"); // so no save brings the count
+    ptv::Model model(dir);
+    std::string films;
+    {
+        ptv::Model other(dir);
+        ASSERT_TRUE(other.open());
+        films = other.vod().cache_file(ptv::VodKind::movies);
+        other.close();
+    }
+    ASSERT_TRUE(model.cache_gate().try_acquire(films));
+    ASSERT_TRUE(model.open());
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return !model.refreshing(); }));
+    model.cache_gate().release(films);
+    EXPECT_TRUE(poll_until(model, [&] { return model.counts().movies == 2u; }, 3));
+    model.close();
+}
+
+// Before a recording connects, an address check let go has left the network.
+TEST_F(UiRetired, ARecordingWaitsForAnAddressCheckLetGo)
+{
+    std::error_code error;
+    const bool made = std::filesystem::create_directory("/mnt/usb0", error);
+    if (!std::filesystem::is_directory("/mnt/usb0"))
+        GTEST_SKIP() << "no drive under /mnt here";
+    small_lists();
+    const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+    host::set_unix_time(now);
+    {
+        iptv::Catalog live;
+        ASSERT_EQ(iptv::LoadCatalog(dir + "/prosperotv-xtream-catalog.sqlite3", &live),
+                  iptv::StoreStatus::ok);
+        ptv::ProgrammeJobs jobs;
+        ASSERT_TRUE(jobs.open(dir + "/prosperotv-programmes.sqlite3"));
+        ptv::ProgrammeJob job;
+        job.source = 3;
+        job.channel = live[0].id;
+        job.title = "Programme";
+        job.start = static_cast<std::int64_t>(now) + 100;
+        job.end = job.start + 60;
+        job.recording = true;
+        job.drive = "/mnt/usb0";
+        ASSERT_TRUE(jobs.save(job));
+    }
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    host::hold_worker("iptv-probe", host::HoldAt::transfer);
+    ASSERT_TRUE(model.check_source_hosts(3));
+    ASSERT_TRUE(hold(model));
+    host::set_unix_time(now + 101);
+    for (int i = 0; i < 20; ++i)
+        model.poll();
+    EXPECT_TRUE(model.releasing());
+    ASSERT_EQ(model.programme_jobs().size(), 1u);
+    EXPECT_EQ(model.programme_jobs()[0].state, 0);
+    EXPECT_FALSE(model.recording());
+    host::release_workers();
+    EXPECT_TRUE(poll_until(model, [&] { return model.programme_jobs()[0].state != 0; }));
+    EXPECT_NE(model.programme_jobs()[0].result, "The selected USB drive is unavailable");
+    ASSERT_TRUE(model.close_for_storage());
+    if (made)
+        std::filesystem::remove_all("/mnt/usb0", error);
+}
+
+// A server that never answers: the request has to be aborted, asking to stop is not enough.
+TEST_F(UiRetired, AnAbandonedRequestIsAborted)
+{
+    small_lists();
+    for (const char *worker : {"ptv-vod", "iptv-guide"})
+    {
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        host::hold_worker(worker, host::HoldAt::silent);
+        if (std::string_view(worker) == "ptv-vod")
+            model.vod().select(ptv::VodKind::movies);
+        ASSERT_TRUE(hold(model)) << worker;
+        if (std::string_view(worker) == "ptv-vod")
+            model.vod().select(ptv::VodKind::series);
+        else
+            model.use_saved_source(6);
+        EXPECT_TRUE(poll_until(model, [&] { return !host::worker_held(); }, 3)) << worker;
+        host::release_workers();
+        model.close();
+    }
+}
+
+TEST_F(UiRetired, AnAbortLeavesAnotherOwnersRequestAlone)
+{
+    small_lists();
+    std::string url;
+    ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, "get_series", &url));
+    int recording = 0, stranger = 0;
+    std::atomic<bool> done{false};
+    iptv::http::FetchResult answer{};
+    struct Request
+    {
+        std::string url;
+        int *owner;
+        std::atomic<bool> *done;
+        iptv::http::FetchResult *answer;
+    } request{url, &recording, &done, &answer};
+    host::hold_worker("other", host::HoldAt::silent);
+    void *thread = ptv::platform::thread_start(
+        [](void *self) -> void *
+        {
+            auto &it = *static_cast<Request *>(self);
+            char buffer[1024];
+            const iptv::http::RequestControl control{nullptr, nullptr, it.owner};
+            *it.answer = ptv::platform::fetch(it.url.c_str(), buffer, sizeof(buffer),
+                                              sizeof(buffer) - 1, &control, nullptr);
+            it.done->store(true);
+            return nullptr;
+        },
+        &request, 512u * 1024u, "other");
+    ASSERT_NE(thread, nullptr);
+    ASSERT_TRUE(soon(host::worker_held));
+    ptv::platform::network_cancel(&stranger);
+    ptv::platform::network_cancel(nullptr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_FALSE(done.load());
+    ptv::platform::network_cancel(&recording);
+    EXPECT_TRUE(soon([&] { return done.load(); }, 3));
+    host::release_workers();
+    ptv::platform::thread_join(thread);
+    EXPECT_NE(answer.status, iptv::http::Status::ok);
+}
+
+TEST_F(UiRetired, SwitchingSourceDoesNotWaitForAnAddressCheck)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    host::hold_worker("iptv-probe", host::HoldAt::transfer);
+    ASSERT_TRUE(model.check_source_hosts(3));
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { model.use_saved_source(6); }));
+    EXPECT_EQ(model.selected_source_id(), 6);
+    EXPECT_FALSE(model.probe_busy());
+    EXPECT_TRUE(model.releasing()); // whoever connects next waits for it
+    model.vod().select(ptv::VodKind::movies);
+    for (int i = 0; i < 20; ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_FALSE(model.vod().downloading());
+    host::release_workers();
+    EXPECT_TRUE(poll_until(model, [&] { return !model.releasing(); }));
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model) && !model.probe_busy(); }));
+    EXPECT_EQ(host::most_networks(), 1u);
+    model.close();
+}
+
+TEST_F(UiRetired, AReadLetGoLeavesTheQueueForItsFile)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const auto films = model.vod().cache_file(ptv::VodKind::movies);
+    ASSERT_TRUE(model.cache_gate().try_acquire(films));
+    model.vod().select(ptv::VodKind::movies);
+    EXPECT_FALSE(poll_until(model, [&] { return model.vod().loaded(); }, 1)); // it waits its turn
+    model.vod().select(ptv::VodKind::series);
+    EXPECT_TRUE(poll_until(model, [&] { return model.vod().loaded(); }, 3));
+    EXPECT_EQ(model.vod().catalog().size(), 1u);
+    model.cache_gate().release(films);
+    model.close();
+}
+
+TEST_F(UiRetired, DetailsAndEpisodesGoOnWhileAListIsSaved)
+{
+    small_lists();
+    save_lists();
+    std::string info;
+    ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, "get_vod_info", &info));
+    reply(info + "&vod_id=10", R"({"info":{"plot":"More of it"}})");
+    ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, "get_series_info", &info));
+    reply(info + "&series_id=20",
+          R"({"episodes":{"1":[{"id":"30","episode_num":1,"title":"Part one"}]}})");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    host::hold_worker("ptv-vod", host::HoldAt::saving);
+    model.vod().select(ptv::VodKind::movies, {}, true);
+    ASSERT_TRUE(hold(model));
+    ASSERT_TRUE(poll_until(model, [&] { return model.vod().loaded(); })); // the old list
+    ASSERT_EQ(model.vod().catalog().size(), 2u);
+    const auto id = std::string(model.vod().catalog()[0].id);
+    model.vod().request_details(0);
+    EXPECT_TRUE(poll_until(model, [&] { return model.vod().details(id).complete; }));
+    model.vod().select(ptv::VodKind::episodes, "20");
+    EXPECT_TRUE(poll_until(model, [&] { return model.vod().catalog().size() == 1u; }));
+    EXPECT_TRUE(host::worker_held()); // all that during one save
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model) && !model.vod().retiring(); }));
+    EXPECT_EQ(host::most_networks(), 1u);
+    // Fetched while the file was in use, written once it was free.
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model) && !model.vod().retiring(); }));
+    for (int i = 0; i < 20; ++i)
+        model.poll();
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto file = model.vod().cache_file(ptv::VodKind::movies);
+    model.close();
+    iptv::Catalog saved;
+    ASSERT_EQ(iptv::LoadCatalog(file, &saved), iptv::StoreStatus::ok);
+    EXPECT_EQ(ptv::load_vod_metadata(file, saved)[id].plot, "More of it");
+}
+
+TEST_F(UiRetired, AnUpdateIsNamedWhenItKeepsAFormShut)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    host::hold_worker("iptv-catalog", host::HoldAt::start);
+    model.refresh();
+    ASSERT_TRUE(hold(model));
+    for (const bool adding : {true, false})
+    {
+        (void)model.take_notices();
+        if (adding)
+            model.add_source(iptv::SourceKind::Xtream);
+        else
+            model.edit_saved_source(6);
+        const auto notices = model.take_notices();
+        ASSERT_EQ(notices.size(), 1u) << adding;
+        EXPECT_EQ(notices[0].title, "An update is running");
+    }
+    host::release_workers();
+    model.close();
+}
+
+TEST_F(UiRetired, SearchDoesNotSayNoMatchesBeforeTheGuideIsRead)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto file = model.guide_path();
+    ASSERT_TRUE(model.cache_gate().try_acquire(file));
+    model.use_saved_source(6);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    model.use_saved_source(3); // its saved guide is in use
+    ASSERT_EQ(model.selected_source_id(), 3);
+    model.begin_search();
+    model.set_query("nothing has this name");
+    ASSERT_TRUE(poll_until(model, [&] { return !model.search_loading(); }));
+    EXPECT_NE(model.search_empty_text(), "No matches in the available lists.");
+    model.cache_gate().release(file);
+    ASSERT_TRUE(poll_until(
+        model, [&] { return model.search_empty_text() == "No matches in the available lists."; }));
+    model.close();
+}
+
+// Every worker takes its turn at a file: with the test holding it, none gets through.
+TEST_F(UiRetired, EveryWorkerWaitsForItsFile)
+{
+    small_lists();
+    save_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    auto &gate = model.cache_gate();
+    const auto films = model.vod().cache_file(ptv::VodKind::movies);
+    const auto wait = [&](const std::function<bool()> &through, int longest = 150)
+    {
+        const auto until = Clock::now() + std::chrono::milliseconds(longest);
+        while (Clock::now() < until)
+        {
+            model.poll();
+            if (through())
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return true;
+    };
+    const auto written = [](const std::string &file)
+    {
+        std::error_code error;
+        return std::filesystem::last_write_time(file, error);
+    };
+    // A read of the list.
+    ASSERT_TRUE(gate.try_acquire(films));
+    model.vod().select(ptv::VodKind::movies);
+    EXPECT_TRUE(wait([&] { return model.vod().loaded(); }));
+    gate.release(films);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    // A new list: written beside the old one, then put in its place.
+    for (const auto &turn : {ptv::CacheGate::staging(films), films})
+    {
+        const auto before = written(films);
+        ASSERT_TRUE(gate.try_acquire(turn));
+        model.vod().select(ptv::VodKind::movies, {}, true);
+        EXPECT_TRUE(wait([&] { return !model.vod().busy() && !model.vod().requested(); }));
+        EXPECT_EQ(written(films), before);
+        gate.release(turn);
+        ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+        EXPECT_NE(written(films), before);
+    }
+    // One title's details: kept in memory until the file is free.
+    std::string info;
+    ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, "get_vod_info", &info));
+    reply(info + "&vod_id=10", R"({"info":{"plot":"More of it"}})");
+    ASSERT_TRUE(gate.try_acquire(films));
+    const auto before = written(films);
+    model.vod().request_details(0);
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    EXPECT_EQ(written(films), before);
+    gate.release(films);
+    ASSERT_TRUE(poll_until(model, [&] { return written(films) != before; }));
+    // The guide and the channel list.
+    ASSERT_TRUE(iptv::BuildXtreamGuideUrl(account, &info));
+    reply(info, "<tv></tv>");
+    for (const bool guide : {true, false})
+    {
+        const auto file = guide ? model.guide_path() : dir + "/prosperotv-xtream-catalog.sqlite3";
+        ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+        const auto old = written(file);
+        ASSERT_TRUE(gate.try_acquire(file));
+        if (guide)
+            model.refresh_guide();
+        else
+            model.refresh();
+        EXPECT_TRUE(wait([&] { return guide ? !model.guide_refreshing() : !model.refreshing(); }))
+            << guide;
+        EXPECT_EQ(written(file), old) << guide;
+        gate.release(file);
+        ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    }
+    // The search of the other sources.
+    const auto other = dir + "/prosperotv-source-6.sqlite3";
+    ASSERT_TRUE(gate.try_acquire(other));
+    model.begin_search();
+    model.set_query("Title");
+    EXPECT_TRUE(wait([&] { return !model.search_loading(); }, 800)); // it begins after a pause
+    gate.release(other);
+    EXPECT_TRUE(poll_until(model, [&] { return !model.search_loading(); }));
+    model.close();
+}
+
+// ---- how long, with long lists (opt-in: --gtest_also_run_disabled_tests) ----
+
+class UiStallBench : public UiStall
+{
+  protected:
+    static constexpr unsigned kFilms = 200000, kShows = 40000, kChannels = 30000;
+    static double ms(Clock::duration spent)
+    {
+        return std::chrono::duration<double, std::milli>(spent).count();
+    }
+    double time(const char *call, const std::function<void()> &run)
+    {
+        const auto from = Clock::now();
+        run();
+        const double spent = ms(Clock::now() - from);
+        auto &[longest, count, total] = calls[call];
+        longest = std::max(longest, spent);
+        ++count;
+        total += spent;
+        return spent;
+    }
+    void report(const char *scenario)
+    {
+        for (const auto &[call, value] : calls)
+            std::printf("STALL | %s | %s | longest %.1f ms | %u calls, %.0f ms\n", scenario,
+                        call.c_str(), std::get<0>(value), std::get<1>(value), std::get<2>(value));
+        std::fflush(stdout);
+        calls.clear();
+    }
+    static std::string categories(unsigned count, const char *word)
+    {
+        std::string text = "[";
+        for (unsigned i = 0; i < count; ++i)
+            text += (i ? "," : "") + std::string(R"({"category_id":)") + std::to_string(i) +
+                    R"(,"category_name":")" + word + " " + std::to_string(i) + "\"}";
+        return text + "]";
+    }
+    static std::string titles(unsigned count, bool films)
+    {
+        std::string text = "[";
+        char entry[640];
+        for (unsigned i = 0; i < count; ++i)
+        {
+            std::snprintf(entry, sizeof(entry),
+                          R"(%s{"%s":%u,"name":"%s %06u of the made-up list","category_id":%u,)"
+                          R"("%s":"https://image.invalid/%u.jpg","added":"%u","rating":"6.%u",)"
+                          R"("plot":"Synthetic plot %u: somebody goes somewhere and returns.",)"
+                          R"("genre":"Kind %u","releaseDate":"20%02u"%s})",
+                          i ? "," : "", films ? "stream_id" : "series_id", i + 1,
+                          films ? "Film" : "Show", i, i % 400, films ? "stream_icon" : "cover", i,
+                          1700000000 + i, i % 10, i, i % 30, i % 25,
+                          films ? R"(,"container_extension":"mp4")" : "");
+            text += entry;
+        }
+        return text + "]";
+    }
+    static std::string channels(unsigned count)
+    {
+        std::string text = "[";
+        char entry[320];
+        for (unsigned i = 0; i < count; ++i)
+        {
+            std::snprintf(entry, sizeof(entry),
+                          R"(%s{"stream_id":%u,"name":"%c Channel %05u","category_id":%u,)"
+                          R"("epg_channel_id":"c%u.invalid"})",
+                          i ? "," : "", i + 1, 'A' + static_cast<int>(i % 26), i, i % 300, i);
+            text += entry;
+        }
+        return text + "]";
+    }
+    void big_lists()
+    {
+        response("", R"({"user_info":{"auth":1}})");
+        response("get_live_categories", categories(300, "Live group"));
+        response("get_live_streams", channels(kChannels));
+        response("get_vod_categories", categories(400, "Film group"));
+        response("get_vod_streams", titles(kFilms, true));
+        response("get_series_categories", categories(400, "Show group"));
+        response("get_series", titles(kShows, false));
+        std::string url;
+        ASSERT_TRUE(iptv::BuildXtreamGuideUrl(account, &url));
+        reply(url, "<tv></tv>");
+    }
+    bool settle(ptv::Model &model)
+    {
+        return poll_until(model, [&] { return idle(model); }, 600);
+    }
+    // One frame as App::update() has it.
+    void frame(ptv::Model &model, ptv::SearchSheet &sheet)
+    {
+        time("poll", [&] { model.poll(); });
+        time("sheet.update", [&] { sheet.update(0.016f); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    std::map<std::string, std::tuple<double, unsigned, double>> calls;
+};
+
+TEST_F(UiStallBench, DISABLED_LongLists)
+{
+    big_lists();
+    const hui::ui::Fonts fonts{};
+    hui::ui::Feedback feedback;
+    const auto say = [](const char *when, const ptv::Model &model)
+    { std::printf("STATUS | %s | %s\n", when, model.search_status().c_str()); };
+
+    {
+        ptv::Model model(dir);
+        ptv::Shared shared(model, fonts, {});
+        ptv::SearchSheet sheet(shared);
+        time("open", [&] { model.open(); });
+        report("first start, nothing saved");
+        // Search opened by hand while the very first lists download.
+        time("refresh", [&] { model.refresh(); });
+        time("sheet.open", [&] { sheet.open(feedback); });
+        model.set_query("0123");
+        say("channel list downloading", model);
+        while (model.refreshing())
+            frame(model, sheet);
+        report("channel list finishes, search open, nothing on demand saved");
+        say("films downloading", model);
+        while (!idle(model))
+            frame(model, sheet);
+        report("films then shows download, search open with a query");
+        ASSERT_EQ(model.vod_count(ptv::VodKind::movies), kFilms);
+        ASSERT_EQ(model.vod_count(ptv::VodKind::series), kShows);
+        time("sheet.dismiss", [&] { sheet.dismiss(); });
+        report("search closed, both lists held");
+        time("close", [&] { model.close(); });
+        calls.clear();
+    }
+    const auto start = [&](ptv::Model &model)
+    {
+        time("open", [&] { model.open(); });
+        ASSERT_TRUE(settle(model));
+    };
+    {
+        ptv::Model model(dir);
+        start(model);
+        report("start-up with everything saved");
+        ptv::Shared shared(model, fonts, {});
+        ptv::SearchSheet sheet(shared);
+        time("sheet.open", [&] { sheet.open(feedback); });
+        for (int i = 0; i < 10; ++i)
+            frame(model, sheet);
+        say("saved lists being read", model);
+        time("sheet.dismiss (end_search)", [&] { sheet.dismiss(); });
+        report("search closed during the saved lists' read");
+        time("sheet.open", [&] { sheet.open(feedback); });
+        const char *queries[] = {"f", "fi", "fil", "film", "zzzz", "0199", "made-up"};
+        for (unsigned i = 0; !idle(model); ++i)
+        {
+            if (i % 20 == 0 && i < 140) // then a pause, or the other sources are never searched
+                time("set_query", [&] { model.set_query(queries[i / 20 % 7]); });
+            frame(model, sheet);
+        }
+        report("typing while the saved lists are read");
+        for (const char *query : queries)
+        {
+            time("set_query", [&] { model.set_query(query); });
+            time("search_results", [&] { (void)model.search_results(query); });
+        }
+        report("typing with everything loaded");
+        model.clear_filters();
+        sheet.dismiss();
+        ASSERT_TRUE(settle(model));
+        model.close();
+        calls.clear();
+    }
+    // The counts download of the On Demand menu, met at three points.
+    std::uintmax_t list_bytes = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(dir))
+        if (entry.path().filename().string().starts_with("response"))
+            list_bytes = std::max(list_bytes, entry.file_size());
+    for (const double part : {0.5, 1.0, 1.2})
+        for (const bool opening : {true, false})
+        {
+            ptv::Model model(dir);
+            start(model);
+            calls.clear();
+            ptv::Shared shared(model, fonts, {});
+            ptv::SearchSheet sheet(shared);
+            const auto before = host::delivered_bytes();
+            if (opening)
+                model.set_vod_overview(true, true);
+            else
+            {
+                model.set_vod_overview(true);
+                ASSERT_TRUE(settle(model));
+                sheet.open(feedback);
+                ASSERT_TRUE(settle(model));
+                model.set_vod_overview(true, true);
+            }
+            const auto wanted =
+                static_cast<std::size_t>(static_cast<double>(list_bytes) * std::min(part, 1.0));
+            ASSERT_TRUE(
+                poll_until(model, [&] { return host::delivered_bytes() - before >= wanted; }, 600));
+            if (part > 1.0) // well into the save
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            say("films updating", model);
+            if (opening)
+                time("sheet.open (begin_search)", [&] { sheet.open(feedback); });
+            else
+                time("sheet.dismiss (end_search)", [&] { sheet.dismiss(); });
+            char name[96];
+            std::snprintf(name, sizeof(name), "search %s, films %s", opening ? "opened" : "closed",
+                          part < 1.0    ? "half downloaded"
+                          : part == 1.0 ? "just downloaded"
+                                        : "being saved");
+            report(name);
+            model.close();
+        }
+    {
+        ptv::Model model(dir);
+        start(model);
+        calls.clear();
+        ptv::Shared shared(model, fonts, {});
+        ptv::SearchSheet sheet(shared);
+        sheet.open(feedback);
+        model.set_query("0123");
+        ASSERT_TRUE(settle(model));
+        time("refresh", [&] { model.refresh(); });
+        while (model.refreshing())
+            frame(model, sheet);
+        report("channel list update with search open and both lists held");
+        while (model.search_loading())
+            frame(model, sheet);
+        report("the saved lists read again after it");
+        sheet.dismiss();
+        time("vod.select", [&] { model.vod().select(ptv::VodKind::movies); });
+        ASSERT_TRUE(settle(model));
+        calls.clear();
+        std::string info;
+        ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, "get_vod_info", &info));
+        reply(info + "&vod_id=1", R"({"info":{"plot":"More of it"}})");
+        time("request_details", [&] { model.vod().request_details(0); });
+        while (model.vod().requested() || model.vod().busy())
+            frame(model, sheet);
+        report("one film's details arrive");
+        model.close();
+    }
+}
+
+TEST_F(UiStallBench, DISABLED_OtherSourcesSearchIsLeft)
+{
+    small_lists();
+    std::uint64_t fingerprint = 0;
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        for (const auto &source : library.sources())
+            if (source.id == 6)
+                fingerprint = source.fingerprint;
+    }
+    ASSERT_NE(fingerprint, 0u);
+    iptv::Catalog films;
+    films.source_id = fingerprint;
+    for (unsigned i = 0; i < kFilms; ++i)
+    {
+        iptv::Channel item;
+        item.source_id = fingerprint;
+        item.media_kind = iptv::MediaKind::movie;
+        item.id = "film:" + std::to_string(i);
+        item.name = "Film " + std::to_string(i);
+        item.url = "https://second.invalid/movie/u/p/" + std::to_string(i) + ".mp4";
+        item.group_title = "Group " + std::to_string(i % 400);
+        films.Add(item);
+    }
+    const auto live = dir + "/prosperotv-source-6.sqlite3";
+    ASSERT_EQ(iptv::SaveCatalog(
+                  live + ".vod-0-" + std::to_string(iptv::CustomSourceId({})) + ".sqlite3", films),
+              iptv::StoreStatus::ok);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.begin_search();
+    ASSERT_TRUE(settle(model));
+    model.set_query("Film");
+    const auto until = Clock::now() + std::chrono::milliseconds(200); // 150 ms is the typing pause
+    while (Clock::now() < until)
+        model.poll();
+    time("end_search", [&] { model.end_search(); });
+    report("search closed while another source's films are read");
+    model.close();
+}
+
+// What the frame loop does with a finished list, piece by piece.
+TEST_F(UiStallBench, DISABLED_Pieces)
+{
+    big_lists();
+    iptv::Catalog films;
+    ptv::VodMetadata details;
+    std::string error;
+    ASSERT_TRUE(
+        ptv::load_vod(account, ptv::VodKind::movies, {}, &films, nullptr, &error, &details));
+    const auto file = dir + "/films.sqlite3";
+    time("worker: save_vod_list", [&] { (void)ptv::save_vod_list(file, films, details); });
+    time("worker: LoadCatalog",
+         [&]
+         {
+             iptv::Catalog read;
+             (void)iptv::LoadCatalog(file, &read, {.quick_check = false});
+         });
+    ptv::VodMetadata copy;
+    time("worker: load_vod_metadata", [&] { copy = ptv::load_vod_metadata(file, films); });
+    ptv::VodMetadata second_copy;
+    time("worker: copy the details", [&] { second_copy = copy; });
+    time("ui: free the details", [&] { copy.clear(); });
+    time("ui: vod_summary", [&] { (void)ptv::vod_summary(films, 1); });
+    time("ui: InspectCatalog",
+         [&]
+         {
+             iptv::StoreReport found;
+             (void)iptv::InspectCatalog(file, &found, nullptr);
+         });
+    time("ui: note_scripts over names, groups, details",
+         [&]
+         {
+             bool east = false, korean = false;
+             for (const auto item : films)
+             {
+                 ptv::note_scripts(item.name, &east, &korean);
+                 ptv::note_scripts(item.group_title, &east, &korean);
+                 const auto &found = second_copy[std::string(item.id)];
+                 ptv::note_scripts(found.plot, &east, &korean);
+                 ptv::note_scripts(found.cast, &east, &korean);
+                 ptv::note_scripts(found.genre, &east, &korean);
+             }
+         });
+    time("ui: free the list", [&] { films.Clear(); });
+    iptv::Catalog live;
+    live.source_id = 1;
+    for (unsigned i = 0; i < kChannels; ++i)
+    {
+        iptv::Channel item;
+        item.source_id = 1;
+        item.id = "channel:" + std::to_string(i);
+        item.name = "Channel " + std::to_string(i);
+        item.url = "https://stream.invalid/" + std::to_string(i);
+        item.group_title = "Group " + std::to_string(i % 300);
+        live.Add(item);
+    }
+    ptv::Library library;
+    ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+    time("ui: observe_channels, new", [&] { (void)library.observe_channels(3, live, 1); });
+    time("ui: observe_channels, known", [&] { (void)library.observe_channels(3, live, 2); });
+    time("ui: channel_history", [&] { (void)library.channel_history(3, live); });
+    ptv::CatalogIndex index;
+    time("ui (start-up): index build", [&] { index.build(live); });
+    report("pieces");
+}
+} // namespace

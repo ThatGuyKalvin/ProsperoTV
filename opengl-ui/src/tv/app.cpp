@@ -1243,8 +1243,12 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
         preview_request.reset();
         multiview_.stop();
     }
+    // An address check just let go leaves the network first.
+    if (model.releasing())
+        preview_request.reset();
     shared_.preview.update(std::move(preview_request), dt);
-    multiview_.update(dt);
+    if (!model.releasing())
+        multiview_.update(dt);
     if (tabs_.active() == kVod)
         vod_.update();
     if (tabs_.active() == kHome)

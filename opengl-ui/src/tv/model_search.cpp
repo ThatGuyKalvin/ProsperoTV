@@ -2,6 +2,7 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/model.hpp"
+#include "tv/diag.hpp"
 #include "tv/i18n.hpp"
 #include "tv/category_path.hpp"
 #include "tv/local_tv.hpp"
@@ -13,10 +14,11 @@ namespace ptv
 {
 void Model::begin_search()
 {
+    const diag::Section timed("frame: search opened");
     if (searching_)
         return;
     searching_ = true;
-    // A search needs the lists themselves.
+    vod_.drop_parked(); // room for the lists a search needs
     search_movies_.configure_like(vod_);
     search_shows_.configure_like(vod_);
     search_movies_.select(VodKind::movies);
@@ -24,17 +26,40 @@ void Model::begin_search()
 }
 void Model::end_search()
 {
+    const diag::Section timed("frame: search closed");
     searching_ = false;
     stop_discovery();
+    leave_search_lists();
+}
+// Nobody looks at the two lists now: the counts are enough, or nothing at all. A download on
+// its way goes on for its counts and the cache, as a refetch that anything asked for stops.
+void Model::leave_search_lists()
+{
+    if (searching_)
+        return;
     if (vod_overview_)
     {
-        // Back to the counts alone.
         search_movies_.select_counts(VodKind::movies);
         search_shows_.select_counts(VodKind::series);
         return;
     }
+    for (auto *library : {&search_movies_, &search_shows_})
+        if (library->downloading())
+        {
+            library->select_counts(library->kind());
+            vod_refetching_ = static_cast<int>(library->kind());
+        }
+        else
+            library->stop();
+}
+// For a source refreshed or left, whose lists are of no more use.
+void Model::stop_search_lists()
+{
+    set_vod_overview(false);
+    end_search();
     search_movies_.stop();
     search_shows_.stop();
+    vod_refetching_ = -1;
 }
 void Model::set_vod_overview(bool active, bool force)
 {
@@ -43,11 +68,7 @@ void Model::set_vod_overview(bool active, bool force)
     vod_overview_ = active;
     if (!active)
     {
-        if (!searching_)
-        {
-            search_movies_.stop();
-            search_shows_.stop();
-        }
+        leave_search_lists();
         return;
     }
     if (!searching_ || force)
@@ -102,14 +123,20 @@ std::optional<unsigned> Model::vod_count(VodKind kind) const
             ++count;
     return count;
 }
-void Model::refresh_counts()
+void Model::refresh_counts(bool inspect)
 {
-    counts_ = {};
+    counts_.channels = 0;
     for (const auto channel : catalog_)
         if (channel.media_kind == iptv::MediaKind::live)
             ++counts_.channels;
+    if (!vod_.available() || active_source_ == iptv::SourceKind::Custom)
+        counts_due_ = {}; // no list files: nothing to count later
     if (!vod_.available())
+    {
+        counts_.movies.reset();
+        counts_.shows.reset();
         return;
+    }
     if (active_source_ == iptv::SourceKind::Custom)
     {
         unsigned movies = 0, shows = 0;
@@ -118,19 +145,52 @@ void Model::refresh_counts()
         counts_.shows = shows;
         return;
     }
-    // Xtream lists are counted from their saved files, so a long list is never read for it.
-    const auto saved = [&](VodKind kind) -> std::optional<unsigned>
+    if (!inspect)
+        return; // the same source: every list saved since was counted then
+    count_saved(VodKind::movies);
+    count_saved(VodKind::series);
+}
+// Xtream lists are counted from their saved files, so a long list is never read for it. One in
+// use is asked again by poll(), once a second at most.
+void Model::count_saved(VodKind kind)
+{
+    auto &due = counts_due_[static_cast<std::size_t>(kind)];
+    auto &count = kind == VodKind::movies ? counts_.movies : counts_.shows;
+    const auto file = vod_.cache_file(kind);
+    due = !cache_gate_.try_acquire(file);
+    if (due)
     {
-        iptv::StoreReport report;
-        std::uint64_t source = 0;
-        if (iptv::InspectCatalog(vod_.cache_file(kind), &report, &source) !=
-                iptv::StoreStatus::ok ||
-            report.catalog_version < 5 || source != source_id(active_source_))
-            return std::nullopt;
-        return static_cast<unsigned>(report.records);
-    };
-    counts_.movies = saved(VodKind::movies);
-    counts_.shows = saved(VodKind::series);
+        count.reset();
+        counts_retry_us_ = platform::monotonic_us() + 1000000u;
+        return;
+    }
+    iptv::StoreReport report;
+    std::uint64_t source = 0;
+    const auto status = iptv::InspectCatalog(file, &report, &source);
+    cache_gate_.release(file);
+    count = status == iptv::StoreStatus::ok && report.catalog_version >= 5 &&
+                    source == source_id(active_source_)
+                ? std::optional<unsigned>(static_cast<unsigned>(report.records))
+                : std::nullopt;
+}
+// A list one library saved is counted, and old in every other that holds it.
+void Model::take_saved_lists()
+{
+    VodLibrary *const libraries[] = {&vod_, &home_series_, &search_movies_, &search_shows_};
+    for (auto *library : libraries)
+        for (const auto &list : library->take_saved())
+        {
+            interrupted_saves_.erase(list.path);
+            if (active_source_ != iptv::SourceKind::Xtream ||
+                list.source_id != source_id(active_source_))
+                continue;
+            (list.kind == VodKind::movies ? counts_.movies : counts_.shows) = list.titles;
+            counts_due_[static_cast<std::size_t>(list.kind)] = false;
+            saved_closing_[static_cast<std::size_t>(list.kind)] = true;
+            for (auto *other : libraries)
+                if (other != library)
+                    other->invalidate(list.kind);
+        }
 }
 bool Model::channel_visible(unsigned index) const
 {
@@ -148,13 +208,13 @@ bool Model::search_vod_allowed(const iptv::ChannelView &item) const
 }
 std::string Model::search_status() const
 {
-    const auto state = [](const VodLibrary &library)
+    const auto state = [this](const VodLibrary &library)
     {
-        return library.busy() || library.requested() ? std::string(tr("Loading"))
-               : !library.available() ? std::string(tr("Unavailable for this source"))
-                                      : library.status();
+        return refresh_running() && !searching_ ? std::string(tr("Waiting for the channel list"))
+               : library.available()            ? library.status()
+                                                : std::string(tr("Unavailable for this source"));
     };
-    const auto saved = discovery_thread_    ? std::string(tr("Searching saved sources…"))
+    const auto saved = discovering()        ? std::string(tr("Searching saved sources…"))
                        : discovery_missing_ ? std::to_string(discovery_missing_) + " " +
                                                   tr("saved lists unavailable; refresh in Sources.")
                                             : std::string(tr("Saved sources searched offline"));
@@ -163,6 +223,27 @@ std::string Model::search_status() const
            (guide_refreshing() ? tr("Loading")
             : guide_.count()   ? tr("Saved programmes")
                                : tr("No guide available"));
+}
+std::string Model::search_empty_text() const
+{
+    if (query_.empty())
+        return tr("Enter a title or channel name to search everything.");
+    if (refreshing())
+        return tr("No matches yet. The channel list is still loading.");
+    const auto pending = [](const VodLibrary &library)
+    { return library.busy() || library.requested(); };
+    const bool movies = pending(search_movies_), shows = pending(search_shows_);
+    if (movies && shows)
+        return tr("No matches yet. Films and TV shows are still loading.");
+    if (movies)
+        return tr("No matches yet. Films are still loading.");
+    if (shows)
+        return tr("No matches yet. TV shows are still loading.");
+    if (search_loading())
+        return tr("No matches yet. The other saved sources are still being searched.");
+    if (guide_refreshing() || guide_load_due_)
+        return tr("No matches yet. The programme guide is still loading.");
+    return tr("No matches in the available lists.");
 }
 
 namespace
@@ -174,22 +255,35 @@ std::uint64_t saved_fingerprint(const SavedSource &source)
 }
 } // namespace
 
+// Its answer is not wanted any more; the worker is reaped by poll().
 void Model::stop_discovery()
 {
-    discovery_stop_.store(true, std::memory_order_release);
-    if (discovery_thread_)
-    {
-        platform::thread_join(discovery_thread_);
-        discovery_thread_ = nullptr;
-    }
+    if (discovery_job_)
+        discovery_job_->stop.store(true);
     discovery_matches_.clear();
-    discovery_pending_.clear();
-    discovery_sources_.clear();
     discovery_query_.clear();
     discovery_requested_.clear();
     discovery_missing_ = 0;
     discovery_truncated_ = false;
     ++discovery_revision_;
+}
+bool Model::reap_discovery()
+{
+    if (!discovery_job_)
+        return true;
+    if (!discovery_job_->done.load(std::memory_order_acquire))
+        return false;
+    platform::thread_join(discovery_job_->thread);
+    const auto job = std::move(discovery_job_);
+    if (!job->stop.load() && job->query == query_)
+    {
+        discovery_matches_ = std::move(job->matches);
+        discovery_query_ = job->query;
+        discovery_missing_ = job->missing;
+        discovery_truncated_ = job->truncated;
+        ++discovery_revision_;
+    }
+    return true;
 }
 
 void Model::poll_discovery()
@@ -202,30 +296,18 @@ void Model::poll_discovery()
     {
         discovery_requested_ = identity;
         discovery_query_.clear();
-        discovery_stop_.store(true, std::memory_order_release);
+        if (discovery_job_)
+            discovery_job_->stop.store(true);
         discovery_matches_.clear();
         discovery_missing_ = 0;
         discovery_truncated_ = false;
         discovery_due_ = platform::monotonic_us() + 150000;
         ++discovery_revision_;
     }
-    if (discovery_thread_ && discovery_done_.load(std::memory_order_acquire))
-    {
-        platform::thread_join(discovery_thread_);
-        discovery_thread_ = nullptr;
-        if (!discovery_stop_.load() && discovery_running_ == query_)
-        {
-            discovery_matches_ = std::move(discovery_pending_);
-            discovery_query_ = discovery_running_;
-            discovery_missing_ = discovery_pending_missing_;
-            discovery_truncated_ = discovery_pending_truncated_;
-            ++discovery_revision_;
-        }
-    }
-    if (discovery_thread_ || query_.empty() || discovery_query_ == query_ ||
+    if (!reap_discovery() || query_.empty() || discovery_query_ == query_ ||
         platform::monotonic_us() < discovery_due_)
         return;
-    discovery_sources_.clear();
+    auto job = std::make_unique<DiscoveryJob>();
     for (const auto &source : sources_)
     {
         if (source.id == selected_source_id_ || source.url.empty() || source.kind < 1 ||
@@ -256,30 +338,27 @@ void Model::poll_discovery()
             config.empty()
                 ? saved.fingerprint
                 : iptv::CustomSourceId(std::to_string(saved.fingerprint) + "\n" + config);
-        discovery_sources_.push_back(std::move(saved));
+        job->sources.push_back(std::move(saved));
     }
-    discovery_running_ = query_;
-    discovery_country_ = country_;
-    discovery_category_ = category_;
-    discovery_language_ = language_;
-    discovery_quality_ = quality_;
-    discovery_pending_.clear();
-    discovery_pending_missing_ = 0;
-    discovery_pending_truncated_ = false;
-    discovery_stop_.store(false, std::memory_order_release);
-    discovery_done_.store(false, std::memory_order_release);
-    discovery_thread_ = platform::thread_start(discover_saved, this, 512 * 1024, "ptv-search");
-    if (!discovery_thread_)
+    job->query = query_;
+    job->country = country_;
+    job->category = category_;
+    job->language = language_;
+    job->quality = quality_;
+    job->gate = &cache_gate_;
+    job->thread = platform::thread_start(DiscoveryJob::work, job.get(), 512 * 1024, "ptv-search");
+    if (job->thread)
+        discovery_job_ = std::move(job);
+    else
     {
         discovery_query_ = query_;
-        discovery_missing_ = static_cast<unsigned>(discovery_sources_.size());
+        discovery_missing_ = static_cast<unsigned>(job->sources.size());
         ++discovery_revision_;
     }
 }
 
-void *Model::discover_saved(void *argument)
+void Model::DiscoveryJob::run()
 {
-    auto &model = *static_cast<Model *>(argument);
     unsigned counts[4]{};
     const auto allowed = [](const DiscoverySource &source, const iptv::ChannelView &item)
     {
@@ -315,47 +394,54 @@ void *Model::discover_saved(void *argument)
                 renamed != source.names.end())
                 title = renamed->second;
         if (kind == SearchResult::Kind::channel &&
-            ((model.discovery_quality_ != kQualityAny &&
-              model.discovery_quality_ != quality_of(item)) ||
-             !matches_channel_filters(item, model.discovery_country_, model.discovery_category_,
-                                      model.discovery_language_)))
+            ((quality != kQualityAny && quality != quality_of(item)) ||
+             !matches_channel_filters(item, country, category, language)))
             return;
-        if (!allowed(source, item) || !contains_nocase(title, model.discovery_running_))
+        if (!allowed(source, item) || !contains_nocase(title, query))
             return;
         if (counts[static_cast<unsigned>(kind)]++ >= 250)
         {
-            model.discovery_pending_truncated_ = true;
+            truncated = true;
             return;
         }
-        model.discovery_pending_.push_back(
-            {{kind, std::string(item.id), std::move(title), std::move(detail), start,
-              source.fingerprint, source.id, source.name},
-             item.Copy()});
+        matches.push_back({{kind, std::string(item.id), std::move(title), std::move(detail), start,
+                            source.fingerprint, source.id, source.name},
+                           item.Copy()});
     };
-    for (const auto &source : model.discovery_sources_)
+    for (const auto &source : sources)
     {
-        if (model.discovery_stop_.load(std::memory_order_acquire))
+        if (stop.load(std::memory_order_acquire))
             break;
         iptv::Catalog catalog;
         iptv::StoreLimits limits;
         limits.allow_empty = true;
         limits.quick_check = false;
+        const iptv::StoreControl control{
+            [](void *self) { return static_cast<DiscoveryJob *>(self)->stop.load(); }, this};
+        limits.control = &control;
         iptv::StoreReport report;
+        const auto cancelled = [this] { return stop.load(); };
         const auto read = [&](const std::string &file)
         {
-            return iptv::LoadCatalog(file, &catalog, limits, &report) == iptv::StoreStatus::ok &&
+            const CacheTurn turn(gate, file, cancelled);
+            return turn &&
+                   iptv::LoadCatalog(file, &catalog, limits, &report) == iptv::StoreStatus::ok &&
                    report.catalog_version >= 5 && catalog.source_id == source.fingerprint;
         };
         const bool live_saved = read(source.cache);
         if (!live_saved)
         {
-            ++model.discovery_pending_missing_;
+            ++missing;
             catalog.Clear();
         }
         Guide guide;
-        guide.load(source.cache + ".guide.sqlite3", source.guide_fingerprint);
+        {
+            const auto file = source.cache + ".guide.sqlite3";
+            if (const CacheTurn turn(gate, file, cancelled); turn)
+                guide.load(file, source.guide_fingerprint, &control);
+        }
         (void)guide.set_time_shift(source.guide_shift);
-        for (std::size_t i = 0; i < catalog.size() && !model.discovery_stop_.load(); ++i)
+        for (std::size_t i = 0; i < catalog.size() && !stop.load(); ++i)
         {
             const auto item = catalog[i];
             if (item.media_kind != iptv::MediaKind::live)
@@ -364,7 +450,7 @@ void *Model::discover_saved(void *argument)
                 std::string(item.group_title));
             for (const auto &programme : guide.programmes(item.id))
             {
-                if (model.discovery_stop_.load())
+                if (stop.load())
                     break;
                 add(source, SearchResult::Kind::programme, item, programme.title,
                     std::string(item.name) + " / " + programme_time(programme.start, true),
@@ -378,12 +464,12 @@ void *Model::discover_saved(void *argument)
             library.configure_playlist(&catalog);
             for (const auto kind : {VodKind::movies, VodKind::series})
             {
-                if (model.discovery_stop_.load())
+                if (stop.load())
                     break;
                 library.select(kind);
                 for (const auto item : library.catalog())
                 {
-                    if (model.discovery_stop_.load())
+                    if (stop.load())
                         break;
                     add(source,
                         kind == VodKind::movies ? SearchResult::Kind::movie
@@ -395,18 +481,18 @@ void *Model::discover_saved(void *argument)
         else if (source.kind == 2)
         {
             catalog.Clear();
-            for (int kind = 0; kind < 2 && !model.discovery_stop_.load(); ++kind)
+            for (int kind = 0; kind < 2 && !stop.load(); ++kind)
             {
                 const auto file = source.cache + ".vod-" + std::to_string(kind) + "-" +
                                   std::to_string(iptv::CustomSourceId({})) + ".sqlite3";
                 if (!read(file))
                 {
-                    ++model.discovery_pending_missing_;
+                    ++missing;
                     continue;
                 }
                 for (const auto item : catalog)
                 {
-                    if (model.discovery_stop_.load())
+                    if (stop.load())
                         break;
                     add(source, kind == 0 ? SearchResult::Kind::movie : SearchResult::Kind::show,
                         item, std::string(item.name), std::string(item.group_title));
@@ -414,8 +500,7 @@ void *Model::discover_saved(void *argument)
             }
         }
     }
-    model.discovery_done_.store(true, std::memory_order_release);
-    return nullptr;
+    done.store(true, std::memory_order_release);
 }
 
 Model::DiscoverySource Model::discovery_policy(std::uint64_t source) const
@@ -492,7 +577,7 @@ bool Model::activate_search_result(const SearchResult &result)
                                 match.result.kind == result.kind && match.result.id == result.id &&
                                 match.result.programme_start == result.programme_start;
                      });
-    if (found == discovery_matches_.end() || !discovery_allowed(*found) || refreshing())
+    if (found == discovery_matches_.end() || !discovery_allowed(*found) || refresh_running())
         return false;
     const auto item = found->item; // Source selection closes search and releases its snapshots.
     use_saved_source(result.saved_source_id);

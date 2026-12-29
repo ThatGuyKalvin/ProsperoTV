@@ -8,6 +8,7 @@
 #include "host_platform.hpp"
 #include "iptv_store.h"
 #include <gtest/gtest.h>
+#include <sqlite3.h>
 #include <chrono>
 #include <algorithm>
 #include <ctime>
@@ -2615,6 +2616,36 @@ TEST_F(VodTest, MovieDetailsFetchLazilyAndRemainAvailableOfflineAfterRefresh)
     EXPECT_EQ(model.vod().details(id).genre, "Drama");
     EXPECT_EQ(model.vod().details(id).year, "2023");
     EXPECT_EQ(model.vod().details(id).poster, "https://image.invalid/poster.jpg");
+    model.close();
+}
+TEST_F(VodTest, DetailsALockKeptOffTheDiskAreSavedWithTheNext)
+{
+    std::string info;
+    ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, "get_vod_info", &info));
+    reply(info + "&vod_id=10", R"({"info":{"plot":"First"}})");
+    reply(info + "&vod_id=11", R"({"info":{"plot":"Second"}})");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.vod().select(ptv::VodKind::movies);
+    ASSERT_TRUE(settle(model));
+    const auto file = model.vod().cache_file(ptv::VodKind::movies);
+    sqlite3 *db = nullptr;
+    ASSERT_EQ(sqlite3_open(file.c_str(), &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr), SQLITE_OK);
+    model.vod().request_details(0);
+    ASSERT_TRUE(settle(model) || settle(model)); // the save waits for the lock, then gives up
+    sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    const auto &catalog = model.vod().catalog();
+    const std::string first(catalog[0].id), second(catalog[1].id);
+    EXPECT_TRUE(model.vod().details(first).complete);
+    EXPECT_EQ(ptv::load_vod_metadata(file, catalog).count(second), 0u);
+    EXPECT_FALSE(ptv::load_vod_metadata(file, catalog)[first].complete);
+    model.vod().request_details(1);
+    ASSERT_TRUE(settle(model));
+    auto saved = ptv::load_vod_metadata(file, catalog);
+    EXPECT_EQ(saved[first].plot, "First");
+    EXPECT_EQ(saved[second].plot, "Second");
     model.close();
 }
 TEST_F(VodTest, DetailsAskedWhileTheListUpdatesArriveInsteadOfBeingDropped)

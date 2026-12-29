@@ -224,7 +224,8 @@ void Model::poll_home_playback()
     if (home_clock() >= home_deadline_)
         home_series_.stop();
     else
-        home_series_.poll(!refreshing() && !guide_thread_ && !vod_.busy() && !search_busy());
+        home_series_.poll(network_free(&home_series_) && lists_idle(&home_series_),
+                          network_free(&home_series_));
     notify_home_download();
     if (home_series_.busy() || home_series_.requested())
         return;

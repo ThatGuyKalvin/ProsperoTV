@@ -279,7 +279,22 @@ bool Guide::matches_now(std::string_view id, std::string_view query, std::int64_
     return p && contains_nocase(p->title, query);
 }
 
-bool Guide::save(const std::string &path) const
+namespace
+{
+bool cancelled(const iptv::StoreControl *control)
+{
+    return control && control->cancelled && control->cancelled(control->context);
+}
+void watch(sqlite3 *db, const iptv::StoreControl *control)
+{
+    if (control)
+        sqlite3_progress_handler(
+            db, 1000, [](void *context)
+            { return cancelled(static_cast<const iptv::StoreControl *>(context)) ? 1 : 0; },
+            const_cast<iptv::StoreControl *>(control));
+}
+} // namespace
+bool Guide::save(const std::string &path, const iptv::StoreControl *control) const
 {
     sqlite3 *db = nullptr;
     if (sqlite3_open(path.c_str(), &db) != SQLITE_OK)
@@ -288,6 +303,7 @@ bool Guide::save(const std::string &path) const
         return false;
     }
     sqlite3_busy_timeout(db, 1000);
+    watch(db, control);
     bool ok = sqlite3_exec(db,
                            "BEGIN IMMEDIATE;CREATE TABLE IF NOT EXISTS info(source INTEGER,saved "
                            "INTEGER,truncated INTEGER);"
@@ -330,13 +346,16 @@ bool Guide::save(const std::string &path) const
         }
     }
     if (ok)
-        ok = sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK;
+        ok = !cancelled(control) &&
+             sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK;
+    sqlite3_progress_handler(db, 0, nullptr, nullptr);
     if (!ok)
         sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
     sqlite3_close(db);
     return ok;
 }
-bool Guide::load(const std::string &path, std::uint64_t expected_source)
+bool Guide::load(const std::string &path, std::uint64_t expected_source,
+                 const iptv::StoreControl *control)
 {
     sqlite3 *db = nullptr;
     if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
@@ -345,6 +364,7 @@ bool Guide::load(const std::string &path, std::uint64_t expected_source)
         return false;
     }
     sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 16384);
+    watch(db, control);
     Guide read;
     bool ok = false;
     {
@@ -385,6 +405,34 @@ bool Guide::load(const std::string &path, std::uint64_t expected_source)
     return ok;
 }
 
+GuideChannels::GuideChannels(const iptv::Catalog &catalog) : source_id(catalog.source_id)
+{
+    for (const auto channel : catalog)
+    {
+        if (channel.media_kind != iptv::MediaKind::live)
+            continue;
+        std::array<std::uint32_t, 4> ends{};
+        std::size_t field = 0;
+        for (const auto text : {channel.id, channel.tvg_id, channel.tvg_name, channel.name})
+        {
+            text_ += text;
+            ends[field++] = static_cast<std::uint32_t>(text_.size());
+        }
+        ends_.push_back(ends);
+    }
+}
+GuideChannels::Channel GuideChannels::operator[](std::size_t index) const
+{
+    std::uint32_t start = index ? ends_[index - 1][3] : 0;
+    std::array<std::string_view, 4> fields;
+    for (std::size_t i = 0; i < fields.size(); ++i)
+    {
+        fields[i] = std::string_view(text_).substr(start, ends_[index][i] - start);
+        start = ends_[index][i];
+    }
+    return {fields[0], fields[1], fields[2], fields[3]};
+}
+
 struct XmltvReader::State
 {
     XML_Parser parser = nullptr;
@@ -399,15 +447,14 @@ struct XmltvReader::State
     unsigned depth = 0;
     bool checked = false, compressed = false, zip_end = false, invalid = false, root = false;
 
-    State(const iptv::Catalog &catalog, std::int64_t now, Guide &target,
+    State(const GuideChannels &channels, std::int64_t now, Guide &target,
           const std::map<std::string, std::string> &mapping)
         : guide(target), clock(now)
     {
-        guide.source_id = catalog.source_id;
-        for (const auto channel : catalog)
+        guide.source_id = channels.source_id;
+        for (std::size_t i = 0; i < channels.size(); ++i)
         {
-            if (channel.media_kind != iptv::MediaKind::live)
-                continue;
+            const auto channel = channels[i];
             const auto match = mapping.find(std::string(channel.id));
             if (match != mapping.end())
             {
@@ -628,7 +675,12 @@ struct XmltvReader::State
 
 XmltvReader::XmltvReader(const iptv::Catalog &catalog, std::int64_t now, Guide &guide,
                          const std::map<std::string, std::string> &mapping)
-    : state_(new State(catalog, now, guide, mapping))
+    : XmltvReader(GuideChannels(catalog), now, guide, mapping)
+{
+}
+XmltvReader::XmltvReader(const GuideChannels &channels, std::int64_t now, Guide &guide,
+                         const std::map<std::string, std::string> &mapping)
+    : state_(new State(channels, now, guide, mapping))
 {
 }
 XmltvReader::~XmltvReader() = default;

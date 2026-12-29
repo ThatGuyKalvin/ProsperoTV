@@ -16,6 +16,7 @@
 #include "iptv_ime.h"
 
 #include <algorithm>
+#include <dirent.h>
 #include <cstdio>
 
 namespace ptv
@@ -405,13 +406,12 @@ const SavedSource *Model::saved_source(std::int64_t id) const
 
 void Model::select_source_record(const SavedSource &source)
 {
+    drop_queued_refresh();
     stop_probe();
     cancel_source_check("Check stopped for source change");
     clear_home_playback();
-    set_vod_overview(false);
-    end_search();
+    stop_search_lists();
     vod_refetch_.clear();
-    vod_refetching_ = -1;
     const bool changed = selected_source_id_ != source.id;
     selected_source_id_ = source.id;
     active_source_ = static_cast<iptv::SourceKind>(source.kind);
@@ -627,7 +627,7 @@ void Model::warn_account_expiry()
 
 void Model::use_saved_source(std::int64_t id)
 {
-    if (refreshing())
+    if (refresh_running())
     {
         notify(Level::warning, tr("An update is running"),
                tr("Wait for it to finish, then choose a source."));
@@ -678,7 +678,13 @@ void Model::add_source(iptv::SourceKind kind)
 {
     if (!require_parent() || iptv_ime_busy())
         return;
-    if (kind == iptv::SourceKind::BuiltIn || refreshing() || !keyboard_ready_)
+    if (refreshing())
+    {
+        notify(Level::warning, tr("An update is running"),
+               tr("Wait for it to finish, then edit the source."));
+        return;
+    }
+    if (kind == iptv::SourceKind::BuiltIn || !keyboard_ready_)
         return;
     if (kind == iptv::SourceKind::Custom)
         iptv_ime_request_prompt("", tr("Playlist address"), "http(s)://host/playlist.m3u",
@@ -702,8 +708,13 @@ void Model::edit_saved_source(std::int64_t id)
     if (!require_parent() || iptv_ime_busy())
         return;
     const auto *source = saved_source(id);
-    if (source == nullptr || source->kind == 0 || source->kind > 5 || refreshing() ||
-        !keyboard_ready_)
+    if (source != nullptr && refreshing())
+    {
+        notify(Level::warning, tr("An update is running"),
+               tr("Wait for it to finish, then edit the source."));
+        return;
+    }
+    if (source == nullptr || source->kind == 0 || source->kind > 5 || !keyboard_ready_)
         return;
     const auto copy = *source;
     if (copy.kind == 1)
@@ -874,11 +885,36 @@ void Model::on_portal_mac(const char *text, void *self)
     model.portal_form_ = {};
 }
 
+// All that was saved for one added source: its channel list, and every file named after that one.
+void Model::remove_cache_files(const std::string &cache) const
+{
+    std::vector<std::string> files;
+    for (const char *suffix : {"", "-journal", "-wal", "-shm", ".bak", ".bak-journal", ".new"})
+        files.push_back(cache + suffix);
+    const auto slash = cache.find_last_of('/');
+    const auto folder = cache.substr(0, slash), prefix = cache.substr(slash + 1) + ".";
+    if (DIR *entries = opendir(folder.c_str()))
+    {
+        while (const auto *entry = readdir(entries))
+            if (std::string_view(entry->d_name).starts_with(prefix))
+                files.push_back(folder + "/" + entry->d_name);
+        closedir(entries);
+    }
+    else // no listing: the names known without one, so all but single shows' episodes
+        for (const auto &list :
+             {vod_cache_file(cache, VodKind::movies), vod_cache_file(cache, VodKind::series),
+              cache + ".guide.sqlite3", cache + ".checks.sqlite3"})
+            for (const char *suffix : {"", "-journal", ".bak", ".bak-journal", ".new"})
+                files.push_back(list + suffix);
+    for (const auto &file : files)
+        (void)std::remove(file.c_str());
+}
+
 bool Model::remove_source(std::int64_t id)
 {
     if (!require_parent())
         return false;
-    if (refreshing())
+    if (refresh_running())
     {
         notify(Level::warning, tr("An update is running"),
                tr("Wait for it to finish, then choose a source."));
@@ -887,6 +923,23 @@ bool Model::remove_source(std::int64_t id)
     const auto *source = saved_source(id);
     if (source == nullptr || id <= 1 || source->kind == 0 || source->url.empty())
         return false;
+    // Waits for the files alone: a download let go before its save never touches them, and a
+    // save past stopping is ended, or it would bring them back.
+    if (id == selected_source_id_)
+    {
+        drop_queued_refresh();
+        release_workers();
+    }
+    else
+        stop_discovery();
+    const auto files = id > 3    ? source_cache_path(id)
+                       : id == 2 ? cache_dir_ + "/prosperotv-custom-catalog.sqlite3"
+                                 : cache_dir_ + "/prosperotv-xtream-catalog.sqlite3";
+    {
+        const diag::Section timed("frame: wait for a removed source's files");
+        interrupt_files(files);
+        cache_gate_.wait_until_free(files);
+    }
     if (id >= 2 && id <= 4)
     {
         auto empty = original_source(id);
@@ -903,10 +956,9 @@ bool Model::remove_source(std::int64_t id)
     {
         if (!library_.remove_source(id))
             return false;
-        // The catalog cache of an added source; a missing file is fine.
-        const auto cache = source_cache_path(id);
-        for (const char *suffix : {"", "-journal", "-wal", "-shm"})
-            (void)std::remove((cache + suffix).c_str());
+        remove_cache_files(files); // an original slot's stay, as the slot does
+        std::erase_if(interrupted_saves_,
+                      [&](const auto &list) { return list.first.starts_with(files); });
     }
     reload_sources();
     if (selected_source_id_ == id)

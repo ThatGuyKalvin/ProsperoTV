@@ -98,9 +98,9 @@ void network_shutdown()
     iptv::http::NetworkShutdown();
 }
 
-void network_cancel()
+void network_cancel(const void *owner)
 {
-    iptv::http::CancelActivePlaylistRequest();
+    iptv::http::CancelActivePlaylistRequest(owner);
 }
 
 iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacity,

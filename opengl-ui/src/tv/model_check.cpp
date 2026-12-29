@@ -160,7 +160,7 @@ void Model::poll_source_check()
             return;
         }
     }
-    if (source_check_.busy() || platform::monotonic_us() < check_next_)
+    if (source_check_.busy() || releasing() || platform::monotonic_us() < check_next_)
         return;
     while (check_cursor_ < check_order_.size())
     {

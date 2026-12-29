@@ -36,10 +36,11 @@ std::size_t heap_live_bytes();
 bool calendar_time(std::uint64_t seconds, bool local, std::tm &result);
 
 // The network, as the catalog worker uses it. Always called from that thread,
-// except network_cancel(), which interrupts it from the frame loop.
+// except network_cancel(), which the frame loop calls: it ends the requests whose control names
+// this owner, and no other.
 iptv::http::Status network_init();
 void network_shutdown();
-void network_cancel();
+void network_cancel(const void *owner);
 iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacity,
                               std::size_t max_bytes, const iptv::http::RequestControl *control,
                               const iptv::http::RequestHeaders *headers = nullptr);

@@ -805,7 +805,14 @@ int g_ssl_context = -1;
 int g_http_context = -1;
 int g_http_template = -1;
 std::atomic_flag g_active_request_guard = ATOMIC_FLAG_INIT;
-int g_active_playlist_request = -1;
+// The requests an owner may have aborted; one without an owner (the player's, a recording's) is
+// not listed. The guard is held for short calls only, never while a request is deleted.
+struct ActiveRequest
+{
+    int request = -1;
+    const void *owner = nullptr;
+};
+ActiveRequest g_active_requests[8];
 
 void LockActiveRequest()
 {
@@ -819,10 +826,17 @@ void UnlockActiveRequest()
     g_active_request_guard.clear(std::memory_order_release);
 }
 
-void TrackPlaylistRequest(int request)
+void TrackPlaylistRequest(int request, const void *owner)
 {
+    if (!owner)
+        return;
     LockActiveRequest();
-    g_active_playlist_request = request;
+    for (auto &active : g_active_requests)
+        if (active.request < 0)
+        {
+            active = {request, owner};
+            break;
+        }
     UnlockActiveRequest();
 }
 
@@ -831,10 +845,12 @@ void CloseRequest(int connection, int request)
     if (request >= 0)
     {
         LockActiveRequest();
-        if (g_active_playlist_request == request)
-            g_active_playlist_request = -1;
-        sceHttpDeleteRequest(request);
+        for (auto &active : g_active_requests)
+            if (active.request == request)
+                active = {};
         UnlockActiveRequest();
+        // Outside the lock: it may wait for a name lookup, and an abort no longer finds it.
+        sceHttpDeleteRequest(request);
     }
     if (connection >= 0)
         sceHttpDeleteConnection(connection);
@@ -1079,7 +1095,7 @@ FetchResult OpenListRequest(RedirectHistory *history, const RequestHeaders *head
             CloseRequest(*connection, -1);
             return Failure(Status::request_failed, error);
         }
-        TrackPlaylistRequest(*request);
+        TrackPlaylistRequest(*request, control ? control->owner : nullptr);
         if (control && control->cancelled && control->cancelled(control->context))
         {
             CloseRequest(*connection, *request);
@@ -1175,12 +1191,14 @@ void NetworkShutdown()
     g_net_pool = -1;
 }
 
-void CancelActivePlaylistRequest()
+void CancelActivePlaylistRequest(const void *owner)
 {
+    if (!owner)
+        return;
     LockActiveRequest();
-    const int request = g_active_playlist_request;
-    if (request >= 0)
-        (void)sceHttpAbortRequest(request);
+    for (const auto &active : g_active_requests)
+        if (active.request >= 0 && active.owner == owner)
+            (void)sceHttpAbortRequest(active.request);
     UnlockActiveRequest();
 }
 
@@ -1495,7 +1513,7 @@ void NetworkShutdown()
 {
 }
 
-void CancelActivePlaylistRequest()
+void CancelActivePlaylistRequest(const void *)
 {
 }
 

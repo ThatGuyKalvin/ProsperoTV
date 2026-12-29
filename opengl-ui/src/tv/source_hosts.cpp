@@ -545,7 +545,8 @@ iptv::http::FetchResult walk(HostRoutes *routes, std::int64_t row, const std::st
     }
     const auto endpoint = endpoint_of(url);
     Deadline deadline{control, platform::monotonic_us() + kWalkMicros};
-    const iptv::http::RequestControl limited{&Deadline::cancelled, &deadline};
+    const iptv::http::RequestControl limited{&Deadline::cancelled, &deadline,
+                                             control ? control->owner : nullptr};
     struct Failed
     {
         std::string host, error;

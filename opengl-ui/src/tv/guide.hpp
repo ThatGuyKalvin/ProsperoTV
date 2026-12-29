@@ -4,11 +4,14 @@
 #pragma once
 
 #include "iptv_catalog.h"
+#include "iptv_store.h"
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <map>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -41,8 +44,9 @@ class Guide
     const Programme *now(std::string_view channel_id, std::int64_t time) const;
     const Programme *next(std::string_view channel_id, std::int64_t time) const;
     bool matches_now(std::string_view channel_id, std::string_view query, std::int64_t time) const;
-    bool save(const std::string &path) const;
-    bool load(const std::string &path, std::uint64_t expected_source);
+    bool save(const std::string &path, const iptv::StoreControl *control = nullptr) const;
+    bool load(const std::string &path, std::uint64_t expected_source,
+              const iptv::StoreControl *control = nullptr);
 
   private:
     int time_shift_minutes_ = 0; // Cache files always retain the original UTC times.
@@ -50,9 +54,32 @@ class Guide
 
 // Feed arbitrary network chunks (XML or gzip). Only channels in this catalog
 // and programmes within 14 days of now are retained. No external entities.
+// The live channels' names and guide ids: all a guide download needs of a catalog.
+class GuideChannels
+{
+  public:
+    struct Channel
+    {
+        std::string_view id, tvg_id, tvg_name, name;
+    };
+    GuideChannels() = default;
+    explicit GuideChannels(const iptv::Catalog &catalog);
+    std::size_t size() const
+    {
+        return ends_.size();
+    }
+    Channel operator[](std::size_t index) const;
+    std::uint64_t source_id = 0;
+
+  private:
+    std::string text_; // in one piece: quick to copy, whatever the length of the list
+    std::vector<std::array<std::uint32_t, 4>> ends_;
+};
 class XmltvReader
 {
   public:
+    XmltvReader(const GuideChannels &channels, std::int64_t now, Guide &guide,
+                const std::map<std::string, std::string> &mapping = {});
     XmltvReader(const iptv::Catalog &catalog, std::int64_t now, Guide &guide,
                 const std::map<std::string, std::string> &mapping = {});
     ~XmltvReader();

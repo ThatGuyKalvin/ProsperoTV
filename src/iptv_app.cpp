@@ -590,7 +590,7 @@ void IptvApp::Shutdown()
     }
     while (refresh_thread_ && !refresh_complete_.load(std::memory_order_acquire))
     {
-        iptv::http::CancelActivePlaylistRequest();
+        iptv::http::CancelActivePlaylistRequest(this);
         SDL_Delay(10);
     }
     while (refresh_thread_ && !JoinRefreshThread())
@@ -1571,7 +1571,7 @@ void *IptvApp::RefreshThreadEntry(void *argument)
                 const auto *current = static_cast<const IptvApp *>(context);
                 return current->shutdown_requested_.load(std::memory_order_acquire);
             },
-            app};
+            app, app};
         if (app->refresh_source_ == SourceSelection::Xtream)
         {
             iptv::http::ListBuffer response = iptv::http::AllocateListBuffer();
