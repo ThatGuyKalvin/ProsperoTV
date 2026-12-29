@@ -87,7 +87,7 @@ strict='-Wall -Wextra -Wpedantic -Werror'
         libraries+=" $ffmpeg_root/lib/lib$name.a"
     done
     echo "build $build/player_tests: link ${objects[*]}"
-    echo "  libraries = $libraries $curl_root/root/lib/libcurl.a -lssl -lcrypto -lm"
+    echo "  libraries = $libraries $curl_root/root/lib/libcurl.a -lssl -lcrypto -lz -lm"
     echo "default $build/player_tests"
 } > "$build/build.ninja"
 if ! ninja -j "${BUILD_JOBS:-4}" -f "$build/build.ninja" > "$build/build.log" 2>&1; then

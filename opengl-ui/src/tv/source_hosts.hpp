@@ -48,6 +48,13 @@ inline bool probe_held(bool downloads, bool recording, bool streaming)
 {
     return downloads || recording || streaming;
 }
+// Which requests ask for gzip: a refresh's sign-in finds out; the big lists ask once it showed.
+enum class AskGzip
+{
+    never,
+    sign_in,
+    if_shown
+};
 // The most one request spends walking addresses.
 inline constexpr std::uint64_t kWalkMicros = 45u * 1000u * 1000u;
 
@@ -102,6 +109,16 @@ class HostRoutes
     // Queues a probe of every enabled address of the row, or of the one named.
     bool check(std::int64_t row, std::string_view url = {});
     CheckProgress check_progress(std::int64_t row) const;
+    // Per server origin (iptv::http::CanonicalOrigin), for the session: a sign-in answered in
+    // gzip that parsed, or gzip that failed where plain did not (never asked again).
+    enum class GzipState
+    {
+        unknown,
+        shown,
+        refused
+    };
+    GzipState gzip_state(std::string_view origin) const;
+    void note_gzip(std::string_view origin, bool works);
 
   private:
     struct Entry
@@ -124,6 +141,7 @@ class HostRoutes
     void fail(Row &row, Entry &entry, std::uint64_t now, std::string error);
     mutable std::mutex mutex_;
     std::map<std::int64_t, Row> rows_;
+    std::map<std::string, bool, std::less<>> gzip_;
 };
 
 // One request over a source's addresses in turn; row 0 or a URL on none goes straight through.
@@ -131,13 +149,13 @@ iptv::http::FetchResult fetch_via_hosts(HostRoutes *routes, std::int64_t row,
                                         const std::string &url, char *buffer, std::size_t capacity,
                                         std::size_t max_bytes,
                                         const iptv::http::RequestControl *control,
-                                        const iptv::http::RequestHeaders *headers);
-iptv::http::FetchResult fetch_list_via_hosts(HostRoutes *routes, std::int64_t row,
-                                             const std::string &url,
-                                             const iptv::http::ListSink &sink,
-                                             std::size_t max_bytes,
-                                             const iptv::http::RequestControl *control,
-                                             const iptv::http::RequestHeaders *headers);
+                                        const iptv::http::RequestHeaders *headers,
+                                        AskGzip gzip = AskGzip::never);
+iptv::http::FetchResult
+fetch_list_via_hosts(HostRoutes *routes, std::int64_t row, const std::string &url,
+                     const iptv::http::ListSink &sink, std::size_t max_bytes,
+                     const iptv::http::RequestControl *control,
+                     const iptv::http::RequestHeaders *headers, AskGzip gzip = AskGzip::never);
 
 // Candidates: a CDN first, the panel URL on each address, alternates on the active; at most 6.
 struct Candidates

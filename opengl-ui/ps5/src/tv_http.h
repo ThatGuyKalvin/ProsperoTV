@@ -41,6 +41,10 @@ extern "C"
     int tv_http_delete_request(int request_id);
     /* A header of the same name is replaced. */
     int tv_http_add_header(int request_id, const char *name, const char *value, int mode);
+    /* Sets CURLOPT_ACCEPT_ENCODING, which also decodes the body (NULL: neither). The decoded
+     * body ends with -(10000 + CURLE_FILESIZE_EXCEEDED) once past decoded_limit (0: no limit),
+     * and one that cannot be decoded with -(10000 + CURLE_BAD_CONTENT_ENCODING). */
+    int tv_http_set_accept_encoding(int request_id, const char *list, uint64_t decoded_limit);
 
     /* On a template or a request. Times are in microseconds. */
     int tv_http_set_redirect(int id, int enabled);
