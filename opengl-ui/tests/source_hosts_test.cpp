@@ -672,19 +672,29 @@ TEST_F(SourceHostsTest, TheProbeWaitsForRecordingsPreviewsAndOtherDownloads)
     ASSERT_TRUE(settle(model));
     host::set_network(true, "", 60000);
     host::set_unix_time(start + 200);
-    for (int i = 0; i < 50 && !model.probe_busy(); ++i)
-        model.poll();
-    ASSERT_TRUE(model.probe_busy());
+    // Polls until `done` holds, for a few seconds at most: the probe thread runs on its own.
+    const auto poll_until = [&](const auto &done)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (model.poll(); !done(); model.poll())
+        {
+            if (std::chrono::steady_clock::now() > deadline)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    };
+    ASSERT_TRUE(poll_until([&] { return model.probe_busy(); }));
     // A preview, multiview or share stops it at once and holds it back.
     model.block_source_check(true);
     EXPECT_FALSE(model.probe_busy());
+    // Still held back once the cancelled thread has ended and nothing else is in the way.
+    ASSERT_TRUE(poll_until([&] { return !model.releasing(); }));
     for (int i = 0; i < 50; ++i)
         model.poll();
     EXPECT_FALSE(model.probe_busy());
     model.block_source_check(false);
-    for (int i = 0; i < 50 && !model.probe_busy(); ++i)
-        model.poll();
-    EXPECT_TRUE(model.probe_busy());
+    EXPECT_TRUE(poll_until([&] { return model.probe_busy(); }));
     model.close();
     EXPECT_EQ(model.source_hosts(3)[0].failures, 1u);
 }
