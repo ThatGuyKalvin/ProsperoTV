@@ -19,5 +19,6 @@
 - [ ] I agree to license it under this repository's licence.
 - [ ] It contains no playlists, provider data, credentials or stream links.
 - [ ] It does not change the version number; releases are cut by the maintainer.
+- [ ] UI changes follow `docs/UX_REVIEW_CHECKLIST.md`.
 
 See [CONTRIBUTING.md](../blob/main/CONTRIBUTING.md) for the build and style rules.

@@ -104,6 +104,8 @@ ps5/                  the console entry point, runtime pieces, and the build-tre
 tools/                the builds, the font bake, the sample playlist
 ```
 
+Screens, words and messages follow the [UX guidelines](../docs/UX_GUIDELINES.md).
+
 ## How the console build is put together
 
 `ps5/assemble.sh` writes a build tree outside both repositories:
