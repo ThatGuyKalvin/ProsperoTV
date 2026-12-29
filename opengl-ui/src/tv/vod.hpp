@@ -8,6 +8,7 @@
 #include "iptv_xtream.h"
 #include "tv/library.hpp"
 #include "tv/source_hosts.hpp"
+#include "tv/status_codes.hpp"
 #include "tv/workers.hpp"
 #include <atomic>
 #include <string>
@@ -246,7 +247,8 @@ class VodLibrary
         return catalog_;
     }
     // What to say now. Progress is in the text alone: it never changes revision().
-    std::string status() const;
+    StatusLine<VodStatus> status_line() const;
+    std::string status() const; // status_text.cpp
     void set_wait(VodWait wait)
     {
         wait_ = wait;
@@ -343,7 +345,8 @@ class VodLibrary
     std::uint64_t fingerprint_ = 0;
     std::int64_t source_row_ = 0;
     const iptv::Catalog *playlist_ = nullptr;
-    std::string cache_, series_, key_, status_, user_agent_, referrer_, extra_headers_;
+    std::string cache_, series_, key_, user_agent_, referrer_, extra_headers_;
+    StatusLine<VodStatus> status_;
     RefreshSchedule schedule_ = RefreshSchedule::daily;
     VodKind kind_ = VodKind::movies;
     VodWait wait_ = VodWait::download;

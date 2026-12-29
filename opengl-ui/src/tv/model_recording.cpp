@@ -2,7 +2,6 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/model.hpp"
-#include "tv/i18n.hpp"
 #include "tv/usb_playlist.hpp"
 #include "tv/platform.hpp"
 #include "tv/backup.hpp"
@@ -18,8 +17,7 @@ bool Model::schedule_programme(unsigned index, const Programme &p, bool record)
     if (!parental_.valid() || parental_.kids_only() ||
         (parental_.enabled() && !parental_.unlocked()))
     {
-        announce(Level::warning, tr("Unlock parental controls before scheduling programmes"), "",
-                 5);
+        announce(Level::warning, NoticeCode::schedule_locked, {}, 5);
         return false;
     }
     const auto now = static_cast<std::int64_t>(platform::unix_time());
@@ -48,20 +46,18 @@ bool Model::schedule_programme(unsigned index, const Programme &p, bool record)
         }();
         if (drives.empty())
         {
-            announce(Level::error, tr("Connect a writable USB drive"),
-                     tr("Recording uses /mnt/usb0 through /mnt/usb7"), 5);
+            announce(Level::error, NoticeCode::no_usb_drive, {}, 5);
             return false;
         }
         job.drive = drives.front();
     }
     if (!programme_jobs_.save(job))
     {
-        announce(Level::error, tr("Schedule could not be saved"),
-                 tr("Recordings cannot overlap. Keep at most 128 programme jobs."), 5);
+        announce(Level::error, NoticeCode::schedule_not_saved, {}, 5);
         return false;
     }
-    announce(Level::ready, tr(record ? "Recording scheduled" : "Reminder set"),
-             tr("Keep ProsperoTV running; the console cannot wake for a programme."), 5);
+    announce(Level::ready, record ? NoticeCode::recording_scheduled : NoticeCode::reminder_set, {},
+             5);
     next_job_check_ = 0;
     poll_programme_jobs();
     return true;
@@ -72,11 +68,11 @@ void Model::cancel_programme_job(std::int64_t id)
     {
         recorder_.cancel();
         programme_jobs_.finish(id, 4, "Stopping recording");
-        announce(Level::ready, tr("Stopping recording"), "", 3);
+        announce(Level::ready, NoticeCode::recording_stopping, {}, 3);
         return;
     }
     if (programme_jobs_.remove(id))
-        announce(Level::ready, tr("Programme job removed"), "", 3);
+        announce(Level::ready, NoticeCode::programme_job_removed, {}, 3);
 }
 void Model::toggle_recording(std::string_view channel)
 {
@@ -104,15 +100,15 @@ void Model::poll_programme_jobs()
     if (now < next_job_check_)
         return;
     next_job_check_ = now + 1;
-    const auto notice = [&](bool ok, const std::string &title, const std::string &body)
+    const auto notice = [&](bool ok, NoticeCode code, std::vector<std::string> args = {})
     {
-        programme_notice_ = title + ": " + body;
-        announce(ok ? Level::ready : Level::error, title, body, 8);
+        programme_notice_ = Notice{ok ? Level::ready : Level::error, code, args, {}, {}, 8};
+        announce(programme_notice_->level, code, std::move(args), 8);
     };
     if (!parental_.valid() || parental_.kids_only() ||
         (parental_.enabled() && !parental_.unlocked()))
     {
-        programme_notice_.clear();
+        programme_notice_.reset();
         if (recorder_.active())
             recorder_.cancel();
     }
@@ -126,7 +122,7 @@ void Model::poll_programme_jobs()
         const bool ok = recorder_.succeeded();
         programme_jobs_.finish(recording_job_, ok ? 2 : 3, message);
         recording_job_ = 0;
-        notice(ok, tr(ok ? "Recording saved" : "Recording failed"), tr(message.c_str()));
+        notice(ok, ok ? NoticeCode::recording_saved : NoticeCode::recording_failed, {message});
     }
     for (const auto &job : programme_jobs_.list())
     {
@@ -153,13 +149,13 @@ void Model::poll_programme_jobs()
         if (!job.recording)
         {
             if (programme_jobs_.finish(job.id, 2, "Reminder shown"))
-                notice(true, tr("Programme starting"), job.title);
+                notice(true, NoticeCode::programme_starting, {job.title});
             continue;
         }
         if (recorder_.active())
         {
             programme_jobs_.finish(job.id, 3, "Another recording is running");
-            notice(false, tr("Recording conflict"), job.title);
+            notice(false, NoticeCode::recording_conflict, {job.title});
             continue;
         }
         iptv::Catalog cache;
@@ -200,7 +196,7 @@ void Model::poll_programme_jobs()
         if (std::find(drives.begin(), drives.end(), job.drive) == drives.end())
         {
             programme_jobs_.finish(job.id, 3, "The selected USB drive is unavailable");
-            notice(false, tr("Recording failed"), tr("Connect the selected USB drive"));
+            notice(false, NoticeCode::recording_drive_missing);
             continue;
         }
         const auto channel = (*channels)[index];
@@ -235,7 +231,7 @@ void Model::poll_programme_jobs()
             input.portal_mac = source->mac;
             input.portal_command = channel.portal_command;
         }
-        cancel_source_check("Check stopped for recording");
+        cancel_source_check(ModelStatus::check_stopped_recording);
         stop_probe();
         if (releasing())
         {
@@ -247,12 +243,12 @@ void Model::poll_programme_jobs()
         if (recorder_.start(std::move(input), job.drive, job.end, now, job.id))
         {
             recording_job_ = job.id;
-            notice(true, tr("Recording started"), job.title);
+            notice(true, NoticeCode::recording_started, {job.title});
         }
         else
         {
             programme_jobs_.finish(job.id, 3, "Recording could not start");
-            notice(false, tr("Recording failed"), job.title);
+            notice(false, NoticeCode::recording_not_started, {job.title});
         }
     }
 }

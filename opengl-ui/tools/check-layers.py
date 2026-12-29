@@ -42,7 +42,7 @@ class Config:
         self.edges = set()       # (from layer, to layer)
         self.allows = {}         # (file, target) -> (count, line number)
         self.cycles = {}         # frozenset of modules -> line number
-        self.forbidden = collections.defaultdict(list)  # layer -> symbols
+        self.forbidden = collections.defaultdict(list)  # layer or module -> symbols
 
 
 def parse_config(path):
@@ -77,8 +77,8 @@ def parse_config(path):
                     raise ConfigError(f"{where}: cycle-allowed {' '.join(sorted(members))} is listed twice")
                 config.cycles[members] = number
             elif head == "forbid" and len(words) > 2:
-                for layer in words[2:]:
-                    config.forbidden[layer].append(words[1])
+                for name in words[2:]:
+                    config.forbidden[name].append(words[1])
             elif len(words) > 2 and words[1] == "->":
                 for target in words[2:]:
                     config.edges.add((words[0], target))
@@ -89,10 +89,13 @@ def parse_config(path):
             else:
                 raise ConfigError(f"{where}: cannot read '{line}'")
     known = set(config.layers)
-    used = [layer for _, layer in config.modules] + [l for edge in config.edges for l in edge] + list(config.forbidden)
+    used = [layer for _, layer in config.modules] + [l for edge in config.edges for l in edge]
     for layer in used:
         if layer not in known:
             raise ConfigError(f"{path}: layer '{layer}' is not in the layers line")
+    for target in config.forbidden:
+        if target not in known and not any(fnmatch.fnmatchcase(target, p) for p, _ in config.modules):
+            raise ConfigError(f"{path}: forbid names '{target}', which is neither a layer nor a listed module")
     return config
 
 
@@ -222,6 +225,10 @@ def check(root, config_path):
             errors.append(f"{display}: module '{module}' has no layer; add '{module} <layer>' to layers.txt")
         layers[display] = layer
 
+    present = {module_of(display) for display in tree.names.values()}
+    for target in sorted(set(config.forbidden) - set(config.layers) - present):
+        errors.append(f"{config_path}: forbid names module '{target}', which has no files")
+
     # Includes and symbols that need an allowance, with where they are.
     needed = collections.defaultdict(list)
     for display, includes in sorted(tree.includes.items()):
@@ -230,7 +237,8 @@ def check(root, config_path):
             if a and b and a != b and (a, b) not in config.edges:
                 needed[(display, target)].append(f"{display}:{number} ({a} -> {b})")
     for display, layer in sorted(layers.items()):
-        symbols = config.forbidden.get(layer)
+        module = module_of(display)
+        symbols = list(dict.fromkeys(config.forbidden.get(layer, []) + config.forbidden.get(module, [])))
         if not symbols:
             continue
         text = NOISE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), tree.text(display))
@@ -239,7 +247,8 @@ def check(root, config_path):
             pattern = (r"\b" if re.match(r"\w", symbol) else "") + body
             for match in re.finditer(pattern, text):
                 number = text.count("\n", 0, match.start()) + 1
-                needed[(display, symbol)].append(f"{display}:{number} ('{symbol}' in {layer})")
+                name = layer if symbol in config.forbidden.get(layer, []) else module
+                needed[(display, symbol)].append(f"{display}:{number} ('{symbol}' in {name})")
 
     for key in sorted(set(needed) | set(config.allows)):
         found = len(needed.get(key, []))

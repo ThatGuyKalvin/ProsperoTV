@@ -193,7 +193,7 @@ void Model::notify_home_download()
     if (home_notified_ || !home_waiting_ || !home_series_.requested())
         return;
     home_notified_ = true;
-    notify(Level::busy, tr("Loading episodes before playback"), tr("Press Circle to cancel."));
+    notify(Level::busy, NoticeCode::home_loading_episodes);
 }
 void Model::clear_home_playback()
 {
@@ -232,13 +232,11 @@ void Model::poll_home_playback()
     if (!home_vod_allowed(home_playback_))
     {
         clear_home_playback();
-        notify(Level::warning, tr("Channel unavailable or locked"));
+        notify(Level::warning, NoticeCode::home_channel_unavailable);
         return;
     }
     if (!home_series_.loaded())
-        notify(
-            Level::warning, tr("Next episode unavailable"),
-            tr("Starting your saved episode. Resume from Home again to retry the episode list."));
+        notify(Level::warning, NoticeCode::home_episode_unavailable);
     queue_home_vod(home_playback_);
 }
 bool Model::next_home_episode(const PlayRequest &request)

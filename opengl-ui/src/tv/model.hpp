@@ -25,6 +25,7 @@
 #include "tv/vod.hpp"
 #include "tv/parental.hpp"
 #include "tv/sleep_timer.hpp"
+#include "tv/status_codes.hpp"
 
 #include <array>
 #include <atomic>
@@ -74,14 +75,6 @@ enum class Group : std::uint8_t
 };
 inline constexpr unsigned kGroupCount = static_cast<unsigned>(Group::count);
 
-enum class Level : std::uint8_t
-{
-    ready,
-    busy,
-    warning,
-    error,
-};
-
 enum class SourceHealth : std::uint8_t
 {
     empty,      // not set up
@@ -97,7 +90,9 @@ enum class SourceHealth : std::uint8_t
 struct Notice
 {
     Level level = Level::ready;
-    std::string title;
+    NoticeCode code = NoticeCode::text;
+    std::vector<std::string> args; // put into the code's wording
+    std::string title;             // NoticeCode::text: said as they are
     std::string body;
     float seconds = 0.0f; // how long it stays; 0: as long as notices usually do
 };
@@ -363,9 +358,10 @@ class Model final : private jobs::Policy
     }
     std::vector<SearchResult> search_results(std::string_view query,
                                              bool *truncated = nullptr) const;
-    std::string search_status() const;
+    std::string search_status() const; // status_text.cpp
     // What an empty result list says: never "no matches" while anything is on its way.
-    std::string search_empty_text() const;
+    ModelStatus search_empty() const;
+    std::string search_empty_text() const; // status_text.cpp
     unsigned search_revision() const
     {
         return search_movies_.revision() + search_shows_.revision() + discovery_revision_;
@@ -586,13 +582,13 @@ class Model final : private jobs::Policy
     void poll_programme_jobs();
     void toggle_recording(std::string_view channel);
     void toggle_source_check();
-    void cancel_source_check(const char *reason = "Check stopped");
+    void cancel_source_check(ModelStatus reason = ModelStatus::check_stopped);
     void block_source_check(bool blocked);
     bool checking_source() const
     {
         return check_active_;
     }
-    std::string source_check_status() const;
+    std::string source_check_status() const; // status_text.cpp
 
     void cancel_programme_job(std::int64_t id);
     std::vector<ProgrammeJob> programme_jobs() const
@@ -602,16 +598,9 @@ class Model final : private jobs::Policy
             return {};
         return programme_jobs_.list();
     }
-    const std::string &programme_notice() const
-    {
-        return programme_notice_;
-    }
-    std::string take_programme_notice()
-    {
-        std::string notice;
-        notice.swap(programme_notice_);
-        return notice;
-    }
+    // status_text.cpp
+    std::string programme_notice() const;
+    std::string take_programme_notice();
     bool recording() const
     {
         return recorder_.active();
@@ -624,10 +613,7 @@ class Model final : private jobs::Policy
     {
         return guide_job_ != nullptr && !guide_job_->let_go();
     }
-    const std::string &guide_status() const
-    {
-        return guide_status_;
-    }
+    std::string guide_status() const; // status_text.cpp
     void refresh_guide();
     std::pair<int, int> guide_timing(std::int64_t source) const
     {
@@ -757,7 +743,8 @@ class Model final : private jobs::Policy
     std::uint64_t check_source_ = 0, check_fingerprint_ = 0, check_next_ = 0;
     std::size_t check_cursor_ = 0, check_total_ = 0, check_passed_ = 0, check_failed_ = 0,
                 check_skipped_ = 0;
-    std::string check_channel_, check_message_;
+    std::string check_channel_;
+    ModelStatus check_message_ = ModelStatus::check_idle;
     std::vector<unsigned> check_order_;
 
     enum class PinStep
@@ -806,6 +793,8 @@ class Model final : private jobs::Policy
     void set_status(std::string label, Level level);
     void set_source_text(std::string title, std::string detail);
     void notify(Level level, std::string title, std::string body = {});
+    void notify(Level level, NoticeCode code, std::vector<std::string> args = {});
+    void announce(Level level, NoticeCode code, std::vector<std::string> args, float seconds);
     void warn_account_expiry();
     void apply_source_http(PlayRequest &request) const;
     static void on_http_user_agent(const char *text, void *self);
@@ -869,7 +858,7 @@ class Model final : private jobs::Policy
     // free worker, which also has the last of the job when it can.
     void put_away(std::shared_ptr<jobs::Job> job);
     void apply_guide(GuideJob &job);
-    std::string guide_ready_status(bool saved) const;
+    ModelStatus guide_ready_status(bool saved) const;
     void load_guide();
     // Nobody but `except` has, or is still letting go of, the app's one network turn.
     bool network_free(const VodLibrary *except = nullptr) const;
@@ -913,7 +902,7 @@ class Model final : private jobs::Policy
     Recorder recorder_;
     std::int64_t recording_job_ = 0;
     std::uint64_t next_job_check_ = 0;
-    std::string programme_notice_;
+    std::optional<Notice> programme_notice_;
     std::vector<SavedSource> sources_;
     std::int64_t selected_source_id_ = 1;
     std::int64_t editing_source_id_ = 2;
@@ -1072,7 +1061,7 @@ class Model final : private jobs::Policy
     // Queued, running, or ended and not taken in yet; those let go end on their own.
     std::shared_ptr<GuideJob> guide_job_;
     std::vector<std::shared_ptr<GuideJob>> guide_retired_;
-    std::string guide_status_;
+    ModelStatus guide_status_ = ModelStatus::none;
     // The file was in use when it was wanted; a guide let go after its save is read from it.
     bool guide_load_due_ = false, guide_status_due_ = false;
     std::uint64_t next_guide_check_ = 0, guide_minute_ = 0;

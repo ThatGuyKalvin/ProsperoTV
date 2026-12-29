@@ -408,7 +408,7 @@ void Model::select_source_record(const SavedSource &source)
 {
     drop_queued_refresh();
     stop_probe();
-    cancel_source_check("Check stopped for source change");
+    cancel_source_check(ModelStatus::check_stopped_source);
     clear_home_playback();
     stop_search_lists();
     vod_refetch_.clear();

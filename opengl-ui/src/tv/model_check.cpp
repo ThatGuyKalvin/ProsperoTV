@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/model.hpp"
 #include "tv/platform.hpp"
-#include "tv/i18n.hpp"
 namespace ptv
 {
 std::uint64_t Model::source_check_identity() const
@@ -22,16 +21,7 @@ std::uint64_t Model::source_check_identity() const
         }
     return identity ? identity : 1;
 }
-std::string Model::source_check_status() const
-{
-    return tr(check_message_.empty() ? "Checks visible live channels only"
-                                     : check_message_.c_str()) +
-           std::string(" | ") + tr("Passed") + " " + std::to_string(check_passed_) + " / " +
-           tr("Failed") + " " + std::to_string(check_failed_) + " / " + tr("Skipped") + " " +
-           std::to_string(check_skipped_) + " / " + tr("Total") + " " +
-           std::to_string(check_total_);
-}
-void Model::cancel_source_check(const char *reason)
+void Model::cancel_source_check(ModelStatus reason)
 {
     const jobs::KnownStall known("cancel_source_check");
     const bool was_active = check_active_;
@@ -47,7 +37,7 @@ void Model::cancel_source_check(const char *reason)
     check_order_.clear();
     if (was_active)
     {
-        check_message_ = saved ? reason : "Check results could not be saved";
+        check_message_ = saved ? reason : ModelStatus::check_not_saved;
         ++revision_;
     }
 }
@@ -57,7 +47,7 @@ void Model::block_source_check(bool blocked)
     if (blocked)
         stop_probe(); // before a preview, multiview or share opens its own connection
     if (blocked && check_active_)
-        cancel_source_check("Check stopped for playback or preview");
+        cancel_source_check(ModelStatus::check_stopped_playback);
 }
 void Model::toggle_source_check()
 {
@@ -69,8 +59,7 @@ void Model::toggle_source_check()
     if (!has_catalog() || refreshing() || pin_prompt() || home_waiting_ || recording() ||
         check_blocked_ || sleep_timer.sleeping())
     {
-        announce(Level::warning, tr("Source check is unavailable"),
-                 tr("Stop playback, previews and recording first."), 4);
+        announce(Level::warning, NoticeCode::check_unavailable, {}, 4);
         return;
     }
     stop_probe();
@@ -83,7 +72,7 @@ void Model::toggle_source_check()
     }();
     if (!opened)
     {
-        announce(Level::error, tr("Check results could not be saved"), "", 4);
+        announce(Level::error, NoticeCode::check_not_saved, {}, 4);
         return;
     }
     check_order_.clear();
@@ -93,7 +82,7 @@ void Model::toggle_source_check()
     check_total_ = check_order_.size();
     check_cursor_ = check_passed_ = check_failed_ = check_skipped_ = 0;
     check_channel_.clear();
-    check_message_ = "Checking source";
+    check_message_ = ModelStatus::checking;
     check_next_ = 0;
     check_active_ = true;
     ++revision_;
@@ -123,7 +112,7 @@ void Model::poll_source_check()
     }();
     if (!flushed)
     {
-        cancel_source_check("Check results could not be saved");
+        cancel_source_check(ModelStatus::check_not_saved);
         return;
     }
     const auto index = check_channel_.empty() ? iptv::Catalog::npos : catalog_.Find(check_channel_);
@@ -154,7 +143,7 @@ void Model::poll_source_check()
         };
         if (current && result.outcome != ProbeOutcome::cancelled && !save())
         {
-            cancel_source_check("Check results could not be saved");
+            cancel_source_check(ModelStatus::check_not_saved);
             return;
         }
         if (current &&
@@ -178,7 +167,7 @@ void Model::poll_source_check()
         ++revision_;
         if (result.outcome == ProbeOutcome::service)
         {
-            cancel_source_check("Check stopped: provider refused a request");
+            cancel_source_check(ModelStatus::check_refused);
             return;
         }
     }
@@ -204,10 +193,10 @@ void Model::poll_source_check()
         check_fingerprint_ = check_fingerprint(catalog_[next]);
         if (!source_check_.start(*request))
         {
-            cancel_source_check("Check worker could not start");
+            cancel_source_check(ModelStatus::check_no_worker);
         }
         return;
     }
-    cancel_source_check("Check finished");
+    cancel_source_check(ModelStatus::check_finished);
 }
 } // namespace ptv
