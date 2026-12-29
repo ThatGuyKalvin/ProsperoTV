@@ -723,6 +723,12 @@ class Preview
         timer_.discard(); // the console does this on a thread of its own
         const std::string archive = request.drive + "/ProsperoTV-backup.sqlite3";
         std::string error;
+        model_->begin_storage();
+        {
+            const ptv::jobs::AllowBlocking wait("live storage"); // the console waits per frame
+            while (!model_->poll_storage())
+                ptv::platform::sleep_ms(10);
+        }
         bool ok = model_->close_for_storage();
         if (!ok)
             error = "The USB operation could not start. No settings were changed.";

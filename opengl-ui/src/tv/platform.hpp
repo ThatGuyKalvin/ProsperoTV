@@ -35,6 +35,8 @@ std::uint64_t unix_time();
 std::uint64_t monotonic_us();
 // Bytes in use on the app's own heap, for the diagnostic log; 0 where there is no such heap.
 std::size_t heap_live_bytes();
+// The heap's size; 0 where there is no such heap.
+std::size_t heap_capacity_bytes();
 // Copy calendar fields while holding the platform's libc conversion lock.
 bool calendar_time(std::uint64_t seconds, bool local, std::tm &result);
 

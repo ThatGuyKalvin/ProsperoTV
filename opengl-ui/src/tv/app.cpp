@@ -1010,6 +1010,11 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     if (storage_busy_)
     {
         shared_.clock += dt;
+        if (storage_waiting_ && (input.is_pressed(Action::back) || input.is_pressed(Action::menu)))
+        {
+            storage_busy_ = storage_waiting_ = false;
+            storage_cancelled_ = true;
+        }
         return;
     }
     Model &model = shared_.model;
@@ -1252,11 +1257,12 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
         preview_request.reset();
         multiview_.stop();
     }
-    // An address check just let go leaves the network first.
-    if (model.releasing())
+    // An address check just let go leaves the network first, and a source check its decoder too.
+    const bool connection_busy = model.releasing() || model.source_check_alive();
+    if (connection_busy)
         preview_request.reset();
     shared_.preview.update(std::move(preview_request), dt);
-    if (!model.releasing())
+    if (!connection_busy)
         multiview_.update(dt);
     if (tabs_.active() == kVod)
         vod_.update();
@@ -1777,7 +1783,8 @@ void App::draw(Frame &frame, bool themed) const
                      : tr("Working with the USB drive..."),
                  kWidth / 2, 490, 40, shared_.theme.text, gfx::Align::center);
         ui::text(over.list, over.fonts.regular,
-                 storage_action_ == StorageAction::share_import
+                 storage_waiting_ ? tr("Waiting for the previous download to stop")
+                 : storage_action_ == StorageAction::share_import
                      ? tr("Keep ProsperoTV open until this finishes.")
                      : tr("Keep the drive connected until this finishes."),
                  kWidth / 2, 555, 26, shared_.theme.text_muted, gfx::Align::center);

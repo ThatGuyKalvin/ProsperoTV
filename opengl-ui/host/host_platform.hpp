@@ -125,6 +125,8 @@ std::vector<Pass> checkpoints_passed();
 unsigned cancels(); // calls of network_cancel()
 // Runs once, on the thread of the next network_cancel(), before it aborts anything.
 void on_next_cancel(std::function<void()> call);
+// What heap_live_bytes() and heap_capacity_bytes() answer (both 0 after reset()).
+void set_heap(std::size_t live, std::size_t capacity);
 // Network users counted now (NetworkInit without its NetworkShutdown).
 unsigned network_users();
 // Threads started with no Clock set, since reset(): their names and stacks.

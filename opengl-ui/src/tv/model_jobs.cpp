@@ -108,12 +108,31 @@ jobs::Admit Model::admit(const jobs::Job &job, const jobs::View &view)
     case JobClass::address_check:
         // poll_probe's gate before the scheduler: a queued check holds nothing back. One let go
         // is reported first (reap_probe), or next_probe() could hand out its address again.
-        // TODO(1g): the recording term (recording(), in probe_wanted) gains
-        // view.queued(JobClass::recording) once the recording is a job.
+        // recording() (in probe_wanted) is the Recorder's job queued or running.
         return probe_wanted() || !probe_retired_.empty() || !network_free() || !lists_idle() ||
                        vod_refetching_ >= 0 || !library_.ready()
                    ? Admit::wait
                    : Admit::start;
+    case JobClass::recording:
+        // poll_programme_jobs' releasing(): no address or source check is alive, so none holds
+        // the one connection. A queued one waits for it.
+        return view.running(JobClass::address_check) + view.stopping(JobClass::address_check) +
+                           view.running(JobClass::source_check) +
+                           view.stopping(JobClass::source_check) ==
+                       0
+                   ? Admit::start
+                   : Admit::wait;
+    case JobClass::remove_files:
+        // Nothing alive has a file of the source, a refresh let go before its save included.
+        return view.touching(job.files().front()) == 0 ? Admit::start : Admit::wait;
+    case JobClass::source_check:
+        // poll_source_check's releasing(), and one probe at a time: one let go has ended first.
+        return view.stopping(JobClass::address_check) == 0 &&
+                       view.running(JobClass::source_check) +
+                               view.stopping(JobClass::source_check) ==
+                           0
+                   ? Admit::start
+                   : Admit::wait;
     case JobClass::discovery:
         // poll_discovery's reap: one let go is waited for; this one is queued, never counted.
         return view.running(JobClass::discovery) + view.stopping(JobClass::discovery) == 0
