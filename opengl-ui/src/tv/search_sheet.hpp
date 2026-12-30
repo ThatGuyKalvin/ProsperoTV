@@ -13,6 +13,8 @@
 
 namespace ptv
 {
+// A result's second line: source, detail and, for a programme, its start.
+std::string search_result_line(const Model::SearchResult &result);
 
 // The list behind the drawer answers every change at once, so there is
 // nothing to apply: closing it only puts the drawer away.

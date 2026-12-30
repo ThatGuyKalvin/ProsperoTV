@@ -72,6 +72,8 @@ use a different directory. The log includes:
   player's own messages.
 
 The file is made to be sent to someone else: no address is written whole.
+In Arabic and Hebrew, notice text may carry the bidi isolates U+2066–2069
+around numbers and dates.
 Lines wait in memory and a thread of their own writes them
 (`ps5/src/tv_diag.cpp`), so the menu does not stall on the drive; a file past
 four megabytes becomes `debug-trace.prev.txt` at the next launch. `tv/diag.hpp`

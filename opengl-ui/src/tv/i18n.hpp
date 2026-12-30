@@ -2,6 +2,8 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <cstdint>
+#include <string>
 
 namespace ptv
 {
@@ -13,4 +15,19 @@ void set_interface_language(unsigned choice);
 bool interface_rtl();
 // Only presentation text belongs here, never source IDs or provider metadata.
 const char *tr(const char *english);
+
+// CLDR's plural categories, for whole numbers.
+enum class Plural : std::uint8_t
+{
+    zero,
+    one,
+    two,
+    few,
+    many,
+    other,
+};
+// n's category in a language ("en".."he"); unknown languages count as English.
+Plural plural_of(const char *language, std::uint64_t n);
+// The interface language's form for n from translations_plural.inc; English one or other else.
+std::string tr_plural(const char *one, const char *other, std::uint64_t n);
 } // namespace ptv

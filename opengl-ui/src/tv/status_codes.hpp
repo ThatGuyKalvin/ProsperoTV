@@ -257,6 +257,7 @@ enum class NoticeCode : std::uint8_t
 };
 
 // A line to show: its code, how it reads, and the values put into its wording.
+// A count is plain digits (std::to_string); status_text groups it in the interface's language.
 template <class Code> struct StatusLine
 {
     Code code{};

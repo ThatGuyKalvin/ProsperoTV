@@ -9,7 +9,6 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
-#include <cstdio>
 
 namespace ptv
 {
@@ -533,16 +532,6 @@ int letter_of_key(std::string_view key)
 char letter_char(int letter)
 {
     return letter >= 1 && letter < kLetterCount ? static_cast<char>('A' + letter - 1) : '#';
-}
-
-std::string group_digits(unsigned value)
-{
-    char digits[16];
-    std::snprintf(digits, sizeof(digits), "%u", value);
-    std::string text(digits);
-    for (int at = static_cast<int>(text.size()) - 3; at > 0; at -= 3)
-        text.insert(static_cast<std::size_t>(at), ",");
-    return text;
 }
 
 } // namespace ptv

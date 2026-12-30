@@ -2419,7 +2419,7 @@ void Model::consume_refresh()
         if (has_failure_)
             failure_.can_retry = catalog_.Find(failure_.channel_id) != iptv::Catalog::npos;
         health_[source] = job.saved ? SourceHealth::ready : SourceHealth::stale;
-        const std::string count = group_digits(counts_.channels);
+        const std::string count = std::to_string(counts_.channels);
         set_status(job.saved ? ModelStatus::up_to_date : ModelStatus::not_saved,
                    job.saved ? Level::ready : Level::warning);
         set_source_text(
@@ -2430,7 +2430,7 @@ void Model::consume_refresh()
                {say(ModelStatus::channel_count, {count})});
         if (job.report.catalog_full)
             notify(Level::warning, NoticeCode::too_many_channels, {},
-                   {say(ModelStatus::showing_first, {group_digits(channel_count())})});
+                   {say(ModelStatus::showing_first, {std::to_string(channel_count())})});
     }
     else
     {
@@ -2444,8 +2444,8 @@ void Model::consume_refresh()
             health_[source] = SourceHealth::stale;
             set_status(ModelStatus::saved_copy, Level::warning);
             set_source_text(say(ModelStatus::update_failed_title),
-                            say(ModelStatus::update_failed_detail, {group_digits(counts_.channels)},
-                                {problem}));
+                            say(ModelStatus::update_failed_detail,
+                                {std::to_string(counts_.channels)}, {problem}));
             notify(Level::warning, NoticeCode::list_not_updated, {}, {problem});
         }
         else
@@ -2534,8 +2534,7 @@ std::vector<Model::SearchResult> Model::search_results(std::string_view query,
             if (!contains_nocase(programme.title, query))
                 continue;
             append({SearchResult::Kind::programme, std::string(item.id), programme.title,
-                    std::string(item.name) + " / " + programme_time(programme.start, true),
-                    programme.start, source},
+                    std::string(item.name), programme.start, source},
                    count);
             if (count > limit)
                 break;

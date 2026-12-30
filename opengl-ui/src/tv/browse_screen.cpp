@@ -8,6 +8,7 @@
 #include "tv/platform.hpp"
 
 #include "tv/draw.hpp"
+#include "tv/locale_format.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -640,22 +641,23 @@ void BrowseScreen::update(float dt)
     if (chip_categories_.empty())
         for (int i = 0; i < kChipCount; ++i)
             groups_.tab(i).label = std::string(tr(Model::group_name(kChips[i]))) + "  " +
-                                   group_digits(model.group_size(kChips[i]));
+                                   locale::isolate(locale::number(model.group_size(kChips[i])));
     else
     {
         groups_.tab(0).label = std::string(tr(Model::group_name(Group::all))) + "  " +
-                               group_digits(model.group_size(Group::all));
+                               locale::isolate(locale::number(model.group_size(Group::all)));
         groups_.tab(1).label = std::string(tr(Model::group_name(Group::recent))) + "  " +
-                               group_digits(model.group_size(Group::recent));
+                               locale::isolate(locale::number(model.group_size(Group::recent)));
         for (int i = 2; i < 4; ++i)
             groups_.tab(i).label = std::string(tr(Model::group_name(kChips[i]))) + "  " +
-                                   group_digits(model.group_size(kChips[i]));
+                                   locale::isolate(locale::number(model.group_size(kChips[i])));
         std::size_t chip = 0;
         for (const auto &facet : model.provider_categories())
             if (chip < chip_categories_.size() && facet.value == chip_categories_[chip])
             {
                 groups_.tab(static_cast<int>(chip) + 4).label =
-                    label_text(category_leaf(facet.value)) + "  " + group_digits(facet.count);
+                    label_text(category_leaf(facet.value)) + "  " +
+                    locale::isolate(locale::number(facet.count));
                 ++chip;
             }
     }
@@ -782,9 +784,10 @@ void BrowseScreen::draw_hero_text(ui::Canvas &canvas, const iptv::ChannelView &c
              x, 280.0f + rise(2), 24.0f, theme.text_muted);
     if (now || next)
     {
-        const std::string line =
-            next ? tr("Next ") + programme_time(next->start) + ": " + next->title
-                 : tr("Next: No programme information");
+        const std::string line = next ? tr("Next ") +
+                                            locale::isolate(locale::time_of_day(next->start)) +
+                                            ": " + next->title
+                                      : tr("Next: No programme information");
         const auto &face = face_for(fonts, fonts.regular, line);
         ui::text(list, face, face.font->fit(line, 21, kHeroText), x, 309 + rise(2), 21,
                  theme.text_muted);
@@ -905,8 +908,9 @@ void BrowseScreen::draw_list_header(ui::Canvas &canvas) const
     float right = kWidth - kMargin;
     if (grid_.count() > 0)
     {
-        const std::string position = group_digits(static_cast<unsigned>(grid_.focus()) + 1u) +
-                                     " / " + group_digits(model.visible_count());
+        const std::string position =
+            locale::isolate(locale::number(static_cast<unsigned>(grid_.focus()) + 1u) + " / " +
+                            locale::number(model.visible_count()));
         right -= ui::text(list, fonts.mono, position, right, baseline_for(kListY, 20.0f), 20.0f,
                           theme.text_muted, gfx::Align::right) +
                  26.0f;
@@ -959,8 +963,11 @@ void BrowseScreen::draw_waiting(ui::Canvas &canvas) const
         const unsigned so_far = shared_.model.refresh_progress() / 1000u * 1000u;
         ui::text(list, canvas.fonts.regular,
                  so_far != 0
-                     ? group_digits(so_far) + " channels so far. Later launches open from the " +
-                           "copy saved on this console."
+                     ? locale::count("%s channel so far. Later launches open from the copy "
+                                     "saved on this console.",
+                                     "%s channels so far. Later launches open from the copy "
+                                     "saved on this console.",
+                                     so_far)
                      : std::string(tr("This happens once. Later launches open from the copy saved "
                                       "on this console.")),
                  kMargin, 392.0f, 23.0f, theme.text_muted);

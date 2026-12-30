@@ -5,6 +5,7 @@
 #include "tv/i18n.hpp"
 #include "tv/library_sheet.hpp"
 #include "tv/draw.hpp"
+#include "tv/locale_format.hpp"
 #include "tv/category_path.hpp"
 #include "iptv_ime.h"
 
@@ -131,7 +132,7 @@ void LibrarySheet::sync()
                         : model.category_rule(child) == 2 ? tr("Approved for kids")
                         : model.category_hidden(child)    ? tr("Hidden")
                         : info.second                     ? ""
-                                                          : group_digits(info.first);
+                                                          : locale::number(info.first);
             row.badge = info.second                          ? tr("Subcategories")
                         : model.provider_category() == child ? tr("In use")
                                                              : "";

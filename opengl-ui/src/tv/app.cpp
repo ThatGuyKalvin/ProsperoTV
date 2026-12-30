@@ -7,6 +7,7 @@
 
 #include "tv/diag.hpp"
 #include "tv/draw.hpp"
+#include "tv/locale_format.hpp"
 #include "tv/workers.hpp"
 #include "tv/status_text.hpp"
 #include "iptv_ime.h"
@@ -28,7 +29,7 @@ constexpr Rect kGlancePanel{1144.0f, 250.0f, kWidth - kMargin - 1144.0f, 640.0f}
 // A film or show count, or a dash while the source has none saved.
 std::string title_count(const std::optional<unsigned> &count)
 {
-    return count ? group_digits(*count) : std::string("—");
+    return count ? locale::number(*count) : std::string("—");
 }
 // The opening: the set stands in the middle; its moments, in seconds.
 constexpr Rect kIntroSet{(kWidth - 800.0f) * 0.5f, 250.0f, 800.0f, 520.0f};
@@ -665,7 +666,8 @@ void App::open_failure(ui::Feedback &feedback)
                 failure->reason.c_str());
     if (failure->attempts > 1)
         content.body +=
-            "\nAll " + group_digits(failure->attempts) + tr(" of its addresses were tried.");
+            "\n" + locale::count("Its only address was tried.",
+                                 "All %s of its addresses were tried.", failure->attempts);
     if (failure->can_retry)
         content.buttons = {{tr("Try again"), ui::ButtonKind::primary},
                            {tr("Back to the channels")}};
@@ -1236,8 +1238,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     const auto &parental = model.parental();
     form_.set_choice(kRowSleep, static_cast<int>(model.sleep_timer.choice()));
     const auto remaining = model.sleep_timer.remaining_minutes(platform::monotonic_us());
-    form_.set_value_text(kRowSleepRemaining,
-                         remaining ? std::to_string(remaining) + " min" : tr("Off"));
+    form_.set_value_text(kRowSleepRemaining, remaining ? locale::duration(remaining) : tr("Off"));
     form_.set_value_text(kRowParentState, !parental.valid()     ? tr("Settings unreadable - locked")
                                           : !parental.enabled() ? tr("No PIN")
                                           : parental.kids_only() ? tr("Kids only")
@@ -1251,18 +1252,19 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     for (int row : {kRowAllowance, kRowBedtime, kRowWake})
         form_.set_disabled(row, !parental.enabled() || !parental.unlocked());
     const auto *limit_reason = parental.viewing_reason(platform::unix_time());
-    form_.set_value_text(
-        kRowViewingRemaining,
-        limit_reason ? tr(limit_reason)
-        : parental.limits_enabled() && parental.allowance()
-            ? std::to_string((parental.remaining_seconds(platform::unix_time()) + 59) / 60) + " min"
-            : tr("Off"));
-    form_.set_value_text(kRowViewingClock, programme_time(platform::unix_time(), true));
+    form_.set_value_text(kRowViewingRemaining,
+                         limit_reason ? tr(limit_reason)
+                         : parental.limits_enabled() && parental.allowance()
+                             ? locale::duration(static_cast<unsigned>(
+                                   (parental.remaining_seconds(platform::unix_time()) + 59) / 60))
+                             : tr("Off"));
+    form_.set_value_text(kRowViewingClock,
+                         locale::date_time(static_cast<std::int64_t>(platform::unix_time())));
     form_.set_disabled(kRowRemovePin, !parental.enabled() || !parental.unlocked());
     form_.set_disabled(kRowKids, !parental.enabled());
     form_.set_disabled(kRowParentUnlock, !parental.enabled() || parental.unlocked());
     form_.set_disabled(kRowParentLock, !parental.enabled() || !parental.unlocked());
-    form_.set_value_text(kRowChannels, model.has_catalog() ? group_digits(model.counts().channels)
+    form_.set_value_text(kRowChannels, model.has_catalog() ? locale::number(model.counts().channels)
                                                            : tr("None yet"));
     form_.set_value_text(kRowMovies, title_count(model.counts().movies));
     form_.set_value_text(kRowShows, title_count(model.counts().shows));
@@ -1330,7 +1332,7 @@ void App::draw_status(ui::Canvas &canvas) const
         text = model.has_catalog() ? tr("Updating") : tr("Downloading");
         // A large list takes a while: say how far it is, in thousands.
         if (const unsigned so_far = model.refresh_progress() / 1000u * 1000u; so_far != 0)
-            text += "  " + group_digits(so_far);
+            text += "  " + locale::isolate(locale::number(so_far));
         dot = tone::wait;
         break;
     case Level::warning:
@@ -1345,9 +1347,9 @@ void App::draw_status(ui::Canvas &canvas) const
     {
         // Everything the source holds: its channels, films and shows together.
         const auto &counts = model.counts();
-        text =
-            group_digits(counts.channels + counts.movies.value_or(0) + counts.shows.value_or(0)) +
-            tr(" titles");
+        text = locale::count("%s title", "%s titles",
+                             counts.channels + std::uint64_t(counts.movies.value_or(0)) +
+                                 counts.shows.value_or(0));
         break;
     }
     }
@@ -1438,11 +1440,11 @@ void App::draw_settings(ui::Canvas &canvas) const
     };
     fact(tr("Source"), source_label(model.active_source()));
     fact(tr("Channels"),
-         model.has_catalog() ? group_digits(model.counts().channels) : tr("None yet"));
+         model.has_catalog() ? locale::number(model.counts().channels) : tr("None yet"));
     fact(tr("Movies"), title_count(model.counts().movies));
     fact(tr("TV shows"), title_count(model.counts().shows));
-    fact(tr("Favorites"), group_digits(model.group_size(Group::favorites)));
-    fact(tr("Recent channels"), group_digits(model.group_size(Group::recent)));
+    fact(tr("Favorites"), locale::number(model.group_size(Group::favorites)));
+    fact(tr("Recent channels"), locale::number(model.group_size(Group::recent)));
     ui::paragraph(list, fonts.regular,
                   tr("Who made ProsperoTV, and how channels get here, is on the About tab."), x,
                   y + 76.0f, 21.0f, right - x, 30.0f, theme.text_muted, 3);

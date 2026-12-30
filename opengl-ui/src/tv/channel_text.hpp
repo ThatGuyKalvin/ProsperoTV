@@ -72,7 +72,4 @@ std::string sort_key(const iptv::ChannelView &channel);
 int letter_of_key(std::string_view key);
 char letter_char(int letter);
 
-// 12886 as "12,886".
-std::string group_digits(unsigned value);
-
 } // namespace ptv
