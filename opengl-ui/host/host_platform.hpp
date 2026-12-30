@@ -33,6 +33,8 @@ struct KeyboardPrompt
 };
 bool keyboard_prompt(KeyboardPrompt *prompt);
 void set_keyboard_available(bool available);
+// The keyboard says busy whatever is cancelled, as one that never closes would.
+void set_keyboard_stuck(bool stuck);
 
 // The stand-in network: every download answers with this file, after this
 // long, or fails when `reachable` is false.

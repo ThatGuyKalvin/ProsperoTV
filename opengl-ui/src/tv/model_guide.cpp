@@ -1,13 +1,11 @@
 // ProsperoTV - Guide downloads share the catalog's network worker time.
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "tv/i18n.hpp"
 #include "tv/model.hpp"
 #include "tv/usb_playlist.hpp"
 #include "tv/platform.hpp"
 #include "tv/local_tv.hpp"
 #include "tv/diag.hpp"
-#include "iptv_ime.h"
 #include <cstdlib>
 
 #ifndef TV_ASSERT_UI_THREAD
@@ -596,17 +594,8 @@ void Model::edit_guide_url(std::int64_t source)
         return;
     guide_edit_source_ = source;
     const auto current = library_.guide_url(source);
-    iptv_ime_request_prompt(current.c_str(), tr("XMLTV URL (empty uses provider guide)"),
-                            "https://example.com/guide.xml", IPTV_IME_BUFFER_CHARACTERS,
-                            &Model::on_guide_url, this);
-}
-void Model::on_guide_url(const char *text, void *self)
-{
-    if (!self || !text)
-        return;
-    auto &model = *static_cast<Model *>(self);
-    if (!model.set_guide_url(model.guide_edit_source_, text))
-        model.notify(Level::error, NoticeCode::guide_url_not_saved);
+    want_text(text_request(TextField::guide_url, "XMLTV URL (empty uses provider guide)",
+                           "https://example.com/guide.xml", current, 0, kLiteralPlaceholder));
 }
 void Model::edit_guide_mapping(unsigned channel)
 {
@@ -616,16 +605,8 @@ void Model::edit_guide_mapping(unsigned channel)
     guide_edit_source_ = selected_source_id_;
     guide_edit_channel_ = catalog_[channel].id;
     const auto current = guide_match(guide_edit_channel_);
-    iptv_ime_request_prompt(current.c_str(), tr("XMLTV channel ID (empty matches automatically)"),
-                            "channel.id", 256, &Model::on_guide_mapping, this);
-}
-void Model::on_guide_mapping(const char *text, void *self)
-{
-    if (!self || !text)
-        return;
-    auto &model = *static_cast<Model *>(self);
-    if (model.guide_edit_source_ != model.selected_source_id_ ||
-        !model.set_guide_mapping(model.guide_edit_channel_, text))
-        model.notify(Level::error, NoticeCode::guide_match_not_saved);
+    want_text(text_request(TextField::guide_mapping,
+                           "XMLTV channel ID (empty matches automatically)", "channel.id", current,
+                           256, kLiteralPlaceholder));
 }
 } // namespace ptv

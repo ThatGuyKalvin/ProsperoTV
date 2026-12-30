@@ -57,6 +57,19 @@ constexpr RegisteredCounts kRegisteredCounts[] = {
     {"src/tv/locale_format.cpp", "tr_plural ( one , other", 1},
 };
 
+// tr() of a keyboard request's keys: the texts are the literal title and placeholder of every
+// text_request() call, which the tests read; a kLiteralPlaceholder example is shown as it is.
+struct RequestKeys
+{
+    const char *file;
+    const char *argument;
+    unsigned calls;
+};
+constexpr RequestKeys kRequestKeys[] = {
+    {"src/tv/text_input.cpp", "request . title_key", 1},
+    {"src/tv/text_input.cpp", "request . placeholder_key", 1},
+};
+
 // Where English is saved: each takes its texts from persisted_keys.hpp, none written in place.
 struct SavedTexts
 {

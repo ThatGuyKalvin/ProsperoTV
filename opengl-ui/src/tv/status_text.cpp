@@ -308,6 +308,7 @@ const NoticeKey kNotice[] = {
     {NoticeCode::saving_channel_list, "Saving the channel list…", nullptr},
     {NoticeCode::categories_locked, "Category settings could not be read",
      "Locked categories stay locked until they can be read."},
+    {NoticeCode::pin_mismatch, "The PINs don't match", nullptr},
 };
 
 template <class Code, std::size_t N> const Key<Code> *find(const Key<Code> (&table)[N], Code code)

@@ -37,6 +37,7 @@ struct Keyboard
     bool ready = false;
     bool pending = false;
     bool has_answer = false;
+    bool stuck = false;
     std::string answer;
     std::string title, placeholder, initial;
     unsigned max_characters = 0;
@@ -346,7 +347,9 @@ Answer answer_for(const char *url)
 void request(const char *initial, const char *title, const char *placeholder,
              unsigned max_characters, bool password, iptv_ime_result_fn callback, void *user_data)
 {
-    if (!g_keyboard.ready || g_keyboard.pending)
+    // As the console: nothing opens past its buffer.
+    if (!g_keyboard.ready || g_keyboard.pending || g_keyboard.stuck || max_characters == 0 ||
+        max_characters > IPTV_IME_BUFFER_CHARACTERS)
         return;
     g_keyboard.pending = true;
     g_keyboard.title = title != nullptr ? title : "";
@@ -393,6 +396,11 @@ bool keyboard_prompt(KeyboardPrompt *prompt)
     *prompt = {g_keyboard.requests, g_keyboard.title,          g_keyboard.placeholder,
                g_keyboard.initial,  g_keyboard.max_characters, g_keyboard.password};
     return true;
+}
+
+void set_keyboard_stuck(bool stuck)
+{
+    g_keyboard.stuck = stuck;
 }
 
 void set_keyboard_available(bool available)
@@ -715,7 +723,7 @@ extern "C" void iptv_ime_poll(void)
 
 extern "C" bool iptv_ime_busy(void)
 {
-    return g_keyboard.pending;
+    return g_keyboard.pending || g_keyboard.stuck;
 }
 
 extern "C" void iptv_ime_cancel(void)

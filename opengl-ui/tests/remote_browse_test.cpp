@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/model.hpp"
 #include "host_platform.hpp"
+#include "typing.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <filesystem>
@@ -96,6 +97,7 @@ TEST_F(RemoteBrowseTest, PagesSearchGuideAndPlaybackNeverExposeStreamAddresses)
 TEST_F(RemoteBrowseTest, RechecksHiddenAndParentalRulesBeforeReturningGuideOrTuning)
 {
     ptv::Model model(dir);
+    ptv::TextInput keys(model);
     ASSERT_TRUE(model.open());
     settle(model);
     std::string output;
@@ -114,18 +116,18 @@ TEST_F(RemoteBrowseTest, RechecksHiddenAndParentalRulesBeforeReturningGuideOrTun
     EXPECT_EQ(blocked_snapshot.handle(R"({"operation":"list"})", output), 403);
     EXPECT_TRUE(blocked_snapshot.order.empty());
     EXPECT_TRUE(blocked_snapshot.marks.empty());
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("836295");
-    model.poll();
-    model.poll();
+    test::typing_frame(keys, model);
+    test::typing_frame(keys, model);
     host::set_keyboard_text("836295");
-    model.poll();
+    test::typing_frame(keys, model);
     ASSERT_TRUE(model.parental().enabled());
     EXPECT_FALSE(model.parental().unlocked());
     model.parental_action(ptv::Model::ParentalAction::unlock);
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("836295");
-    model.poll();
+    test::typing_frame(keys, model);
     ASSERT_TRUE(model.set_category_rule("Private", 1));
     model.parental_action(ptv::Model::ParentalAction::lock);
     EXPECT_EQ(model.remote_browse(tune, output), 404);

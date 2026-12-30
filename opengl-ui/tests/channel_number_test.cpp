@@ -57,7 +57,8 @@ TEST(ChannelNumbers, NumberPadPlaysUniqueVisibleChannelAndRejectsAmbiguousOrHidd
     hui::ui::Fonts fonts{};
     ptv::UiSession ui_session;
     ptv::Shared shared(model, ui_session, fonts, {});
-    ptv::LibrarySheet sheet(shared);
+    ptv::TextInput keys(model);
+    ptv::LibrarySheet sheet(shared, keys);
     hui::ui::Feedback feedback;
     sheet.open(false, "", feedback);
     const auto press = [&](hui::Action action)
@@ -195,7 +196,8 @@ TEST(ChannelOrganization, NamesHiddenChannelsAndIndependentOrdersSurviveRestart)
     hui::ui::Fonts fonts{};
     ptv::UiSession ui_session;
     ptv::Shared shared(model, ui_session, fonts, {});
-    ptv::LibrarySheet sheet(shared);
+    ptv::TextInput keys(model);
+    ptv::LibrarySheet sheet(shared, keys);
     hui::ui::Feedback feedback;
     sheet.open(false, a, feedback);
     const auto press = [&](hui::Action action)

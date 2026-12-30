@@ -5,6 +5,7 @@
 #include "tv/model.hpp"
 #include "host_platform.hpp"
 #include "iptv_store.h"
+#include "typing.hpp"
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <filesystem>
@@ -167,17 +168,18 @@ TEST_F(PortalTest, SavesTheTwoFieldFormAndReopensItsCachedChannels)
     std::string first;
     {
         ptv::Model model(dir);
+        ptv::TextInput keys(model);
         ASSERT_TRUE(model.open());
         ASSERT_TRUE(settle(model));
         model.edit_saved_source(4);
-        model.poll();
+        test::typing_frame(keys, model);
         EXPECT_EQ(host::keyboard_title(), "Portal address (1 of 2)");
         host::set_keyboard_text("https://portal.invalid/stalker_portal/c/");
-        model.poll();
-        model.poll();
+        test::typing_frame(keys, model);
+        test::typing_frame(keys, model);
         EXPECT_EQ(host::keyboard_title(), "Portal MAC code (2 of 2)");
         host::set_keyboard_text("00-1a-79-12-34-56");
-        model.poll();
+        test::typing_frame(keys, model);
         ASSERT_TRUE(settle(model));
         ASSERT_EQ(model.active_source(), iptv::SourceKind::Portal);
         ASSERT_EQ(model.channel_count(), 2u);

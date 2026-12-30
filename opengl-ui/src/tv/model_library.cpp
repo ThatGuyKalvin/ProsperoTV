@@ -1135,19 +1135,9 @@ bool Model::ask_vod_query()
 {
     if (!keyboard_ready_)
         return false;
-    iptv_ime_request_prompt(view.vod_query.c_str(), tr("Search on demand"),
-                            tr("Movie, show or episode title"), IPTV_IME_BUFFER_CHARACTERS,
-                            &Model::on_vod_query, this);
+    want_text(text_request(TextField::vod_search, "Search on demand",
+                           "Movie, show or episode title", view.vod_query));
     return true;
-}
-void Model::on_vod_query(const char *text, void *self)
-{
-    if (!self || !text)
-        return;
-    auto &model = *static_cast<Model *>(self);
-    model.view.vod_query = text;
-    model.view.vod_focus = 0;
-    ++model.revision_;
 }
 
 void Model::set_hide_failed(bool hide)

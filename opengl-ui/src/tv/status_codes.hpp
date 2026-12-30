@@ -254,6 +254,7 @@ enum class NoticeCode : std::uint8_t
     picture_closing,
     saving_channel_list,
     categories_locked,
+    pin_mismatch,
     count,
 };
 

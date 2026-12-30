@@ -6,7 +6,6 @@
 #include "tv/locale_format.hpp"
 #include "tv/persisted_text.hpp"
 #include "tv/widgets/focus.hpp"
-#include "iptv_ime.h"
 #include <utility>
 
 namespace ptv
@@ -17,8 +16,7 @@ ShareSheet::~ShareSheet()
 }
 void ShareSheet::dismiss()
 {
-    if (open_ && (page_ == Page::address || page_ == Page::fingerprint))
-        iptv_ime_cancel();
+    text_.cancel(std::exchange(asked_, 0));
     tls_.cancel();
     library_ = {};
     open_ = false;
@@ -38,40 +36,39 @@ void ShareSheet::open(std::string own_address)
     message_.clear();
     request_ = {};
 }
-void ShareSheet::address_result(const char *text, void *context)
+void ShareSheet::address_result(const std::string *text)
 {
-    auto &self = *static_cast<ShareSheet *>(context);
-    if (!self.open_)
+    asked_ = 0;
+    if (!open_)
         return;
     if (!text)
     {
-        self.page_ = Page::send_preview;
+        page_ = Page::send_preview;
         return;
     }
-    self.address_ = text;
-    self.page_ = Page::fingerprint;
-    self.prompt_started_ = false;
+    address_ = *text;
+    page_ = Page::fingerprint;
 }
-void ShareSheet::fingerprint_result(const char *text, void *context)
+void ShareSheet::fingerprint_result(const std::string *text)
 {
-    auto &self = *static_cast<ShareSheet *>(context);
-    if (!self.open_)
+    asked_ = 0;
+    if (!open_)
         return;
     if (!text)
     {
-        self.page_ = Page::send_preview;
+        page_ = Page::send_preview;
         return;
     }
     std::string bytes;
-    if (!self.shared_.model.require_parent() || !encode_shared_library(self.library_, bytes) ||
-        !self.tls_.transmit(self.address_, 18127, text, std::move(bytes)))
+    if (!shared_.model.require_parent() || !encode_shared_library(library_, bytes) ||
+        !tls_.transmit(address_, 18127, *text, std::move(bytes)))
     {
-        self.message_ = tr("Enter a local IPv4 address and the complete 64-digit fingerprint.");
-        self.page_ = Page::send_preview;
+        message_ = tr("Enter a local IPv4 address and the complete 64-digit fingerprint.");
+        page_ = Page::send_preview;
         return;
     }
-    self.receive_ = false;
-    self.page_ = Page::transfer;
+    receive_ = false;
+    page_ = Page::transfer;
 }
 StorageRequest ShareSheet::take_request()
 {
@@ -94,16 +91,15 @@ void ShareSheet::handle(const InputFrame &input, ui::Feedback &feedback)
     }
     if (page_ == Page::address || page_ == Page::fingerprint)
     {
-        if (iptv_ime_busy())
+        // The keyboard has the page; its answer or cancel moves it on.
+        if (asked_ != 0 || text_.text_pending())
             return;
-        if (page_ == Page::fingerprint && !prompt_started_)
-        {
-            prompt_started_ = true;
-            iptv_ime_request_prompt("", tr("Receiver's full SHA-256 fingerprint"),
-                                    tr("Copy all 64 hex digits from the receiving console"), 96,
-                                    fingerprint_result, this);
-        }
-        else
+        if (page_ == Page::fingerprint)
+            asked_ = text_.ask(
+                text_request(TextField::share_fingerprint, "Receiver's full SHA-256 fingerprint",
+                             "Copy all 64 hex digits from the receiving console", {}, 96),
+                [this](const std::string *text) { fingerprint_result(text); });
+        if (asked_ == 0)
             page_ = Page::send_preview;
         return;
     }
@@ -177,9 +173,10 @@ void ShareSheet::handle(const InputFrame &input, ui::Feedback &feedback)
     else if (page_ == Page::send_preview)
     {
         page_ = Page::address;
-        prompt_started_ = true;
-        iptv_ime_request_prompt("", tr("Receiving console's IPv4 address"), "192.168.4.40", 15,
-                                address_result, this);
+        asked_ =
+            text_.ask(text_request(TextField::share_address, "Receiving console's IPv4 address",
+                                   "192.168.4.40", {}, 15, kLiteralPlaceholder),
+                      [this](const std::string *text) { address_result(text); });
     }
     else if (page_ == Page::receive_preview && shared_.model.require_parent())
     {

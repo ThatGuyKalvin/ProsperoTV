@@ -360,6 +360,7 @@ class Translations : public testing::Test
         sources.clear();
         literal.clear();
         dynamic.clear();
+        requests.clear();
         plural.clear();
     }
     // A scan that finds little has not looked: 133 files, 600 keys and 23 counts at the time.
@@ -375,6 +376,11 @@ class Translations : public testing::Test
         const Span tokens(source.tokens);
         for (std::size_t i = 0; i < tokens.size(); ++i)
         {
+            if (called(tokens, i, "text_request"))
+            {
+                scan_request(source, i);
+                continue;
+            }
             const bool counts = counts_wording(tokens, i);
             if (!counts && !called(tokens, i, "tr"))
                 continue;
@@ -396,6 +402,33 @@ class Translations : public testing::Test
             }
             else
                 ++dynamic[{source.name, spelled(given[0])}];
+        }
+    }
+    // A keyboard request's title and placeholder are keys, worded where the keyboard opens
+    // (text_input.cpp); a placeholder flagged kLiteralPlaceholder is an example, shown as it is.
+    static void scan_request(const Source &source, std::size_t i)
+    {
+        const Span tokens(source.tokens);
+        const auto given = arguments(tokens, i + 1);
+        if (given.size() < 3 || given[0].size() != 3 || !given[0][1].is("::"))
+            return; // the declaration: its first argument is no TextField:: value
+        const auto where = source.name + ":" + std::to_string(tokens[i].line);
+        const bool example = std::ranges::any_of(
+            given, [](Span argument)
+            { return argument.size() == 1 && argument[0].value == "kLiteralPlaceholder"; });
+        for (std::size_t at = 1; at <= 2; ++at)
+        {
+            std::vector<std::string> keys;
+            if (!literals(given[at], keys))
+            {
+                ++dynamic[{source.name, "text_request " + spelled(given[at])}];
+                continue;
+            }
+            requests.push_back({at == 1 ? 47u : 95u, keys});
+            if (at == 2 && example)
+                continue;
+            for (const auto &key : keys)
+                literal.emplace(key, where);
         }
     }
     static const Source *source(std::string_view name)
@@ -427,6 +460,12 @@ class Translations : public testing::Test
     static inline std::vector<Source> sources;
     static inline std::multimap<std::string, std::string> literal; // key, place
     static inline std::map<std::pair<std::string, std::string>, unsigned> dynamic;
+    struct Request
+    {
+        unsigned limit; // the console's keyboard: 47 for a title, 95 for a placeholder
+        std::vector<std::string> keys;
+    };
+    static inline std::vector<Request> requests;
     static inline std::map<std::pair<std::string, std::string>, std::string> plural;
 };
 
@@ -528,6 +567,9 @@ TEST_F(Translations, DynamicKeysAreRegistered)
     }
     for (const auto &row : ptv::kRegisteredCounts)
         registered[{row.file, row.call}] = row.calls;
+    ASSERT_FALSE(requests.empty()) << "no text_request() found";
+    for (const auto &row : ptv::kRequestKeys)
+        registered[{row.file, row.argument}] = row.calls;
     for (const auto &[call, times] : dynamic)
     {
         const auto row = registered.find(call);
@@ -807,6 +849,19 @@ TEST_F(Translations, KeyboardTextsFit)
                 continue;
             fits(given[title], 47);
             fits(given[title + 1], 95);
+        }
+    // Those the keyboard service opens, translated there.
+    for (const auto &request : requests)
+        for (const auto &key : request.keys)
+        {
+            ++checked;
+            EXPECT_LE(length(key), request.limit) << key;
+            for (const auto &row : latin)
+                for (std::size_t at = 0; key == row.english && at < row.texts.size(); ++at)
+                    EXPECT_LE(length(row.texts[at]), request.limit) << row.texts[at];
+            for (const auto &row : rtl)
+                for (std::size_t at = 0; key == row.english && at < row.texts.size(); ++at)
+                    EXPECT_LE(length(row.texts[at]), request.limit) << row.texts[at];
         }
     EXPECT_GT(checked, 25u);
 }

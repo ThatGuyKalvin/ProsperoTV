@@ -15,6 +15,7 @@
 #include "host_platform.hpp"
 #include "iptv_store.h"
 #include "iptv_xtream.h"
+#include "typing.hpp"
 #include <gtest/gtest.h>
 #include <zlib.h>
 #include <algorithm>
@@ -744,6 +745,7 @@ TEST_F(GuideTest, OverrideAndMatchingInvalidateOldGuideAndSurviveOfflineRestart)
     std::string first;
     {
         ptv::Model model(dir);
+        ptv::TextInput keys(model);
         ASSERT_TRUE(model.open());
         settle(model);
         first = model.channel(0).id;
@@ -754,8 +756,10 @@ TEST_F(GuideTest, OverrideAndMatchingInvalidateOldGuideAndSurviveOfflineRestart)
         ptv::SourcesScreen sources(shared);
         hui::ui::Feedback feedback;
         run_source_menu(sources, feedback, 3); // XMLTV guide
+        test::typing_frame(keys, model);
         EXPECT_NE(host::keyboard_title().find("XMLTV URL"), std::string::npos);
         host::set_keyboard_text("https://guide.invalid/custom.xml");
+        test::typing_frame(keys, model);
         settle(model);
         ptv::GuideSheet sheet(shared);
         sheet.open(first, feedback);
@@ -769,8 +773,10 @@ TEST_F(GuideTest, OverrideAndMatchingInvalidateOldGuideAndSurviveOfflineRestart)
         input = {};
         input.pressed = hui::action_bit(hui::Action::confirm);
         sheet.handle(input, feedback);
+        test::typing_frame(keys, model);
         EXPECT_NE(host::keyboard_title().find("XMLTV channel ID"), std::string::npos);
         host::set_keyboard_text("news");
+        test::typing_frame(keys, model);
         settle(model);
         EXPECT_EQ(model.guide().programmes(first).size(), 2u);
         EXPECT_FALSE(model.set_guide_mapping("unknown-channel", "news"));
