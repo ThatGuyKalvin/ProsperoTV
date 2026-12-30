@@ -27,15 +27,16 @@ ProsperoTV builds on and acknowledges:
 
 ## Native build dependencies
 
-The programme guide uses [Expat](https://github.com/libexpat/libexpat) 2.8.5
+The programme guide and DASH reader use [Expat](https://github.com/libexpat/libexpat) 2.8.5
 (MIT), built by `tools/setup-guide-dependencies.sh` from the upstream release
 with SHA-256 `1e727b8933ec51a77a9a9d9afcf8e688bce45d907c13e36ab7393fe36e703182`.
 General entity and DTD processing are disabled. The release's full license is
-included in the application at `assets/licenses/Expat-MIT.txt`. XMLTV gzip
-decompression uses the existing zlib dependency.
+included in the application at `assets/licenses/Expat-MIT.txt`. XMLTV and
+TTML gzip decompression use the existing zlib dependency.
 
-Channel logos use libpng 1.6.43 (PNG Reference Library License) and
-libjpeg-turbo 3.0.2 (IJG, BSD and zlib licenses) from the same pinned PacBrew
+Channel logos and IMSC image subtitles use libpng 1.6.43 (PNG Reference
+Library License). Channel logos also use libjpeg-turbo 3.0.2 (IJG, BSD and
+zlib licenses) from the same pinned PacBrew
 prefix. Their license notices are included in `assets/licenses/`. This
 software is based in part on the work of the Independent JPEG Group.
 
@@ -102,8 +103,14 @@ The interface in `opengl-ui/` is not part of a release yet. Its build adds:
 - [miniz](https://github.com/richgel999/miniz) 3.0.2, MIT, in
   `opengl-ui/ps5/third_party/miniz/` with its license and the hashes of its
   files: the self-update helper unpacks releases with it.
-- [curl](https://curl.se/) (curl license), [OpenSSL](https://www.openssl.org/)
-  (Apache-2.0), [libpsl](https://github.com/rockdaboot/libpsl) (MIT),
+- [curl](https://curl.se/) 8.24.0 (curl license),
+  [nghttp2](https://github.com/nghttp2/nghttp2) 1.72.0 (MIT),
+  [nghttp3](https://github.com/ngtcp2/nghttp3) 1.20.0 (MIT) and
+  [ngtcp2](https://github.com/ngtcp2/ngtcp2) 1.27.0 (MIT) provide the PS5 HTTP
+  client. `opengl-ui/tools/setup-curl-ps5.sh` verifies the source archives
+  and packages their licenses in `assets/licenses/`.
+- [OpenSSL](https://www.openssl.org/) (Apache-2.0),
+  [libpsl](https://github.com/rockdaboot/libpsl) (MIT),
   [zlib](https://zlib.net/) (zlib license) and
   [Zstandard](https://github.com/facebook/zstd) (BSD-3-Clause), linked from
   the PacBrew prefix described below: every request the interface makes, and

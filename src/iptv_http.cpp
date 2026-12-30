@@ -4,6 +4,10 @@
 
 #include "iptv_http.h"
 
+#if __has_include("tv_http.h")
+#include "tv_http.h"
+#endif
+
 #include <atomic>
 #include <charconv>
 #include <cctype>
@@ -15,7 +19,8 @@
 
 namespace iptv::http
 {
-bool ParseStreamRange(std::string_view headers, int status, std::int64_t offset, std::int64_t *size)
+bool ParseStreamRange(std::string_view headers, int status, std::int64_t offset, std::int64_t *size,
+                      std::int64_t last_byte)
 {
     if (!size || headers.size() > 65536 || offset < -1)
         return false;
@@ -63,6 +68,8 @@ bool ParseStreamRange(std::string_view headers, int status, std::int64_t offset,
             range = value;
         }
     }
+    if (last_byte >= 0 && (offset < 0 || last_byte < offset || status != 206))
+        return false;
     if (status == 200 && offset <= 0 && !have_range)
     {
         *size = length;
@@ -86,6 +93,8 @@ bool ParseStreamRange(std::string_view headers, int status, std::int64_t offset,
     // Some providers redundantly describe the entire file in a 200 response.
     // This is usable at the start, but cannot satisfy a seek into the file.
     if (status == 200 && (offset > 0 || first != 0 || total <= 0 || last != total - 1))
+        return false;
+    if (last_byte >= 0 && (last != last_byte || total < 0))
         return false;
     *size = total;
     return true;
@@ -572,26 +581,28 @@ bool ExtraHeadersForRequest(const RequestHeaders &headers, std::vector<NamedHead
     return true;
 }
 
+std::string RequestOrigin(const char *url)
+{
+    if (!IsSupportedUrl(url))
+        return {};
+    const std::string_view value(url);
+    const auto start = value.find("://") + 3;
+    auto authority = std::string(value.substr(0, value.find_first_of("/?#", start)));
+    for (char &c : authority)
+        c = LowerAscii(c);
+    const std::string_view port = authority.starts_with("https:") ? ":443" : ":80";
+    if (authority.ends_with(port))
+        authority.resize(authority.size() - port.size());
+    return authority;
+}
+
 RequestHeaders HeadersForUrl(const char *original, const char *target,
                              const RequestHeaders &headers)
 {
-    const auto origin = [](const char *url) -> std::string
-    {
-        if (!IsSupportedUrl(url))
-            return {};
-        const std::string_view value(url);
-        const auto start = value.find("://") + 3;
-        auto authority = std::string(value.substr(0, value.find_first_of("/?#", start)));
-        for (char &c : authority)
-            c = LowerAscii(c);
-        const std::string_view port = authority.starts_with("https:") ? ":443" : ":80";
-        if (authority.ends_with(port))
-            authority.resize(authority.size() - port.size());
-        return authority;
-    };
     RequestHeaders result = headers;
-    const auto from = origin(headers.credential_origin ? headers.credential_origin : original);
-    if (from.empty() || from != origin(target))
+    const auto from =
+        RequestOrigin(headers.credential_origin ? headers.credential_origin : original);
+    if (from.empty() || from != RequestOrigin(target))
     {
         result.cookie = nullptr;
         result.authorization = nullptr;
@@ -1064,7 +1075,17 @@ int ConfigureRequest(int request, const char *accept, std::uint32_t receive_time
     }
     if (result >= 0 && headers && headers->byte_offset >= 0)
     {
-        const std::string range = "bytes=" + std::to_string(headers->byte_offset) + "-";
+        std::string range = "bytes=" + std::to_string(headers->byte_offset) + "-";
+        if (headers->byte_end >= 0)
+        {
+            if (headers->byte_end < headers->byte_offset)
+                return -1;
+            range += std::to_string(headers->byte_end);
+            result =
+                sceHttpAddRequestHeader(request, "Accept-Encoding", "identity", kHeaderOverwrite);
+            if (result < 0)
+                return result;
+        }
         result = sceHttpAddRequestHeader(request, "Range", range.c_str(), kHeaderOverwrite);
     }
     return result;
@@ -1393,8 +1414,20 @@ FetchResult GetList(const char *url, const ListSink &sink, std::size_t max_bytes
     return {status, bytes, http_status, status == Status::ok ? 0 : result};
 }
 
-Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
-                  const RequestHeaders *headers)
+static int PrepareStream(const char *url, const char *accept, const RequestHeaders &headers,
+                         StreamRequest *stream)
+{
+    stream->connection = sceHttpCreateConnectionWithURL(g_http_template, url, 0);
+    if (stream->connection < 0)
+        return stream->connection;
+    stream->request = sceHttpCreateRequestWithURL(stream->connection, kHttpMethodGet, url, 0);
+    if (stream->request < 0)
+        return stream->request;
+    return ConfigureRequest(stream->request, accept, kStreamReceiveTimeoutUsec, &headers);
+}
+
+static Status OpenStreamRequest(const char *url, const char *accept, StreamRequest *stream,
+                                const RequestHeaders *headers, StreamRequest *pending)
 {
     if (!stream)
         return Status::invalid_argument;
@@ -1417,24 +1450,18 @@ Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
     for (;;)
     {
         stream->http_status = 0;
-        stream->connection = sceHttpCreateConnectionWithURL(g_http_template, history.Current(), 0);
-        if (stream->connection < 0)
-        {
-            stream->native_error = stream->connection;
-            return Status::request_failed;
-        }
-        stream->request =
-            sceHttpCreateRequestWithURL(stream->connection, kHttpMethodGet, history.Current(), 0);
-        if (stream->request < 0)
-        {
-            stream->native_error = stream->request;
-            CloseStream(stream);
-            return Status::request_failed;
-        }
         const auto scoped =
             headers ? HeadersForUrl(url, history.Current(), *headers) : RequestHeaders{};
-        int result =
-            ConfigureRequest(stream->request, accepted, kStreamReceiveTimeoutUsec, &scoped);
+        int result = 0;
+        if (pending && pending->request >= 0 && history.count == 1 &&
+            std::strcmp(pending->effective_url, url) == 0)
+        {
+            stream->connection = pending->connection;
+            stream->request = pending->request;
+            *pending = {};
+        }
+        else
+            result = PrepareStream(history.Current(), accepted, scoped, stream);
         if (result >= 0)
             result = sceHttpSendRequest(stream->request, nullptr, 0);
         if (result >= 0)
@@ -1459,9 +1486,9 @@ Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
             const bool have_headers =
                 sceHttpGetAllResponseHeaders(stream->request, &response, &response_bytes) >= 0 &&
                 response;
-            if (!ParseStreamRange(have_headers ? std::string_view(response, response_bytes)
-                                               : std::string_view{},
-                                  stream->http_status, scoped.byte_offset, &stream->size))
+            if (!ParseStreamRange(
+                    have_headers ? std::string_view(response, response_bytes) : std::string_view{},
+                    stream->http_status, scoped.byte_offset, &stream->size, scoped.byte_end))
             {
                 CloseStream(stream);
                 return Status::http_status_error;
@@ -1480,6 +1507,35 @@ Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
             return Status::redirect_error;
         }
     }
+}
+
+Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
+                  const RequestHeaders *headers)
+{
+    return OpenStreamRequest(url, accept, stream, headers, nullptr);
+}
+
+Status SegmentReader::Open(const char *url, const char *following, StreamRequest *stream,
+                           const char *accept)
+{
+    const auto status = OpenStreamRequest(url, accept, stream, headers_, &next_);
+#if __has_include("tv_http.h")
+    // A retry of the current segment may already have its successor queued.
+    if (status == Status::ok && following && next_.request < 0 &&
+        tv_http_multiplexed(stream->request) && std::strcmp(url, stream->effective_url) == 0 &&
+        RequestOrigin(url) == RequestOrigin(following))
+    {
+        const auto scoped = headers_ ? HeadersForUrl(url, following, *headers_) : RequestHeaders{};
+        if (!CopyText(next_.effective_url, sizeof(next_.effective_url), following,
+                      std::strlen(following)) ||
+            PrepareStream(following, accept, scoped, &next_) < 0 ||
+            tv_http_queue(next_.request) < 0)
+            CloseStream(&next_);
+    }
+#else
+    (void)following;
+#endif
+    return status;
 }
 
 int ReadStream(StreamRequest *stream, void *buffer, std::size_t bytes)
@@ -1572,6 +1628,11 @@ Status OpenStream(const char *url, const char *, StreamRequest *stream, const Re
     if (!CopyText(stream->effective_url, sizeof(stream->effective_url), url, length))
         return Status::invalid_argument;
     return Status::platform_unavailable;
+}
+
+Status SegmentReader::Open(const char *url, const char *, StreamRequest *stream, const char *accept)
+{
+    return OpenStream(url, accept, stream, headers_);
 }
 
 int ReadStream(StreamRequest *, void *, std::size_t)

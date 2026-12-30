@@ -17,6 +17,7 @@ OPENGL_SDK := .deps/ps5-opengl/current
 FFMPEG := .deps/ffmpeg-audio/root
 EXPAT := .deps/expat/ps5
 TEXT := .deps/text-native
+HTTP := .deps/http-ps5/root
 
 APP_DEFINITIONS := GL_GLEXT_PROTOTYPES=1 IPTV_AUTOTEST_ENABLED=$(IPTV_AUTOTEST) IPTV_PROBE=0
 APP_DEFINITIONS += IPTV_REMOTE_CAPTURE=$(IPTV_REMOTE_CAPTURE)
@@ -26,8 +27,10 @@ APP_STATIC_ARCHIVES := $(TEXT)/lib/libharfbuzz.a $(EXPAT)/lib/libexpat.a $(FFMPE
 	$(FFMPEG)/lib/libavutil.a .deps/ps5-opengl/libps5opengl-group.a
 APP_IMPORT_STUBS := $(OPENGL_SDK)/lib/libSceAgc.so $(OPENGL_SDK)/lib/libSceAgcDriver.so
 APP_RUNTIME_MODULES ?=
-# libcurl with OpenSSL: every request the app makes, and the update kit.
-PACBREW_PACKAGES ?= libcurl libpng libjpeg
+# PacBrew's curl lacks HTTP/2 and HTTP/3. Keep its TLS and compression libraries.
+APP_INCLUDE_PATHS += $(HTTP)/include
+APP_STATIC_ARCHIVES += $(addprefix $(HTTP)/lib/lib,curl.a nghttp2.a nghttp3.a ngtcp2.a ngtcp2_crypto_ossl.a)
+PACBREW_PACKAGES ?= openssl libpsl libzstd zlib libpng libjpeg
 PACBREW_INCLUDE_PATHS := include include/harfbuzz include/fribidi
 PACBREW_STATIC_ARCHIVES := lib/libsqlite3.a lib/libfribidi.a
 BUILD_JOBS ?= $(shell nproc 2>/dev/null || echo 2)
@@ -38,7 +41,7 @@ export PACBREW_PACKAGES PACBREW_INCLUDE_PATHS PACBREW_STATIC_ARCHIVES
 
 RUNTIME := runtime/libc.prx
 
-.PHONY: all app deps opengl audio text libc clean
+.PHONY: all app deps opengl audio http text libc clean
 
 all: app
 
@@ -64,9 +67,12 @@ audio:
 text:
 	@bash tools/setup-native-text.sh
 
-deps: opengl audio text
+http: audio
+	@bash tools/setup-curl-ps5.sh
 
-app: $(RUNTIME) opengl audio text
+deps: opengl http text
+
+app: $(RUNTIME) deps
 	@printf '%s\n' '==> [app] Compiling, linking, signing, and assembling the app folder'
 	@bash tools/build.sh Folder
 

@@ -10,6 +10,9 @@
 
 namespace iptv
 {
+// The same allocation and logging limits apply to all demuxers.
+void ConfigureMediaDemux();
+
 // All callbacks run on the caller's thread. Read returns bytes, 0 at EOF or
 // -1 on failure. Seek is absolute; size returns -1 when unknown.
 struct MediaInput

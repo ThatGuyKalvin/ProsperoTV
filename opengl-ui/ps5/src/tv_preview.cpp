@@ -5,6 +5,7 @@
 #include "tv/platform.hpp"
 #include "tv/diag.hpp"
 #include "tv_http.h"
+#include "tv_http_version.hpp"
 #include "iptv_hls.h"
 #include "iptv_stream.h"
 #include "update_kit/console_curl.h"
@@ -97,6 +98,9 @@ bool download(const std::string &original, const iptv::http::RequestHeaders &hea
             if (value && *value)
                 fields = curl_slist_append(fields, (std::string(name) + ": " + value).c_str());
         console_curl_setup(curl);
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION,
+                         tv::http::preferred(iptv::http::RequestOrigin(url.c_str()),
+                                             curl_version_info(CURLVERSION_NOW)->features));
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_USERAGENT,
                          scoped.user_agent && *scoped.user_agent ? scoped.user_agent

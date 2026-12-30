@@ -26,6 +26,7 @@ struct Request
     unsigned count = 0;        // of this path, from 1
     std::uint64_t at_us = 0;   // console clock
     std::string authorization; // as sent
+    std::string version;       // HTTP version on the request line
 };
 
 // What to answer. Positions (drop_at, stall_at) are in the whole body, not in the reply.
@@ -41,6 +42,8 @@ struct Reply
     bool silent = false;         // accepts the request and never answers
     double bytes_per_second = 0; // of the console's clock; 0 is as fast as it goes
     std::int64_t burst = 0;      // sent at once before that rate applies
+    bool chunked = false;        // HTTP transfer chunks independent of media boundaries
+    std::shared_ptr<std::atomic<bool>> release{}; // resume at stall_at when true
 };
 
 using Handler = std::function<Reply(const Request &)>;

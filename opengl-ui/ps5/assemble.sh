@@ -56,6 +56,7 @@ for tool in build.sh build-host-tools.sh ninja-build.sh prepare-opengl.sh fetch-
 done
 cp "$proto/ps5/Makefile" "$out/Makefile"
 cp "$proto/tools/setup-native-text.sh" "$out/tools/"
+cp "$proto/tools/setup-curl-ps5.sh" "$out/tools/"
 cp "$proto/ps5/check_console_imports.py" "$proto/ps5/console-imports.txt" "$out/tools/"
 # The two programs the app sends to the payload loader: upstream Lapy's
 # helper (fetched and built at its pinned commit) and the self-update helper.
@@ -131,7 +132,7 @@ fi
 
 # The setup scripts link only in a checkout, and some of the tree's are the kit's: done for it here.
 USE_CCACHE=${USE_CCACHE:-1} python3 "$proto/../tools/deps_store.py" link --root "$out" \
-    native pacbrew ps5-opengl ffmpeg-ps5 expat-ps5 text-ps5 lapy
+    native pacbrew ps5-opengl ffmpeg-ps5 curl-ps5 expat-ps5 text-ps5 lapy
 
 python3 "$proto/ps5/patch_tree.py" "$out"
 python3 "$proto/ps5/keep_mtimes.py" restore "$out"

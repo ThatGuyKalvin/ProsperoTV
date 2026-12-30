@@ -130,6 +130,7 @@ struct Subtitles::State
     mutable std::mutex mutex;
     std::vector<SubtitleTrack> tracks;
     std::uint32_t selected = 0;
+    std::uint64_t revision = 0;
     SubtitleError error = SubtitleError::none;
     AVCodecContext *decoder = nullptr;
     AVPacket *packet = nullptr;
@@ -181,6 +182,8 @@ struct Subtitles::State
             error = SubtitleError::unavailable;
             return false;
         }
+        if (entry->info.codec == SubtitleCodec::ttml)
+            return true; // The DASH reader resolves document timing and decodes images.
         const auto *codec = avcodec_find_decoder(codec_id(entry->info.codec));
         if (codec)
             decoder = avcodec_alloc_context3(codec);
@@ -303,6 +306,42 @@ SubtitleState Subtitles::state() const
         out.tracks.push_back(track.info);
     return out;
 }
+Subtitles::Selection Subtitles::selection() const
+{
+    std::lock_guard lock(state_->mutex);
+    return {state_->selected, state_->revision};
+}
+void Subtitles::report_error(Selection request, SubtitleError error)
+{
+    std::lock_guard lock(state_->mutex);
+    if (request.id && request.id == state_->selected && request.revision == state_->revision)
+        state_->error = error;
+}
+bool Subtitles::push_cue(Selection request, SubtitleCue cue)
+{
+    std::lock_guard lock(state_->mutex);
+    auto &s = *state_;
+    if (!request.id || s.selected != request.id || s.revision != request.revision || !s.track() ||
+        s.track()->info.codec != SubtitleCodec::ttml)
+        return false;
+    if (cue.start_us < 0 || cue.end_us <= cue.start_us || cue.end_us <= s.clock)
+        return true;
+    std::size_t bytes = sizeof(SubtitleCue) + cue.text.size();
+    for (const auto &image : cue.bitmaps)
+        bytes += image.argb.size() * sizeof(std::uint32_t);
+    s.expire(false);
+    if (cue.text.size() > kMaxText || bytes > kMaxCueBytes || s.cues.size() >= 512 ||
+        bytes > kMaxQueueBytes - s.queued_bytes)
+    {
+        s.error = SubtitleError::limit;
+        return false;
+    }
+    const auto end = cue.end_us;
+    s.cues.push_back({std::make_shared<SubtitleCue>(std::move(cue)), end, bytes, false});
+    s.queued_bytes += bytes;
+    s.error = SubtitleError::none;
+    return true;
+}
 bool Subtitles::select(std::uint32_t id)
 {
     std::lock_guard lock(state_->mutex);
@@ -310,6 +349,8 @@ bool Subtitles::select(std::uint32_t id)
     if (id && std::none_of(s.tracks.begin(), s.tracks.end(),
                            [&](const auto &track) { return track.info.id == id; }))
         return false;
+    if (!id || id != s.selected || s.error != SubtitleError::none)
+        ++s.revision;
     if (id == s.selected && s.error == SubtitleError::none)
         return true;
     s.selected = id;

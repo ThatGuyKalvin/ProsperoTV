@@ -398,7 +398,7 @@ jobs:
       - name: Install the toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install --yes clang-18 lld-18 llvm-18 ninja-build cmake make ccache pkg-config curl tar xz-utils bzip2 ffmpeg libssl-dev
+          sudo apt-get install --yes clang-18 lld-18 llvm-18 ninja-build cmake make ccache pkg-config curl tar xz-utils bzip2 ffmpeg libssl-dev libpng-dev zlib1g-dev
 
       - name: Restore compiler cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4

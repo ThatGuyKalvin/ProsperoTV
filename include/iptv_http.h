@@ -89,6 +89,7 @@ struct RequestHeaders
     // points its segments or streams at another host.
     const char *credential_origin = nullptr;
     const char *extra_headers = nullptr; // bounded LF-separated Name: value lines; origin-scoped
+    std::int64_t byte_end = -1;          // Inclusive end for DASH index and media ranges.
 };
 
 struct NamedHeader
@@ -101,8 +102,8 @@ bool ParseExtraHeaders(std::string_view text, std::vector<NamedHeader> *fields =
 bool ExtraHeadersForRequest(const RequestHeaders &headers, std::vector<NamedHeader> *fields);
 
 // Validate a ranged response before the demuxer interprets its first byte.
-bool ParseStreamRange(std::string_view headers, int status, std::int64_t offset,
-                      std::int64_t *size);
+bool ParseStreamRange(std::string_view headers, int status, std::int64_t offset, std::int64_t *size,
+                      std::int64_t last_byte = -1);
 
 // Portal credentials belong only to the origin that was asked. Redirects
 // may still reach a CDN, but must not forward a MAC cookie or bearer token.
@@ -116,6 +117,9 @@ struct RequestControl
     // Who may have the request aborted (CancelActivePlaylistRequest); null for nobody.
     const void *owner = nullptr;
 };
+
+// Normalized scheme, host and port only. Empty for an invalid URL.
+std::string RequestOrigin(const char *url);
 
 // Input policy only; it performs no network access.
 bool IsSupportedPlaylistUrl(const char *url);
@@ -209,6 +213,29 @@ Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
                   const RequestHeaders *headers = nullptr);
 int ReadStream(StreamRequest *stream, void *buffer, std::size_t bytes);
 void CloseStream(StreamRequest *stream);
+
+// One media playlist, in sequence. Only the current response is handed to
+// the demuxer. On multiplexed connections one following segment can start
+// while this one is still arriving.
+class SegmentReader
+{
+  public:
+    explicit SegmentReader(const RequestHeaders *headers) : headers_(headers)
+    {
+    }
+    ~SegmentReader()
+    {
+        CloseStream(&next_);
+    }
+    SegmentReader(const SegmentReader &) = delete;
+    SegmentReader &operator=(const SegmentReader &) = delete;
+    Status Open(const char *url, const char *following, StreamRequest *stream,
+                const char *accept = "video/mp2t, */*");
+
+  private:
+    const RequestHeaders *headers_;
+    StreamRequest next_;
+};
 
 } // namespace iptv::http
 
