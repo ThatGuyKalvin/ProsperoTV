@@ -596,7 +596,7 @@ class Preview
             if (ptv::save_settings(options_.data, app_->settings()))
                 settings_ = app_->settings();
             else
-                app_->remote_notice("Could not save settings. Try again.");
+                app_->remote_notice(ptv::tr("Couldn't save the settings. Try again."));
         }
         if (const auto request = app_->take_storage_request();
             request.action != ptv::StorageAction::none)

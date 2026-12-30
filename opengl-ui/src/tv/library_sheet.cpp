@@ -61,11 +61,11 @@ void LibrarySheet::sync()
         else
         {
             for (const char *title :
-                 {"Rename channel", "Use provider name", "Hide channel", "Move up", "Move down",
-                  "Reset list order", "Hidden channels"})
+                 {tr("Rename channel"), tr("Use provider name"), tr("Hide channel"), tr("Move up"),
+                  tr("Move down"), tr("Reset list order"), tr("Hidden channels")})
             {
                 ui::ListItem row;
-                row.title = tr(title);
+                row.title = title;
                 const auto action = rows.size();
                 const bool ranked =
                     model.group() == Group::recently_added || model.group() == Group::most_watched;
@@ -86,7 +86,7 @@ void LibrarySheet::sync()
     all.title = folders_ ? tr("All favorites") : tr("All provider categories");
     if (!folders_ && !category_path_.empty())
     {
-        all.title = tr("Browse all in ") + label_text(category_path_);
+        all.title = locale::fill(tr("Browse all in %s"), {label_text(category_path_)});
         all.value = model.category_hidden(category_path_) ? tr("Hidden") : "";
     }
     rows.push_back(std::move(all));
@@ -449,15 +449,15 @@ void LibrarySheet::draw_number_pad(ui::Canvas &canvas) const
     ui::text(draw, fonts.regular, tr("Watch a channel in the current list"), 630, 220, 24,
              shared_.theme.text_muted);
     ui::text(draw, fonts.mono, number_.empty() ? "_" : number_, 630, 295, 48, shared_.theme.text);
-    const char *keys[] = {"1", "2", "3", "4",      "5",     "6",     "7",   "8",
-                          "9", ".", "0", "Delete", "Clear", "Watch", "Back"};
+    const char *keys[] = {"1", "2", "3", "4",          "5",         "6",         "7",       "8",
+                          "9", ".", "0", tr("Delete"), tr("Clear"), tr("Watch"), tr("Back")};
     for (int i = 0; i < 15; ++i)
     {
         const float x = 630.0f + static_cast<float>(i % 3) * 220.0f;
         const float y = 330.0f + static_cast<float>(i / 3) * 108.0f;
         draw.rounded_rect({x, y, 200, 88}, 16,
                           i == number_key_ ? tone::accent : shared_.theme.surface);
-        ui::text(draw, fonts.semibold, tr(keys[i]), x + 100, y + 56, 30,
+        ui::text(draw, fonts.semibold, keys[i], x + 100, y + 56, 30,
                  i == number_key_ ? tone::ink : shared_.theme.text, gfx::Align::center);
     }
     const ui::Hint hints[] = {{ui::Button::cross, tr("Choose")},
@@ -518,13 +518,13 @@ void LibrarySheet::draw(ui::Canvas &canvas) const
         draw_hint_row(draw, fonts, number, 1, 1180, 340, hint_layout(182, 30, 24));
     }
     const ui::Hint folder_hints[] = {{ui::Button::cross, tr("Open")},
-                                     {ui::Button::square, tr("Add/remove channel")},
+                                     {ui::Button::square, tr("Add or remove channel")},
                                      {ui::Button::triangle, tr("New favorite folder")},
                                      {ui::Button::options, tr("Delete")},
                                      {ui::Button::circle, tr("Back")}};
     const ui::Hint category_hints[] = {{ui::Button::cross, tr("Open")},
-                                       {ui::Button::square, tr("Show / Hide")},
-                                       {ui::Button::triangle, tr("Normal / PIN / Kids")},
+                                       {ui::Button::square, tr("Show or hide")},
+                                       {ui::Button::triangle, tr("Protection")},
                                        {ui::Button::circle, tr("Back")}};
     draw_hint_row(draw, fonts, folders_ ? folder_hints : category_hints, folders_ ? 5 : 4, 400,
                   1120, hint_layout(908));

@@ -8,7 +8,6 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <initializer_list>
 
 namespace ptv::locale
 {
@@ -43,23 +42,6 @@ Language language()
 constexpr const char *kFrenchGroup = "\xe2\x80\xaf";
 // FSI ... PDI keep a value's direction apart from the RTL text around it.
 constexpr const char *kIsolate = "\xe2\x81\xa8", *kPopIsolate = "\xe2\x81\xa9";
-
-// The wording with each "%s" replaced by the next value, isolated in RTL.
-std::string put(const char *wording, std::initializer_list<std::string> values)
-{
-    std::string text;
-    auto next = values.begin();
-    for (const char *at = wording; *at; ++at)
-        if (at[0] == '%' && at[1] == 's')
-        {
-            ++at;
-            if (next != values.end())
-                text += isolate(*next++);
-        }
-        else
-            text += *at;
-    return text;
-}
 
 // Short month names, CLDR's abbreviated format forms.
 constexpr const char *kMonths[languages][12] = {
@@ -137,9 +119,44 @@ std::string number(std::uint64_t n)
     return text;
 }
 
-std::string count(const char *one, const char *other, std::uint64_t n)
+std::string fill(const char *wording, const std::vector<std::string> &values)
 {
-    return put(tr_plural(one, other, n).c_str(), {number(n)});
+    if (values.empty())
+        return wording;
+    std::string text;
+    std::size_t next = 0;
+    for (const char *at = wording; *at; ++at)
+    {
+        if (at[0] != '%')
+        {
+            text += *at;
+            continue;
+        }
+        const bool placed = at[1] >= '1' && at[1] <= '9' && at[2] == '$' && at[3] == 's';
+        if (at[1] == '%')
+        {
+            text += '%';
+            ++at;
+        }
+        else if (placed || at[1] == 's' || at[1] == 'u' || at[1] == 'd')
+        {
+            const auto value = placed ? static_cast<std::size_t>(at[1] - '1') : next++;
+            if (value < values.size())
+                text += isolate(values[value]);
+            at += placed ? 3 : 1;
+        }
+        else
+            text += '%'; // "Zoom 125%"
+    }
+    return text;
+}
+
+std::string count(const char *one, const char *other, std::uint64_t n,
+                  const std::vector<std::string> &more)
+{
+    std::vector<std::string> values{number(n)};
+    values.insert(values.end(), more.begin(), more.end());
+    return fill(tr_plural(one, other, n).c_str(), values);
 }
 
 std::string time_of_day(std::int64_t unix)
@@ -194,13 +211,13 @@ std::string updated(std::int64_t unix, std::int64_t now)
     case Day::unknown:
         return {};
     case Day::today:
-        return put(tr("Updated %s"), {time_of_day(unix)});
+        return fill(tr("Updated %s"), {time_of_day(unix)});
     case Day::yesterday:
         return tr("Updated yesterday");
     case Day::other:
         break;
     }
-    return put(tr("Updated %s"), {day_month(unix, now)});
+    return fill(tr("Updated %s"), {day_month(unix, now)});
 }
 
 std::string list_from(std::int64_t unix, std::int64_t now)
@@ -208,15 +225,15 @@ std::string list_from(std::int64_t unix, std::int64_t now)
     const Day day = which_day(unix, now);
     if (day == Day::unknown)
         return {};
-    return put(tr("List from %s"), {day == Day::today ? time_of_day(unix) : day_month(unix, now)});
+    return fill(tr("List from %s"), {day == Day::today ? time_of_day(unix) : day_month(unix, now)});
 }
 
 std::string duration(unsigned minutes)
 {
     if (minutes < 60)
-        return put(tr("%s min"), {number(minutes)});
+        return fill(tr("%s min"), {number(minutes)});
     if (minutes % 60 == 0)
-        return put(tr("%s h"), {number(minutes / 60)});
-    return put(tr("%s h %s min"), {number(minutes / 60), number(minutes % 60)});
+        return fill(tr("%s h"), {number(minutes / 60)});
+    return fill(tr("%s h %s min"), {number(minutes / 60), number(minutes % 60)});
 }
 } // namespace ptv::locale

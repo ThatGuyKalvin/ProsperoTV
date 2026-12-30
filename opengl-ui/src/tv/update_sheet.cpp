@@ -6,6 +6,7 @@
 #include "tv/update_sheet.hpp"
 
 #include "tv/draw.hpp"
+#include "tv/locale_format.hpp"
 #include "ui/components/overlay.hpp"
 #include "ui/glyphs.hpp"
 
@@ -456,7 +457,7 @@ void UpdateSheet::update(float dt, ui::Feedback &feedback)
         case UpdatePhase::cancelled:
             platform::update_finish();
             if (stage_ == Stage::cancelling)
-                shared_.toasts.push(ui::StatusKind::info, tr("Update cancelled"),
+                shared_.toasts.push(ui::StatusKind::info, tr("Update canceled"),
                                     tr("ProsperoTV is as it was."));
             close();
             break;
@@ -791,7 +792,7 @@ void UpdateSheet::draw(ui::Canvas &canvas) const
                 tr("A newer version is on prosperostore.net. It downloads and installs here; your "
                    "sources, favorites and settings stay as they are.");
             if (offer_.size > 0)
-                detail = megabytes(offer_.size) + tr(" download");
+                detail = locale::fill(tr("%s download"), {megabytes(offer_.size)});
             break;
         case Stage::working:
             kicker = tr("UPDATING");
@@ -803,8 +804,8 @@ void UpdateSheet::draw(ui::Canvas &canvas) const
             else if (progress_.phase == UpdatePhase::downloading)
             {
                 title = tr("Downloading");
-                body =
-                    tr("Version ") + spoken(offer_.version) + tr(" is on its way to this console.");
+                body = locale::fill(tr("Version %s is on its way to this console."),
+                                    {spoken(offer_.version)});
             }
             else
             {
@@ -823,7 +824,7 @@ void UpdateSheet::draw(ui::Canvas &canvas) const
             break;
         case Stage::closing:
             kicker = tr("READY");
-            title = tr("Version ") + spoken(offer_.version) + tr(" is ready");
+            title = locale::fill(tr("Version %s is ready"), {spoken(offer_.version)});
             body =
                 tr("ProsperoTV closes now and the new version takes its place. Open it again from "
                    "the home screen.");
@@ -831,7 +832,7 @@ void UpdateSheet::draw(ui::Canvas &canvas) const
         case Stage::failed:
             kicker = tr("UPDATE");
             title = tr("It didn't work this time");
-            body = failure_ + tr(" Nothing was changed.");
+            body = locale::isolate(failure_) + " " + tr("Nothing was changed.");
             break;
         default:
             break;

@@ -10,6 +10,9 @@
 #include "tv/i18n.hpp"
 #include "tv/draw.hpp"
 #include "tv/diag.hpp"
+#include "tv/guide_sheet.hpp"
+#include "tv/share_sheet.hpp"
+#include "tv/sources_screen.hpp"
 #include "tv/remote_input.hpp"
 #include "tv/playback_osd.hpp"
 #include "iptv_input.h"
@@ -74,6 +77,18 @@ const FontSet &font_set()
 {
     static const FontSet set;
     return set;
+}
+
+// Whether the text was drawn, at any place and size: its glyphs, one after the other.
+bool drawn(const hui::gfx::DrawList &list, const hui::ui::FontRef &font, std::string_view text)
+{
+    hui::gfx::DrawList alone;
+    hui::ui::text(alone, font, text, 0, 0, 24, hui::gfx::Color{1, 1, 1, 1});
+    const auto same = [](const hui::gfx::Instance &a, const hui::gfx::Instance &b)
+    { return std::equal(std::begin(a.extra), std::end(a.extra), std::begin(b.extra)); };
+    return !alone.instances().empty() &&
+           std::search(list.instances().begin(), list.instances().end(), alone.instances().begin(),
+                       alone.instances().end(), same) != list.instances().end();
 }
 
 // Sixty channels in five kinds, enough for several rows of the grid.
@@ -267,6 +282,20 @@ class AppTest : public ::testing::Test
         }
         model_->take_notices();
         make_app();
+    }
+    // Closes the profile, lets edit change its files, and opens it again; without the app.
+    template <class Edit> void reopen(const Edit &edit)
+    {
+        app_.reset();
+        model_->close();
+        edit();
+        model_ = std::make_unique<ptv::Model>(dir_);
+        ASSERT_TRUE(model_->open());
+        for (int i = 0; i < 400 && model_->refreshing(); ++i)
+        {
+            model_->poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
     }
     int position() const
     {
@@ -650,7 +679,8 @@ TEST_F(AppTest, RtlCatalogGlyphsNavigationAndPlayerSeekAreConsistent)
             for (std::size_t at = 0; at < std::string_view(text).size();)
             {
                 const auto point = hui::gfx::next_codepoint(text, &at);
-                if (point > 0x20)
+                // An isolate keeps a path's order and draws nothing.
+                if (point > 0x20 && (point < 0x2066 || point > 0x2069))
                     EXPECT_TRUE(font_set().fonts.regular.font->has_glyph(point))
                         << entry.english << " U+" << std::hex << point;
             }
@@ -2273,7 +2303,7 @@ TEST(HintRows, ShrinkOnlyWhenTheyWouldRunPastTheirWidth)
     using hui::ui::Button;
     const auto &fonts = font_set().fonts;
     const hui::ui::Hint hints[] = {
-        {Button::options, "Record / Remind / Scheduled programmes / Update / Match XMLTV"},
+        {Button::options, "Record, remind, scheduled programs, update, match XMLTV"},
         {Button::l1, "Day", Button::r1}};
     hui::ui::HintLayout layout;
     layout.size = 30.0f;
@@ -3385,4 +3415,104 @@ TEST_F(UiSession, ContextFlagsFollowTheSettings)
     EXPECT_FALSE(shared.reduce_motion);
     EXPECT_TRUE(shared.larger_text);
     EXPECT_FALSE(other.attached());
+}
+
+TEST_F(AppTest, ScheduledProgramsShowHowEachEnded)
+{
+    reopen(
+        [&]
+        {
+            ptv::ProgrammeJobs jobs;
+            ASSERT_TRUE(jobs.open(dir_ + "/prosperotv-programmes.sqlite3"));
+            for (const auto &[title, state] :
+                 {std::pair{"Morning film", 2}, std::pair{"Evening film", 3}})
+            {
+                ptv::ProgrammeJob job;
+                job.source = 1;
+                job.channel = "one";
+                job.title = title;
+                job.start = 1000 * state;
+                job.end = job.start + 100;
+                ASSERT_TRUE(jobs.save(job));
+                ASSERT_TRUE(jobs.finish(job.id, state, ""));
+            }
+        });
+    ASSERT_EQ(model_->programme_jobs().size(), 2u);
+    ptv::Shared shared(*model_, session_, font_set().fonts, {});
+    ptv::GuideSheet sheet(shared);
+    sheet.open(model_->channel(0).id, feedback_);
+    hui::InputFrame input;
+    input.pressed = hui::action_bit(Action::menu);
+    sheet.handle(input, feedback_);
+    input = {};
+    input.nav = Direction::down;
+    sheet.handle(input, feedback_);
+    sheet.handle(input, feedback_);
+    input = {};
+    input.pressed = hui::action_bit(Action::confirm);
+    sheet.handle(input, feedback_);
+    hui::gfx::DrawList list;
+    hui::ui::Canvas canvas{list, font_set().fonts, 0, 0};
+    sheet.draw(canvas);
+    const auto &font = font_set().fonts.regular;
+    EXPECT_TRUE(drawn(list, font, "Morning film · Done"));
+    EXPECT_TRUE(drawn(list, font, "Evening film · Failed"));
+}
+
+TEST_F(AppTest, AnAccountsConnectionLimitTellsNoneFromUnknown)
+{
+    // Below 0 the provider gave no number; 0 is its "no limit".
+    for (const auto &[limit, words] :
+         {std::pair{-1, "Not supplied"}, std::pair{0, "No limit reported"}, std::pair{2, "2"}})
+    {
+        reopen(
+            [&]
+            {
+                ptv::Library library;
+                ASSERT_TRUE(library.open(dir_ + "/prosperotv-library.sqlite3"));
+                ptv::SavedSource source{40,    2,        "Account", "https://provider.invalid",
+                                        "one", "secret", {},        ptv::RefreshSchedule::manual};
+                ASSERT_TRUE(library.save_source(&source));
+                ASSERT_TRUE(library.save_account_info(source.id, {4000000000, limit, 1800000000}));
+            });
+        ptv::Shared shared(*model_, session_, font_set().fonts, {});
+        ptv::SourcesScreen screen(shared);
+        for (int i = 0; i < 60; ++i)
+            screen.update(kDt);
+        hui::gfx::DrawList list;
+        hui::ui::Canvas canvas{list, font_set().fonts, 0, 0};
+        screen.draw(canvas);
+        EXPECT_TRUE(
+            drawn(list, font_set().fonts.regular, "Connection limit: " + std::string(words)))
+            << limit;
+    }
+}
+
+TEST_F(AppTest, TheShareSummaryCountsTheUsbPlaylistsLeftOut)
+{
+    reopen(
+        [&]
+        {
+            ptv::Library library;
+            ASSERT_TRUE(library.open(dir_ + "/prosperotv-library.sqlite3"));
+            for (const std::int64_t id : {40, 41})
+            {
+                ptv::SavedSource source{
+                    id, 1,  "Drive list", "/mnt/usb0/list" + std::to_string(id) + ".m3u",
+                    {}, {}, {},           ptv::RefreshSchedule::manual};
+                ASSERT_TRUE(library.save_source(&source));
+            }
+        });
+    ptv::Shared shared(*model_, session_, font_set().fonts, {});
+    ptv::ShareSheet sheet(shared);
+    sheet.open("192.0.2.1");
+    hui::InputFrame input;
+    input.pressed = hui::action_bit(Action::confirm);
+    sheet.handle(input); // Send
+    hui::gfx::DrawList list;
+    hui::ui::Canvas canvas{list, font_set().fonts, 0, 0};
+    sheet.draw(canvas);
+    const auto &font = font_set().fonts.regular;
+    EXPECT_TRUE(drawn(list, font, "1 network source · 0 favorites"));
+    EXPECT_TRUE(drawn(list, font, "2 USB playlists skipped (not portable)."));
 }

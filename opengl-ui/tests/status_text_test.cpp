@@ -1,6 +1,7 @@
 // ProsperoTV - Status and notice codes keep their keys and their translations.
 // Copyright (C) 2026 ThatGuyKalvin
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "tv/i18n.hpp"
 #include "tv/status_text.hpp"
 #include <gtest/gtest.h>
 #include <array>
@@ -27,25 +28,6 @@ const RtlTranslation rtl_translations[] = {
 #include "tv/translations_rtl.inc"
 };
 
-// Said in English in every language at fa44ad4.
-const std::set<std::string_view> untranslated = {
-    "Choose a playlist or Xtream account in Sources to browse on-demand titles.",
-    "Loading title details...",
-    "On-demand titles from the playlist",
-    "Saved sources searched offline",
-    "Searching saved sources…",
-    "Playback position could not be saved",
-    "Programme schedules could not be opened",
-    "Set up an Xtream account in Sources.",
-    "Starting",
-    "The USB playlist is no longer available",
-    "The on-demand connection could not start.",
-    "The playlist has no titles in this list.",
-    "The provider metadata cache is full.",
-    "Title details could not be downloaded.",
-    "saved lists unavailable; refresh in Sources.",
-};
-
 TEST(StatusText, EveryKeyIsKnownToTheTranslations)
 {
     std::set<std::string_view> known;
@@ -60,7 +42,22 @@ TEST(StatusText, EveryKeyIsKnownToTheTranslations)
         if (!known.contains(key))
             unknown.emplace(key);
     }
-    EXPECT_EQ(unknown, untranslated);
+    EXPECT_TRUE(unknown.empty()) << *unknown.begin();
+}
+
+// A job saved before a wording changed still reads in the interface's language.
+TEST(StatusText, AJobsSavedResultIsWordedAndAPathIsNot)
+{
+    ptv::set_console_language(4);
+    const auto now = ptv::job_result_text("Parental controls locked this program");
+    EXPECT_NE(now, "Parental controls locked this program");
+    EXPECT_EQ(ptv::job_result_text("Parental controls locked this programme"), now);
+    // A path that is also a key of the interface stays as it is.
+    EXPECT_EQ(ptv::job_result_text("Settings"), "Settings");
+    ptv::set_console_language(1);
+    EXPECT_EQ(ptv::job_result_text("Parental controls locked this programme"),
+              "Parental controls locked this program");
+    EXPECT_EQ(ptv::job_result_text("/mnt/usb0/show.ts"), "/mnt/usb0/show.ts");
 }
 
 TEST(StatusText, EveryCodeHasAKey)

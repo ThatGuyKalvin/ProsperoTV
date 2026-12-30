@@ -96,7 +96,7 @@ SearchSheet::SearchSheet(Shared &shared) : shared_(shared)
     field_.style.max_rows = 0;
     field_.style.exits.down = true;
     field_.style.exits.left = true; // to the results, for a remote without L1
-    field_.set_placeholder(tr("Channels, movies, shows, programmes"));
+    field_.set_placeholder(tr("Channels, movies, shows, programs"));
     field_.set_bounds({area.x, y, area.w, kFieldHeight});
     y += kFieldHeight + 46.0f;
 
@@ -613,9 +613,9 @@ void SearchSheet::draw_results(ui::Canvas &canvas) const
     ui::text(canvas.list, canvas.fonts.semibold, tr("Search results"), kMargin + 24, 170, 32,
              theme.text);
     ui::text(canvas.list, canvas.fonts.regular,
-             tr("All saved sources / channel filters apply to live channels"), kMargin + 24, 205,
+             tr("All saved sources · Channel filters apply to live channels"), kMargin + 24, 205,
              20, theme.text_muted);
-    const char *kinds[] = {"Live", "Movie", "TV show", "Programme"};
+    const char *kinds[] = {tr("Live"), tr("Movie"), tr("TV show"), tr("Program")};
     for (int i = result_top_; i < int(results_.size()) && i < result_top_ + 7; ++i)
     {
         const auto &result = results_[i];
@@ -624,7 +624,7 @@ void SearchSheet::draw_results(ui::Canvas &canvas) const
         canvas.list.bordered_rect({kMargin + 12, y, 936, 78}, 12,
                                   kWhite.with_alpha(focused ? .15f : .03f), focused ? 2 : 0,
                                   theme.text);
-        ui::text(canvas.list, canvas.fonts.semibold, tr(kinds[unsigned(result.kind)]), kMargin + 26,
+        ui::text(canvas.list, canvas.fonts.semibold, kinds[unsigned(result.kind)], kMargin + 26,
                  y + 32, 18, tone::accent);
         const auto &title = face_for(canvas.fonts, canvas.fonts.semibold, result.title);
         const auto description = search_result_line(result);

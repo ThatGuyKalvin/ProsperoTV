@@ -98,6 +98,13 @@ const VodScreen::Row *VodScreen::focused() const
     const int focus = shared_.model.view.vod_focus;
     return focus >= 0 && static_cast<std::size_t>(focus) < rows_.size() ? &rows_[focus] : nullptr;
 }
+bool VodScreen::focused_plays() const
+{
+    const Row *row = focused();
+    return row && (row->kind == Kind::resume ||
+                   (row->kind == Kind::item &&
+                    shared_.model.view.vod_kind != static_cast<int>(VodKind::series)));
+}
 void VodScreen::sync()
 {
     auto &model = shared_.model;
@@ -156,8 +163,10 @@ void VodScreen::sync()
             auto label =
                 std::string(tr("Continue")) + " · " + std::string(catalog[resume->index].name);
             if (resume->position_us)
-                label += " (" + std::to_string(resume->position_us / 60000000) +
-                         tr(" min watched") + ")";
+                label += " (" +
+                         locale::count("%s min watched", "%s min watched",
+                                       resume->position_us / 60000000) +
+                         ")";
             rows_.push_back({Kind::resume, std::move(label), {}, resume->index});
         }
         if (plain && !catalog.empty())
@@ -673,8 +682,8 @@ void VodScreen::draw(ui::Canvas &canvas) const
                 const auto &details = model.vod().details(item.id);
                 metadata = details.year;
                 if (!details.rating.empty())
-                    metadata += std::string(metadata.empty() ? "" : " · ") + tr("Rating") + " " +
-                                details.rating;
+                    metadata += std::string(metadata.empty() ? "" : " · ") +
+                                locale::fill(tr("Rating %s"), {details.rating});
                 if (!details.genre.empty())
                     metadata += (metadata.empty() ? "" : " · ") + details.genre;
                 plot = details.plot;
@@ -768,7 +777,7 @@ int VodScreen::hints(ui::Hint *out, int capacity) const
     ui::Hint hints[7];
     int count = 0;
     if (!focused() || focused()->count != 0)
-        hints[count++] = {ui::Button::cross, tr("Open / Watch")};
+        hints[count++] = {ui::Button::cross, focused_plays() ? tr("Watch") : tr("Open")};
     if (shared_.model.view.vod_kind >= 0)
     {
         if (focused() && focused()->kind == Kind::item)
@@ -777,10 +786,10 @@ int VodScreen::hints(ui::Hint *out, int capacity) const
             hints[count++] = {ui::Button::touchpad, tr("Categories")};
         if (focused() && focused()->kind == Kind::category && columns() > 1)
         {
-            hints[count++] = {ui::Button::square, tr("Show / Hide")};
-            hints[count++] = {ui::Button::touchpad, tr("Normal / PIN / Kids")};
+            hints[count++] = {ui::Button::square, tr("Show or hide")};
+            hints[count++] = {ui::Button::touchpad, tr("Protection")};
         }
-        hints[count++] = {ui::Button::right_stick, tr("Filter / Sort")};
+        hints[count++] = {ui::Button::right_stick, tr("Filter and sort")};
         hints[count++] = {ui::Button::triangle, tr("Search")};
     }
     hints[count++] = {ui::Button::circle, tr("Back")};
@@ -867,10 +876,10 @@ void VodScreen::draw_filters(ui::Canvas &canvas) const
     const int sort = std::clamp(view.vod_sort, 0, kSortCount - 1);
     const bool episodes = view.vod_kind == static_cast<int>(VodKind::episodes);
     const std::string values[] = {
-        std::string(tr("Genre")) + ": " + (view.vod_genre.empty() ? tr("All") : view.vod_genre),
-        std::string(tr("Year")) + ": " + (view.vod_year.empty() ? tr("All") : view.vod_year),
-        std::string(tr("Sort")) + ": " +
-            tr(sort == 0 && episodes ? "Episode order" : kSorts[sort])};
+        locale::fill(tr("Genre: %s"), {view.vod_genre.empty() ? tr("All") : view.vod_genre}),
+        locale::fill(tr("Year: %s"), {view.vod_year.empty() ? tr("All") : view.vod_year}),
+        locale::fill(tr("Sort: %s"),
+                     {sort == 0 && episodes ? tr("Episode order") : tr(kSorts[sort])})};
     for (int i = 0; i < 3; ++i)
     {
         const float y = 310 + i * 105.0f;
@@ -910,7 +919,7 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
         details.year + (details.genre.empty() ? "" : "  /  " + details.genre) +
         (details.rating.empty()
              ? ""
-             : std::string("  /  ") + tr("Rating") + " " + details.rating + " / 10");
+             : "  /  " + locale::fill(tr("Rating %s"), {details.rating + " / 10"}));
     const auto &summary_face = face_for(canvas.fonts, canvas.fonts.regular, summary);
     ui::text(list, summary_face, summary_face.font->fit(readable(summary_face, summary), 24, 1560),
              140, 230, 24, tone::accent);
@@ -927,7 +936,7 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
     float y = 302 - detail_scroll_;
     const std::string plot = !details.plot.empty() ? details.plot
                              : model.vod().details_loading(item.id)
-                                 ? tr("Loading title details...")
+                                 ? tr("Loading title details…")
                                  : tr("No synopsis supplied by the provider.");
     const auto &plot_face = face_for(canvas.fonts, canvas.fonts.regular, plot);
     y = ui::paragraph(list, plot_face, readable(plot_face, plot), 510, y, 27, 1210, 39, kWhite,
@@ -935,14 +944,14 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
         35;
     if (!details.cast.empty())
     {
-        const std::string cast = std::string(tr("Cast")) + ": " + details.cast;
+        const std::string cast = locale::fill(tr("Cast: %s"), {details.cast});
         const auto &cast_face = face_for(canvas.fonts, canvas.fonts.regular, cast);
         ui::paragraph(list, cast_face, readable(cast_face, cast), 510, y, 24, 1210, 36,
                       shared_.theme.text_muted, 100);
     }
     list.pop_clip();
     const ui::Hint hints[] = {{ui::Button::dpad, tr("Scroll")},
-                              {ui::Button::cross, tr("Open / Watch")},
+                              {ui::Button::cross, focused_plays() ? tr("Watch") : tr("Open")},
                               {ui::Button::circle, tr("Back")}};
     ui::HintLayout layout;
     layout.size = 32.0f;

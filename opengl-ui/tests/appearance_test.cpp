@@ -59,6 +59,24 @@ TEST(Appearance, LargerFontsMeasureFitAndDrawAtTheSameScale)
     EXPECT_FALSE(ptv::load_menu_font("invalid", larger, true));
 }
 
+TEST(Appearance, TrackingSpacesArabicAndHebrewWordsToo)
+{
+    ASSERT_NE(std::getenv("KIT_FONTS"), nullptr);
+    std::string data;
+    ASSERT_TRUE(hui::save::read_file(
+        std::string(std::getenv("KIT_FONTS")) + "/inter-regular.huifont", &data, 64u << 20));
+    ptv::gfx::Font font;
+    ASSERT_TRUE(font.load(data));
+    const auto added = [&](const char *text)
+    { return font.measure(text, 26, 4) - font.measure(text, 26); };
+    EXPECT_NEAR(added("AB CD"), 16, .01);
+    EXPECT_NEAR(added("אב גד"), 16, .01);
+    EXPECT_NEAR(added("אב \u20661\u2069"), 12, .01); // an isolate draws nothing
+    EXPECT_NEAR(added("سلام"), 0, .01);              // joined letters stay joined
+    EXPECT_NEAR(added("سلام سلام"), 8, .01);
+    EXPECT_NEAR(added("سلام \u20661\u2069"), 8, .01);
+}
+
 TEST(Appearance, ShapedFontCopiesSurviveReloadMoveAndFailedLoad)
 {
     ASSERT_NE(std::getenv("KIT_FONTS"), nullptr);

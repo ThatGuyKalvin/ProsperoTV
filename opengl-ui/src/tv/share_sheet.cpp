@@ -3,6 +3,7 @@
 #include "tv/share_sheet.hpp"
 #include "tv/draw.hpp"
 #include "tv/i18n.hpp"
+#include "tv/locale_format.hpp"
 #include "iptv_ime.h"
 #include <utility>
 
@@ -97,7 +98,7 @@ void ShareSheet::handle(const InputFrame &input)
         {
             prompt_started_ = true;
             iptv_ime_request_prompt("", tr("Receiver's full SHA-256 fingerprint"),
-                                    tr("Copy all 64 hex digits from the receiving TV"), 96,
+                                    tr("Copy all 64 hex digits from the receiving console"), 96,
                                     fingerprint_result, this);
         }
         else
@@ -113,7 +114,8 @@ void ShareSheet::handle(const InputFrame &input)
         {
             if (!receive_)
             {
-                message_ = tr("Sent securely. The other TV still needs to approve the import.");
+                message_ =
+                    tr("Sent securely. The other console still needs to approve the import.");
                 page_ = Page::result;
             }
             else if (decode_shared_library(tls_.take_payload(), library_))
@@ -206,19 +208,20 @@ void ShareSheet::draw(ui::Canvas &canvas) const
     }
     else if (page_ == Page::send_preview || page_ == Page::receive_preview)
     {
-        line(std::to_string(library_.sources.size()) + " " + tr("network sources") + ", " +
-             std::to_string(library_.favorites.size()) + " " + tr("favorites") + ", " +
-             std::to_string(library_.folders.size()) + " " + tr("folders"));
+        line(locale::count("%s network source", "%s network sources", library_.sources.size()) +
+             " · " + locale::count("%s favorite", "%s favorites", library_.favorites.size()) +
+             " · " + locale::count("%s folder", "%s folders", library_.folders.size()));
         for (unsigned i = 0; i < library_.sources.size() && i < 5; ++i)
             line(library_.sources[i].source.name);
-        line(std::to_string(library_.skipped_local) + " " +
-             tr("USB playlists skipped (not portable)."));
+        line(locale::count("%s USB playlist skipped (not portable).",
+                           "%s USB playlists skipped (not portable).", library_.skipped_local));
         line(tr("Existing accounts stay unchanged. Favorites and matching folders merge."), 22);
-        line(tr("Parental controls, history, paired phones and settings stay on this TV."), 22);
+        line(tr("Parental controls, history, paired phones and settings stay on this console."),
+             22);
         if (!message_.empty())
             line(message_, 20);
         line(page_ == Page::send_preview
-                 ? tr("Confirm to enter the other TV's address and fingerprint.")
+                 ? tr("Confirm to enter the other console's address and fingerprint.")
                  : tr("Confirm to import into the current profile."),
              22);
     }
@@ -229,20 +232,20 @@ void ShareSheet::draw(ui::Canvas &canvas) const
         {
             line(own_address_.empty() ? tr("Use this console's IPv4 address, port 18127.")
                                       : own_address_ + ":18127");
-            line(tr("Full SHA-256 certificate fingerprint (verify on the sending TV):"), 22);
+            line(tr("Full SHA-256 certificate fingerprint. Verify it on the sending console."), 22);
             line(status.fingerprint.substr(0, 32), 28);
             line(status.fingerprint.size() >= 32 ? status.fingerprint.substr(32) : "", 28);
         }
         line(tr("This temporary connection expires after three minutes."), 22);
         if (status.phase == SharePhase::approval)
         {
-            line(tr("Connection from: ") + status.peer);
+            line(locale::fill(tr("Connection from %s"), {status.peer}));
             line(tr("Confirm only if you started sending from that console."), 22);
-            line(tr("No library is imported until you review it on this TV."), 22);
+            line(tr("No library is imported until you review it on this console."), 22);
         }
         else
-            line(receive_ ? tr("Waiting for a secure transfer...")
-                          : tr("Connecting securely; approve on the receiving TV..."));
+            line(receive_ ? tr("Waiting for a secure transfer…")
+                          : tr("Connecting securely; approve on the receiving console…"));
     }
     else if (page_ == Page::result)
         line(message_, 22);

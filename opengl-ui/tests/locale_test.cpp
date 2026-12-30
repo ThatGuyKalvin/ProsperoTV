@@ -182,6 +182,26 @@ TEST(Locale, ACutValueClosesItsIsolate)
     }
 }
 
+TEST(Locale, FillPutsValuesInOrderOrByPosition)
+{
+    ptv::set_console_language(1);
+    EXPECT_EQ(locale::fill("%s of %s", {"3", "8"}), "3 of 8");
+    EXPECT_EQ(locale::fill("Checking %d of %u", {"3", "8"}), "Checking 3 of 8");
+    EXPECT_EQ(locale::fill("%2$s: %1$s", {"3", "All"}), "All: 3");
+    EXPECT_EQ(locale::fill("%s at 100%%", {"5%s"}), "5%s at 100%"); // a value is not a wording
+    EXPECT_EQ(locale::fill("Zoom 125%", {"x"}), "Zoom 125%");
+    // A wording that asks for more than it is given shows less, and reads nothing else.
+    EXPECT_EQ(locale::fill("%s, %s, %9$s%n", {"a"}), "a, , %n");
+    EXPECT_EQ(locale::fill("%s", {}), "%s");
+    EXPECT_EQ(locale::count("%1$s channel from %2$s.", "%1$s channels from %2$s.", 1200, {"A"}),
+              "1,200 channels from A.");
+    ptv::set_interface_language(9);
+    EXPECT_EQ(locale::fill("%s", {"A"}), "\xE2\x81\xA8"
+                                         "A"
+                                         "\xE2\x81\xA9");
+    ptv::set_interface_language(0);
+}
+
 TEST(Locale, ArabicKeepsWesternDigits)
 {
     {
@@ -280,7 +300,8 @@ TEST(Plural, EveryEntryHasEveryForm)
     {
         others.emplace(entry.other);
         const std::string_view other(entry.other);
-        const bool numbered = other.find("%s") != other.npos;
+        const auto number = other.find("%1$s") != other.npos ? "%1$s" : "%s";
+        const bool numbered = other.find(number) != other.npos;
         for (std::size_t language = 0; language < 8; ++language)
         {
             std::vector<std::string_view> forms;
@@ -296,13 +317,14 @@ TEST(Plural, EveryEntryHasEveryForm)
             for (const auto form : forms)
             {
                 EXPECT_FALSE(form.empty()) << entry.other;
-                EXPECT_EQ(form.find('%'), form.rfind('%')) << form;
-                EXPECT_EQ(form.find('%') == form.npos || form.substr(form.find('%'), 2) == "%s",
-                          true)
+                // Only the number, or it and more values by position.
+                const auto first = form.find('%');
+                EXPECT_TRUE(first == form.npos || form.find('$') != form.npos ||
+                            (first == form.rfind('%') && form.substr(first, 2) == "%s"))
                     << form;
             }
             // The other form always shows the number when English does.
-            EXPECT_EQ(forms.back().find("%s") != forms.back().npos, numbered) << forms.back();
+            EXPECT_EQ(forms.back().find(number) != forms.back().npos, numbered) << forms.back();
         }
     }
     // Wordings the status codes count.
@@ -482,7 +504,7 @@ TEST(Status, ModelCountsAreFormattedByThePresenter)
     EXPECT_EQ(ptv::status_text(say(ModelStatus::channel_count, {"55214"})), "55,214 channels");
     EXPECT_EQ(ptv::status_text(say(ModelStatus::channel_count, {"1"})), "1 channel");
     EXPECT_EQ(ptv::status_text(say(ModelStatus::showing_first, {"200000"})),
-              "Showing its first 200,000.");
+              "Showing the first 200,000 channels.");
     EXPECT_EQ(ptv::status_text(
                   say(ModelStatus::detail_saved, {"12886"}, {say(ModelStatus::source_playlist)})),
               "12,886 channels from your playlist.");

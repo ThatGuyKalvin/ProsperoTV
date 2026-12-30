@@ -496,7 +496,7 @@ TEST_F(SourceHostsTest, OnDemandAndTheGuideMoveOnToo)
         ASSERT_TRUE(model.guide_refreshing());
         ASSERT_TRUE(settle(model));
         EXPECT_EQ(asked(guide_url(kB), from), 1);
-        EXPECT_EQ(model.guide_status(), "No programmes matched this source's channels.");
+        EXPECT_EQ(model.guide_status(), "No programs matched this source's channels.");
         EXPECT_EQ(model.source_hosts(3)[0].health, ptv::HostHealth::unhealthy);
         EXPECT_EQ(model.active_source_host(3), kB);
         model.close();

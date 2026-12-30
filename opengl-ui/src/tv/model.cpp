@@ -1346,8 +1346,8 @@ bool Model::ask_query()
         notify(Level::warning, NoticeCode::keyboard_unavailable);
         return false;
     }
-    iptv_ime_request_prompt(query_.c_str(), tr("Search channels or programmes on now"),
-                            tr("Channel or programme title"), IPTV_IME_BUFFER_CHARACTERS,
+    iptv_ime_request_prompt(query_.c_str(), tr("Search channels or programs on now"),
+                            tr("Channel or program title"), IPTV_IME_BUFFER_CHARACTERS,
                             &Model::on_query, this);
     return true;
 }

@@ -634,13 +634,13 @@ bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *setting
             timer.mark(ptv::diag::FramePhase::update);
             if (app.take_pair_phone_requested())
                 if (!iptv_remote_begin_pairing())
-                    app.remote_notice("Phone pairing is unavailable");
+                    app.remote_notice(ptv::tr("Phone pairing is unavailable"));
             if (!app.pairing_open())
                 iptv_remote_cancel_pairing();
             if (app.take_forget_phones_requested())
                 app.remote_notice(iptv_remote_forget_phones()
-                                      ? "Paired phones forgotten"
-                                      : "Could not forget phones. Try again.");
+                                      ? ptv::tr("Paired phones forgotten")
+                                      : ptv::tr("Couldn't forget the phones. Try again."));
             app.set_pairing_info(iptv_remote_url(), iptv_remote_pairing_code(),
                                  iptv_remote_pairing_seconds(), iptv_remote_paired_count());
             for (const audio::CueEvent &event : feedback.cues)
@@ -659,7 +659,7 @@ bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *setting
                     app.set_audio_normalization(settings->audio_normalization);
                     app.set_audio_surround(settings->audio_surround);
                     app.set_stats_line(settings->stats_line);
-                    app.remote_notice("Could not save settings. Try again.");
+                    app.remote_notice(ptv::tr("Couldn't save the settings. Try again."));
                 }
                 else
                 {
@@ -843,14 +843,15 @@ bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *setting
                 storage.thread = nullptr;
                 say("[TV] storage operation=%d completed=%d",
                     static_cast<int>(storage.request.action), storage.ok ? 1 : 0);
+                // A key: a restore may change the language it is shown in.
                 *storage_result = storage.ok
                                       ? storage.request.action == ptv::StorageAction::restore
-                                            ? "Backup restored."
+                                            ? "Backup restored"
                                         : storage.request.action == ptv::StorageAction::backup
-                                            ? "Backup saved to USB."
+                                            ? "Backup saved to USB"
                                         : storage.request.action == ptv::StorageAction::share_import
-                                            ? "Sources and favorites imported."
-                                            : "Failure report saved to USB."
+                                            ? "Sources and favorites imported"
+                                            : "Failure report saved to USB"
                                       : storage.error;
                 timer.end(frames);
                 break;
@@ -1513,7 +1514,7 @@ int main()
             iptv_native_set_audio_surround(settings.audio_surround);
             iptv_native_agc_set_overlay_always(settings.stats_line ? 1 : 0);
             iptv_remote_set_volume(static_cast<unsigned>(settings.volume));
-            menu_notice = std::move(storage_result);
+            menu_notice = ptv::tr(storage_result.c_str());
             last = {};
             continue;
         }
