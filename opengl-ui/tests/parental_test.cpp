@@ -20,6 +20,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <thread>
 
 namespace
@@ -62,6 +63,18 @@ class ParentalTest : public ::testing::Test
     }
     std::string dir, file;
 };
+// Until `done`, for at most 10 s.
+bool poll_until(const std::function<bool()> &done)
+{
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < until)
+    {
+        if (done())
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+}
 
 TEST_F(ParentalTest, PinHashRetryDelayAndKidsModeSurviveRestartAndBackup)
 {
@@ -436,17 +449,32 @@ TEST_F(ParentalTest, ShortPreviewFocusChangesAreFreeAndWorkerStartReservesBefore
     ASSERT_TRUE(disk.load(file));
     EXPECT_EQ(disk.remaining_seconds(), 30u); // Committed before the worker starts.
     ASSERT_TRUE(preview.running());
+    // The worker counts its start on its own thread.
+    ASSERT_TRUE(poll_until([] { return host::preview_starts() == 1; }));
     mono += 10000000;
     ASSERT_TRUE(pin.viewing_tick(wall + 10, mono, true));
     preview.clear();
     ASSERT_TRUE(pin.viewing_tick(wall + 10, mono, false));
     ASSERT_TRUE(disk.load(file));
     EXPECT_EQ(disk.remaining_seconds(), 50u);
+    ASSERT_TRUE(poll_until([] { return host::preview_stops() == 1; }));
     // No worker starts if the reservation cannot be acquired.
     const auto started = host::preview_starts();
+    unsigned refused = 0;
     preview.configure([](auto, const auto &) { return 1u; }, [](auto) {}, true,
-                      [] { return false; });
-    preview.update(request, 0);
+                      [&]
+                      {
+                          ++refused;
+                          return false;
+                      });
+    // A start waits while the old decoder is still closing: pump until one is tried.
+    ASSERT_TRUE(poll_until(
+        [&]
+        {
+            preview.update(request, 0);
+            return refused != 0;
+        }));
+    EXPECT_EQ(refused, 1u);
     EXPECT_FALSE(preview.running());
     EXPECT_EQ(host::preview_starts(), started);
 }

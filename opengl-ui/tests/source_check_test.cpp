@@ -10,11 +10,24 @@
 #include <filesystem>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <thread>
 #include <sqlite3.h>
 namespace
 {
 using namespace ptv;
+// Until `done`, for at most 10 s.
+bool poll_until(const std::function<bool()> &done)
+{
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < until)
+    {
+        if (done())
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+}
 TEST(SourceCheckTest, ConservativeOutcomeAggregation)
 {
     EXPECT_EQ(probe_http(404, true).outcome, ProbeOutcome::missing);
@@ -371,11 +384,14 @@ TEST_F(CheckStoreTest, InvisibleChecksDoNotSpendViewingQuotaButVisiblePreviewsDo
                       [&] { return model.viewing_tick(true); });
     preview.update(model.preview_request(model.channel(0).id), 1.2f);
     ASSERT_TRUE(preview.running());
+    // The worker counts its start on its own thread.
+    ASSERT_TRUE(poll_until([] { return host::preview_starts() == 2; }));
     ASSERT_TRUE(policy.load(parental_file));
     EXPECT_EQ(policy.remaining_seconds(), 30u); // Reserved before visible decoding starts.
     advance(15000000);
     ASSERT_TRUE(model.viewing_tick(true));
     preview.clear();
+    ASSERT_TRUE(poll_until([] { return host::preview_stops() == 2; }));
     ASSERT_TRUE(model.viewing_tick(false));
     ASSERT_TRUE(policy.load(parental_file));
     EXPECT_EQ(policy.remaining_seconds(), 45u);
