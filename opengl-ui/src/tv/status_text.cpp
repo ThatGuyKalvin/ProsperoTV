@@ -3,17 +3,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/status_text.hpp"
 #include "tv/i18n.hpp"
+#include "tv/locale_format.hpp"
 #include "tv/model.hpp"
 #include "tv/vod.hpp"
+#include <optional>
 
 namespace ptv
 {
 namespace
 {
+// What a wording's first value is.
+enum class Arg : std::uint8_t
+{
+    text,   // as it is
+    number, // digits, grouped
+    count,  // digits: english is the one form, other the other
+};
 template <class Code> struct Key
 {
     Code code;
     const char *english;
+    Arg arg = Arg::text;
+    const char *other = nullptr;
 };
 
 const Key<VodStatus> kVod[] = {
@@ -28,9 +39,9 @@ const Key<VodStatus> kVod[] = {
     {VodStatus::showing_saved, "Showing the saved titles."},
     {VodStatus::up_to_date, "On-demand list up to date"},
     {VodStatus::not_saved, "List loaded, but it could not be saved."},
-    {VodStatus::first_titles, "The first %u titles of a longer list"},
-    {VodStatus::saving_films, "Saving %s films…"},
-    {VodStatus::saving_shows, "Saving %s TV shows…"},
+    {VodStatus::first_titles, "The first %u titles of a longer list", Arg::number},
+    {VodStatus::saving_films, "Saving %s film…", Arg::count, "Saving %s films…"},
+    {VodStatus::saving_shows, "Saving %s TV show…", Arg::count, "Saving %s TV shows…"},
     {VodStatus::saving_list, "Saving the list…"},
     {VodStatus::wait_stopping, "Waiting for the previous download to stop"},
     {VodStatus::wait_saving, "Waiting for the list to be saved"},
@@ -44,8 +55,8 @@ const Key<VodStatus> kVod[] = {
     {VodStatus::downloading_episodes, "Downloading the episodes…"},
     {VodStatus::downloading_films, "Downloading films…"},
     {VodStatus::downloading_shows, "Downloading TV shows…"},
-    {VodStatus::downloading_films_count, "Downloading films: %s so far"},
-    {VodStatus::downloading_shows_count, "Downloading TV shows: %s so far"},
+    {VodStatus::downloading_films_count, "Downloading films: %s so far", Arg::number},
+    {VodStatus::downloading_shows_count, "Downloading TV shows: %s so far", Arg::number},
     // no_account and no_connection now go through tr() but are not translated yet; L3 adds them.
     {VodStatus::no_account, "Set up an Xtream account in Sources."},
     {VodStatus::list_failed, "The provider's on-demand list could not be downloaded."},
@@ -140,7 +151,7 @@ const Key<ModelStatus> kModel[] = {
     {ModelStatus::downloading_first, "Downloading the first copy."},
     {ModelStatus::problem_network, "The console could not start its network connection."},
     {ModelStatus::problem_no_playable,
-     "The playlist has no channels that can be played (%u entries skipped)."},
+     "The playlist has no channels that can be played (%u entries skipped).", Arg::number},
     {ModelStatus::problem_http, "The server answered with error %d."},
     {ModelStatus::problem_timeout, "The server took too long to answer."},
     {ModelStatus::problem_too_large, "The channel list is larger than this app can load."},
@@ -159,13 +170,16 @@ struct Piece
     enum Kind : std::uint8_t
     {
         end,
-        key,   // translated
-        plain, // as it is
-        arg,   // a value
-        inner, // an inner line, worded
+        key,    // translated
+        plain,  // as it is
+        arg,    // a value
+        number, // a value's digits, grouped
+        count,  // a value's digits, counted: text is the one form, other the other
+        inner,  // an inner line, worded
     } kind = end;
     const char *text = nullptr;
     unsigned index = 0;
+    const char *other = nullptr;
 };
 constexpr Piece K(const char *text)
 {
@@ -179,10 +193,19 @@ constexpr Piece A(unsigned index)
 {
     return {Piece::arg, nullptr, index};
 }
+constexpr Piece N(unsigned index)
+{
+    return {Piece::number, nullptr, index};
+}
+constexpr Piece C(const char *one, const char *other, unsigned index)
+{
+    return {Piece::count, one, index, other};
+}
 constexpr Piece I(unsigned index)
 {
     return {Piece::inner, nullptr, index};
 }
+constexpr Piece kChannels = C("%s channel", "%s channels", 0);
 struct Composite
 {
     ModelStatus code;
@@ -193,14 +216,16 @@ const Composite kComposite[] = {
     {ModelStatus::using_source, {K("Using "), I(0)}},
     {ModelStatus::now_using_source, {K("Now using "), I(0)}},
     {ModelStatus::downloading_source, {K("Downloading "), I(0)}},
-    {ModelStatus::detail_saved, {A(0), K(" channels"), K(" from "), I(0), P(".")}},
+    {ModelStatus::detail_saved, {kChannels, K(" from "), I(0), P(".")}},
     {ModelStatus::detail_not_saved,
-     {A(0), K(" channels"),
+     {kChannels,
       K(". The console's storage refused the copy, so it lasts until ProsperoTV is closed.")}},
     {ModelStatus::update_failed_detail,
-     {I(0), K(" Showing the "), A(0), K(" channels saved on this console.")}},
-    {ModelStatus::channel_count, {A(0), K(" channels")}},
-    {ModelStatus::showing_first, {K("Showing its first "), A(0), P(".")}},
+     {I(0), P(" "),
+      C("Showing the %s channel saved on this console.",
+        "Showing the %s channels saved on this console.", 0)}},
+    {ModelStatus::channel_count, {kChannels}},
+    {ModelStatus::showing_first, {K("Showing its first "), N(0), P(".")}},
     {ModelStatus::expiry_detail, {A(0), P(". "), K("Check the account details in Sources.")}},
 };
 
@@ -329,11 +354,11 @@ const NoticeKey kNotice[] = {
      "Locked categories stay locked until they can be read."},
 };
 
-template <class Code, std::size_t N> const char *find(const Key<Code> (&table)[N], Code code)
+template <class Code, std::size_t N> const Key<Code> *find(const Key<Code> (&table)[N], Code code)
 {
     for (const auto &key : table)
         if (key.code == code)
-            return key.english;
+            return &key;
     return nullptr;
 }
 const Composite *composite(ModelStatus code)
@@ -371,16 +396,48 @@ std::string put(const char *wording, const std::vector<std::string> &args)
             text += *at;
     return text;
 }
-template <class Code>
-std::string said(const char *english, Code code, const std::vector<std::string> &args)
+// A value of digits as a number; nothing for anything else.
+std::optional<std::uint64_t> digits(const std::string &value)
 {
-    return code == Code::none || !english ? std::string{} : put(tr(english), args);
+    std::uint64_t n = 0;
+    if (value.empty() || value.size() > 19)
+        return std::nullopt;
+    for (const char c : value)
+        if (c < '0' || c > '9')
+            return std::nullopt;
+        else
+            n = n * 10 + static_cast<unsigned>(c - '0');
+    return n;
+}
+// A number grouped, or a value that is not one as it is.
+std::string number(const std::string &value)
+{
+    const auto n = digits(value);
+    return n ? locale::number(*n) : value;
+}
+// The counted form; the other form when the value is not a number.
+std::string counted(const char *one, const char *other, const std::string &value)
+{
+    const auto n = digits(value);
+    return n ? locale::count(one, other, *n) : put(tr_plural(one, other, 100).c_str(), {value});
+}
+template <class Code> std::string said(const Key<Code> *key, const std::vector<std::string> &args)
+{
+    if (!key || !key->english)
+        return {};
+    if (args.empty() || key->arg == Arg::text)
+        return put(tr(key->english), args);
+    if (key->arg == Arg::count)
+        return counted(key->english, key->other, args.front());
+    auto values = args;
+    values.front() = number(args.front());
+    return put(tr(key->english), values);
 }
 } // namespace
 
 std::string status_text(VodStatus code, const std::vector<std::string> &args)
 {
-    return said(status_key(code), code, args);
+    return said(find(kVod, code), args);
 }
 std::string status_text(ModelStatus code, const std::vector<std::string> &args)
 {
@@ -391,7 +448,7 @@ std::string status_text(const StatusLine<ModelStatus> &line)
     const auto *entry = composite(line.code);
     if (!entry)
     {
-        auto text = said(status_key(line.code), line.code, line.args);
+        auto text = said(find(kModel, line.code), line.args);
         for (const ModelStatus then : line.then)
             text += " " + status_text(then);
         return text;
@@ -411,6 +468,14 @@ std::string status_text(const StatusLine<ModelStatus> &line)
         case Piece::arg:
             if (piece.index < line.args.size())
                 text += line.args[piece.index];
+            break;
+        case Piece::number:
+            if (piece.index < line.args.size())
+                text += number(line.args[piece.index]);
+            break;
+        case Piece::count:
+            if (piece.index < line.args.size())
+                text += counted(piece.text, piece.other, line.args[piece.index]);
             break;
         case Piece::inner:
             if (piece.index < line.inner.size())
@@ -439,11 +504,13 @@ NoticeText notice_text(const Notice &notice)
 
 const char *status_key(VodStatus code)
 {
-    return find(kVod, code);
+    const auto *key = find(kVod, code);
+    return key ? key->english : nullptr;
 }
 const char *status_key(ModelStatus code)
 {
-    return find(kModel, code);
+    const auto *key = find(kModel, code);
+    return key ? key->english : nullptr;
 }
 bool status_worded(ModelStatus code)
 {
@@ -457,7 +524,8 @@ std::vector<const char *> status_keys()
 {
     std::vector<const char *> keys;
     for (const auto &key : kVod)
-        keys.push_back(key.english);
+        if (key.arg != Arg::count)
+            keys.push_back(key.english);
     for (const auto &key : kModel)
         keys.push_back(key.english);
     for (const auto &entry : kComposite)
@@ -469,6 +537,18 @@ std::vector<const char *> status_keys()
             if (english)
                 keys.push_back(english);
     return keys;
+}
+std::vector<std::pair<const char *, const char *>> status_plurals()
+{
+    std::vector<std::pair<const char *, const char *>> plurals;
+    for (const auto &key : kVod)
+        if (key.arg == Arg::count)
+            plurals.emplace_back(key.english, key.other);
+    for (const auto &entry : kComposite)
+        for (const Piece &piece : entry.pieces)
+            if (piece.kind == Piece::count)
+                plurals.emplace_back(piece.text, piece.other);
+    return plurals;
 }
 
 // ---- the model's lines, worded ----
@@ -486,8 +566,8 @@ std::string Model::search_status() const
                                                 : status_text(ModelStatus::search_unavailable);
     };
     const auto saved = discovering()        ? status_text(ModelStatus::search_discovering)
-                       : discovery_missing_ ? std::to_string(discovery_missing_) + " " +
-                                                  status_text(ModelStatus::search_missing)
+                       : discovery_missing_ ? locale::isolate(locale::number(discovery_missing_)) +
+                                                  " " + status_text(ModelStatus::search_missing)
                                             : status_text(ModelStatus::search_offline);
     return saved + " / " + status_text(ModelStatus::search_movies) + ": " + state(search_movies_) +
            " / " + status_text(ModelStatus::search_shows) + ": " + state(search_shows_) + " / " +
@@ -503,10 +583,13 @@ std::string Model::search_empty_text() const
 std::string Model::source_check_status() const
 {
     return status_text(check_message_) + " | " + status_text(ModelStatus::check_passed) + " " +
-           std::to_string(check_passed_) + " / " + status_text(ModelStatus::check_failed) + " " +
-           std::to_string(check_failed_) + " / " + status_text(ModelStatus::check_skipped) + " " +
-           std::to_string(check_skipped_) + " / " + status_text(ModelStatus::check_total) + " " +
-           std::to_string(check_total_);
+           locale::isolate(locale::number(check_passed_)) + " / " +
+           status_text(ModelStatus::check_failed) + " " +
+           locale::isolate(locale::number(check_failed_)) + " / " +
+           status_text(ModelStatus::check_skipped) + " " +
+           locale::isolate(locale::number(check_skipped_)) + " / " +
+           status_text(ModelStatus::check_total) + " " +
+           locale::isolate(locale::number(check_total_));
 }
 std::string Model::guide_status() const
 {

@@ -4,6 +4,7 @@
 #pragma once
 #include "tv/status_codes.hpp"
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ptv
@@ -27,10 +28,13 @@ struct NoticeText
 };
 NoticeText notice_text(const Notice &notice);
 
-// For tests: a code's one English key (nullptr for none), whether it has a wording, every key.
+// For tests: a code's one English key (nullptr for none), whether it has a wording, every key
+// that is not counted.
 const char *status_key(VodStatus code);
 const char *status_key(ModelStatus code);
 bool status_worded(ModelStatus code);
 bool notice_worded(NoticeCode code);
 std::vector<const char *> status_keys();
+// For tests: the one and other forms of every counted wording.
+std::vector<std::pair<const char *, const char *>> status_plurals();
 } // namespace ptv

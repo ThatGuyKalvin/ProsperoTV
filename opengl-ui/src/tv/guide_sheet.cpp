@@ -4,6 +4,7 @@
 #include "tv/i18n.hpp"
 #include "tv/guide_sheet.hpp"
 #include "tv/draw.hpp"
+#include "tv/locale_format.hpp"
 #include "tv/platform.hpp"
 #include <algorithm>
 
@@ -177,7 +178,7 @@ void GuideSheet::draw(ui::Canvas &canvas) const
     const auto &theme = shared_.theme;
     list.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::night.with_alpha(0.98f));
     ui::text(list, fonts.display, tr("Programme guide"), kMargin, 155, 48, theme.text);
-    ui::text(list, fonts.semibold, programme_time(time_, true), kWidth - kMargin, 155, 27,
+    ui::text(list, fonts.semibold, locale::date_time(time_), kWidth - kMargin, 155, 27,
              tone::accent, gfx::Align::right);
     ui::text(list, fonts.regular, model.guide_status(), kMargin, 205, 22, theme.text_muted);
     if (!model.query().empty())
@@ -187,7 +188,7 @@ void GuideSheet::draw(ui::Canvas &canvas) const
     for (int tick = 0; tick <= 4; ++tick)
     {
         const float x = kTimeX + kTimeWidth * static_cast<float>(tick) / 4;
-        ui::text(list, fonts.mono, programme_time(left_ + tick * 1800), x, 283, 20,
+        ui::text(list, fonts.mono, locale::time_of_day(left_ + tick * 1800), x, 283, 20,
                  theme.text_muted, tick == 4 ? gfx::Align::right : gfx::Align::left);
     }
     for (unsigned row = top_; row < model.visible_count() && row < top_ + kRows; ++row)
@@ -246,11 +247,12 @@ void GuideSheet::draw(ui::Canvas &canvas) const
         ui::text(list, face, face.font->fit(p->title, 29, 1450), kMargin, 855, 29, theme.text);
         const auto channel = model.channel(model.visible(row_));
         const auto available = !model.programme_url(channel, *p, now).empty();
-        const std::string status = programme_time(p->start) + " - " + programme_time(p->end) +
-                                   (available                         ? tr("   Catch-up available")
-                                    : p->start <= now && now < p->end ? tr("   On now")
-                                    : p->start > now                  ? tr("   Upcoming")
-                                                     : tr("   Archive unavailable"));
+        const std::string status =
+            locale::isolate(locale::time_of_day(p->start) + " - " + locale::time_of_day(p->end)) +
+            (available                         ? tr("   Catch-up available")
+             : p->start <= now && now < p->end ? tr("   On now")
+             : p->start > now                  ? tr("   Upcoming")
+                                               : tr("   Archive unavailable"));
         ui::text(list, fonts.regular, status, kMargin, 890, 22,
                  available ? tone::accent : theme.text_muted);
         const auto &body = face_for(fonts, fonts.regular, p->description);
@@ -300,7 +302,7 @@ void GuideSheet::draw(ui::Canvas &canvas) const
                 const auto &job = jobs[i];
                 const char *state[] = {"Pending", "Recording", "Done", "Failed", "Cancelled"};
                 label = std::string(tr(job.recording ? "Record  " : "Remind  ")) +
-                        programme_time(job.start, true) + "  " + job.title + "  [" +
+                        locale::isolate(locale::date_time(job.start)) + "  " + job.title + "  [" +
                         tr(state[std::clamp(job.state, 0, 4)]) + "]";
             }
             else

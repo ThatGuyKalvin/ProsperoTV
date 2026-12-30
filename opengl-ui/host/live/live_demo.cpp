@@ -136,7 +136,8 @@ bool prepare_demo(const std::string &folder, const std::string &sample_playlist,
         ok = iptv::BuildXtreamApiUrl(account(), action, &url) && ok;
         reply(url, body);
     };
-    response("", R"({"user_info":{"auth":1,"status":"Active"}})");
+    // Expires 1 July 2027, so Sources shows a date.
+    response("", R"({"user_info":{"auth":1,"status":"Active","exp_date":"1814400000"}})");
     response("get_live_categories", R"([{"category_id":1,"category_name":"US / News"}])");
     response("get_live_streams", R"([{"stream_id":1,"name":"Account Channel 1","category_id":1},)"
                                  R"({"stream_id":2,"name":"Account Channel 2","category_id":1},)"

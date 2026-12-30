@@ -7,6 +7,7 @@
 #include "tv/diag.hpp"
 #include "tv/theme.hpp"
 #include "tv/draw.hpp"
+#include "tv/locale_format.hpp"
 #include "tv/platform.hpp"
 #include "core/save_file.hpp"
 #include "iptv_input.h"
@@ -431,9 +432,11 @@ void PlaybackOsd::update_guide()
         {
             title_ = display_name(*channel);
             if (const auto programme = model_.guide().now(channel->id, time))
-                now_ = tr("Now  ") + programme_time(programme->start) + "  " + programme->title;
+                now_ = tr("Now  ") + locale::isolate(locale::time_of_day(programme->start)) + "  " +
+                       programme->title;
             if (const auto programme = model_.guide().next(channel->id, time))
-                next_ = tr("Next  ") + programme_time(programme->start) + "  " + programme->title;
+                next_ = tr("Next  ") + locale::isolate(locale::time_of_day(programme->start)) +
+                        "  " + programme->title;
         }
     dirty_ = true;
 }
