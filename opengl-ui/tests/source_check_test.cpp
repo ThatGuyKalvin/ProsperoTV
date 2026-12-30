@@ -243,7 +243,7 @@ TEST_F(CheckStoreTest, ModelChecksRespectPolicyAndCancelBeforeAnotherResourceOwn
     ASSERT_TRUE(model.hide_channel(model.channel(1).id, true));
     model.poll();
     EXPECT_EQ(model.channel(1).playback_status, iptv::PlaybackStatus::unknown);
-    EXPECT_EQ(model.source_check_status().find("Failed 1"), std::string::npos);
+    EXPECT_EQ(model.source_check_status().find("Failed: 1"), std::string::npos);
     model.cancel_source_check();
     ASSERT_TRUE(model.hide_channel(model.channel(1).id, false));
     model.toggle_source_check();

@@ -23,6 +23,11 @@ namespace ptv
 namespace
 {
 
+const char *group_label(Group group)
+{
+    return tr(Model::group_name(group));
+}
+
 constexpr int kColumns = 5;
 constexpr int kRowsInView = 2;
 constexpr float kTileHeight = 200.0f;
@@ -114,7 +119,7 @@ BrowseScreen::BrowseScreen(Shared &shared) : shared_(shared)
     groups_.style.on_page = true;
     std::vector<ui::TabItem> chips;
     for (const Group group : kChips)
-        chips.push_back({tr(Model::group_name(group))});
+        chips.push_back({group_label(group)});
     groups_.set_tabs(std::move(chips));
     rebuild_chips();
     groups_.set_bounds({kMargin, kListY - 24.0f, 1000.0f, 48.0f});
@@ -294,13 +299,13 @@ void BrowseScreen::rebuild_chips()
     const int active = groups_.active();
     chip_categories_ = std::move(categories);
     std::vector<ui::TabItem> chips;
-    chips.push_back({tr(Model::group_name(Group::all))});
-    chips.push_back({tr(Model::group_name(Group::recent))});
-    chips.push_back({tr(Model::group_name(Group::recently_added))});
-    chips.push_back({tr(Model::group_name(Group::most_watched))});
+    chips.push_back({group_label(Group::all)});
+    chips.push_back({group_label(Group::recent)});
+    chips.push_back({group_label(Group::recently_added)});
+    chips.push_back({group_label(Group::most_watched)});
     if (chip_categories_.empty())
         for (const Group group : {Group::news, Group::sports, Group::kids})
-            chips.push_back({tr(Model::group_name(group))});
+            chips.push_back({group_label(group)});
     else
         for (const auto &category : chip_categories_)
             chips.push_back({label_text(category_leaf(category))});
@@ -638,16 +643,16 @@ void BrowseScreen::update(float dt)
         groups_.set_active(current_chip()); // the category was chosen or cleared elsewhere
     if (chip_categories_.empty())
         for (int i = 0; i < kChipCount; ++i)
-            groups_.tab(i).label = std::string(tr(Model::group_name(kChips[i]))) + "  " +
+            groups_.tab(i).label = std::string(group_label(kChips[i])) + "  " +
                                    locale::isolate(locale::number(model.group_size(kChips[i])));
     else
     {
-        groups_.tab(0).label = std::string(tr(Model::group_name(Group::all))) + "  " +
+        groups_.tab(0).label = std::string(group_label(Group::all)) + "  " +
                                locale::isolate(locale::number(model.group_size(Group::all)));
-        groups_.tab(1).label = std::string(tr(Model::group_name(Group::recent))) + "  " +
+        groups_.tab(1).label = std::string(group_label(Group::recent)) + "  " +
                                locale::isolate(locale::number(model.group_size(Group::recent)));
         for (int i = 2; i < 4; ++i)
-            groups_.tab(i).label = std::string(tr(Model::group_name(kChips[i]))) + "  " +
+            groups_.tab(i).label = std::string(group_label(kChips[i])) + "  " +
                                    locale::isolate(locale::number(model.group_size(kChips[i])));
         std::size_t chip = 0;
         for (const auto &facet : model.provider_categories())
@@ -750,7 +755,7 @@ void BrowseScreen::draw_hero_text(ui::Canvas &canvas, const iptv::ChannelView &c
     list.push_opacity(appear(0));
     const std::string kicker =
         (favorites_ ? std::string(tr("FAVORITE"))
-                    : tr("CHANNEL ") + shared_.model.number_label(index)) +
+                    : locale::fill(tr("CHANNEL %s"), {shared_.model.number_label(index)})) +
         "  \xC2\xB7  " +
         ui::upper(
             readable(face_for(fonts, fonts.semibold, category_of(channel)), category_of(channel)));
@@ -774,18 +779,17 @@ void BrowseScreen::draw_hero_text(ui::Canvas &canvas, const iptv::ChannelView &c
     const auto time = static_cast<std::int64_t>(platform::unix_time());
     const auto *now = shared_.model.guide().now(channel.id, time);
     const auto *next = shared_.model.guide().next(channel.id, time);
-    const std::string place = now    ? tr("Now: ") + now->title
-                              : next ? tr("No programme on now")
+    const std::string place = now    ? locale::fill(tr("Now: %s"), {now->title})
+                              : next ? tr("No program on now")
                                      : place_line(channel);
     const ui::FontRef &place_face = face_for(fonts, fonts.regular, place);
     ui::text(list, place_face, place_face.font->fit(readable(place_face, place), 24.0f, kHeroText),
              x, 280.0f + rise(2), 24.0f, theme.text_muted);
     if (now || next)
     {
-        const std::string line = next ? tr("Next ") +
-                                            locale::isolate(locale::time_of_day(next->start)) +
-                                            ": " + next->title
-                                      : tr("Next: No programme information");
+        const std::string line =
+            next ? locale::fill(tr("Next %s · %s"), {locale::time_of_day(next->start), next->title})
+                 : tr("Next: No program information");
         const auto &face = face_for(fonts, fonts.regular, line);
         ui::text(list, face, face.font->fit(line, 21, kHeroText), x, 309 + rise(2), 21,
                  theme.text_muted);
@@ -896,9 +900,8 @@ void BrowseScreen::draw_list_header(ui::Canvas &canvas) const
 
     if (model.group() == Group::recently_added || model.group() == Group::most_watched)
         ui::text(list, fonts.regular,
-                 model.group() == Group::recently_added
-                     ? tr("First seen by this app, newest first")
-                     : tr("Successful viewing sessions, most first"),
+                 model.group() == Group::recently_added ? tr("First seen by this app, newest first")
+                                                        : tr("Most watched first"),
                  kMargin, kListY - 34.0f, 18.0f, theme.text_muted);
 
     // ---- at the right: where the focus is, and what narrows the list ----

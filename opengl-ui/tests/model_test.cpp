@@ -860,7 +860,7 @@ TEST_F(ModelTest, ASourceWithMoreChannelsThanTheAppHoldsKeepsItsFirstOnesAndSays
     EXPECT_EQ(notices[0].body, "250,000 channels");
     EXPECT_EQ(notices[1].level, ptv::Level::warning);
     EXPECT_EQ(notices[1].title, "This source has more channels than ProsperoTV holds");
-    EXPECT_EQ(notices[1].body, "Showing its first 250,000.");
+    EXPECT_EQ(notices[1].body, "Showing the first 250,000 channels.");
     model.close();
 }
 

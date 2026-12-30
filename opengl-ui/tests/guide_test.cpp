@@ -124,10 +124,10 @@ TEST_F(GuideTest, ReminderNoticeTranslatesLabelsButPreservesProviderTitleAndStor
     ASSERT_TRUE(model.open());
     settle(model);
     ptv::set_console_language(2);
-    ASSERT_STRNE(ptv::tr("Programme starting"), "Programme starting");
+    ASSERT_STRNE(ptv::tr("Program starting"), "Program starting");
     // The provider title deliberately matches a known interface translation key.
     ASSERT_TRUE(model.schedule_programme(0, {now - 5, now + 120, "Settings", {}, {}}, false));
-    EXPECT_EQ(model.programme_notice(), std::string(ptv::tr("Programme starting")) + ": Settings");
+    EXPECT_EQ(model.programme_notice(), std::string(ptv::tr("Program starting")) + ": Settings");
     const auto jobs = model.programme_jobs();
     ASSERT_EQ(jobs.size(), 1u);
     EXPECT_EQ(jobs[0].title, "Settings");
@@ -229,13 +229,13 @@ TEST_F(GuideTest, PlaybackBannerUsesMappedGuideIdsAndUpdatesOnProgrammeChange)
     EXPECT_TRUE(osd.draw(nullptr, 0, 1920, 1088, 1920, 1080, 8, 1));
     osd.input(-1, 1);
     ASSERT_TRUE(osd.draw(video.data(), video.size(), 1920, 1088, 1920, 1080, 8, 1));
-    expect_guide("Now " + ptv::locale::time_of_day(now - 1800) + " Football & friends",
-                 "Next " + ptv::locale::time_of_day(now + 1800) + " Post-match <analysis>");
+    expect_guide("Now " + ptv::locale::time_of_day(now - 1800) + " · Football & friends",
+                 "Next " + ptv::locale::time_of_day(now + 1800) + " · Post-match <analysis>");
     capture("-banner.png");
     host::set_unix_time(now + 1800);
     osd.input(-1, 2);
     ASSERT_TRUE(osd.draw(video.data(), video.size(), 1920, 1088, 1920, 1080, 8, 2));
-    expect_guide("Now " + ptv::locale::time_of_day(now + 1800) + " Post-match <analysis>", "");
+    expect_guide("Now " + ptv::locale::time_of_day(now + 1800) + " · Post-match <analysis>", "");
     osd.input(IPTV_INPUT_CROSS, 3);
     std::fill(video.begin(), video.end(), 100);
     ASSERT_TRUE(osd.draw(video.data(), video.size(), 1920, 1088, 1920, 1080, 8, 3));

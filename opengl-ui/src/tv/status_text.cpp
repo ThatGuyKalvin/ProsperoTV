@@ -7,12 +7,13 @@
 #include "tv/model.hpp"
 #include "tv/vod.hpp"
 #include <optional>
+#include <string_view>
 
 namespace ptv
 {
 namespace
 {
-// What a wording's first value is.
+// What a wording's first value is. The others are as they are; a line's inner lines come last.
 enum class Arg : std::uint8_t
 {
     text,   // as it is
@@ -46,18 +47,17 @@ const Key<VodStatus> kVod[] = {
     {VodStatus::wait_stopping, "Waiting for the previous download to stop"},
     {VodStatus::wait_saving, "Waiting for the list to be saved"},
     {VodStatus::wait_channels, "Waiting for the channel list"},
-    {VodStatus::wait_guide, "Waiting for the programme guide"},
+    {VodStatus::wait_guide, "Waiting for the program guide"},
     {VodStatus::wait_other, "Waiting for another list"},
     {VodStatus::reading_films, "Reading the saved films…"},
     {VodStatus::reading_list, "Loading the saved list…"},
     {VodStatus::reading_shows, "Reading the saved TV shows…"},
-    {VodStatus::loading_details, "Loading title details..."},
+    {VodStatus::loading_details, "Loading title details…"},
     {VodStatus::downloading_episodes, "Downloading the episodes…"},
     {VodStatus::downloading_films, "Downloading films…"},
     {VodStatus::downloading_shows, "Downloading TV shows…"},
     {VodStatus::downloading_films_count, "Downloading films: %s so far", Arg::number},
     {VodStatus::downloading_shows_count, "Downloading TV shows: %s so far", Arg::number},
-    // no_account and no_connection now go through tr() but are not translated yet; L3 adds them.
     {VodStatus::no_account, "Set up an Xtream account in Sources."},
     {VodStatus::list_failed, "The provider's on-demand list could not be downloaded."},
     {VodStatus::no_connection, "The on-demand connection could not start."},
@@ -67,14 +67,14 @@ const Key<VodStatus> kVod[] = {
 
 const Key<ModelStatus> kModel[] = {
     {ModelStatus::guide_not_started, "The guide download could not start."},
-    {ModelStatus::guide_no_matches, "No programmes matched this source's channels."},
-    {ModelStatus::guide_truncated, "Guide loaded; this provider exceeded the programme limit."},
+    {ModelStatus::guide_no_matches, "No programs matched this source's channels."},
+    {ModelStatus::guide_truncated, "Guide loaded; this provider exceeded the program limit."},
     {ModelStatus::guide_up_to_date, "Guide up to date"},
     {ModelStatus::guide_not_saved, "Guide loaded, but could not be saved."},
-    {ModelStatus::guide_failed_saved, "Guide update failed. Showing the saved programmes."},
-    {ModelStatus::guide_failed, "The programme guide could not be downloaded."},
-    {ModelStatus::guide_none, "This source has not supplied a programme guide."},
-    {ModelStatus::guide_downloading, "Downloading the programme guide"},
+    {ModelStatus::guide_failed_saved, "Guide update failed. Showing the saved programs."},
+    {ModelStatus::guide_failed, "The program guide could not be downloaded."},
+    {ModelStatus::guide_none, "This source has not supplied a program guide."},
+    {ModelStatus::guide_downloading, "Downloading the program guide"},
     {ModelStatus::check_idle, "Checks visible live channels only"},
     {ModelStatus::checking, "Checking source"},
     {ModelStatus::check_stopped, "Check stopped"},
@@ -86,20 +86,21 @@ const Key<ModelStatus> kModel[] = {
     {ModelStatus::check_refused, "Check stopped: provider refused a request"},
     {ModelStatus::check_no_worker, "Check worker could not start"},
     {ModelStatus::check_finished, "Check finished"},
-    {ModelStatus::check_passed, "Passed"},
-    {ModelStatus::check_failed, "Failed"},
-    {ModelStatus::check_skipped, "Skipped"},
-    {ModelStatus::check_total, "Total"},
+    {ModelStatus::check_passed, "Passed: %s", Arg::number},
+    {ModelStatus::check_failed, "Failed: %s", Arg::number},
+    {ModelStatus::check_skipped, "Skipped: %s", Arg::number},
+    {ModelStatus::check_total, "Total: %s", Arg::number},
     {ModelStatus::search_waiting_channels, "Waiting for the channel list"},
     {ModelStatus::search_unavailable, "Unavailable for this source"},
     {ModelStatus::search_discovering, "Searching saved sources…"},
-    {ModelStatus::search_missing, "saved lists unavailable; refresh in Sources."},
-    {ModelStatus::search_offline, "Saved sources searched offline"},
-    {ModelStatus::search_movies, "Movies"},
-    {ModelStatus::search_shows, "TV shows"},
-    {ModelStatus::search_guide, "Guide"},
+    {ModelStatus::search_missing, "%s saved list unavailable; refresh in Sources.", Arg::count,
+     "%s saved lists unavailable; refresh in Sources."},
+    {ModelStatus::search_offline, "Searched your saved lists"},
+    {ModelStatus::search_movies, "Movies: %s"},
+    {ModelStatus::search_shows, "TV shows: %s"},
+    {ModelStatus::search_guide, "Guide: %s"},
     {ModelStatus::search_guide_loading, "Loading"},
-    {ModelStatus::search_guide_saved, "Saved programmes"},
+    {ModelStatus::search_guide_saved, "Saved programs"},
     {ModelStatus::search_guide_missing, "No guide available"},
     {ModelStatus::search_prompt, "Enter a title or channel name to search everything."},
     {ModelStatus::search_wait_channels, "No matches yet. The channel list is still loading."},
@@ -108,7 +109,7 @@ const Key<ModelStatus> kModel[] = {
     {ModelStatus::search_wait_shows, "No matches yet. TV shows are still loading."},
     {ModelStatus::search_wait_sources,
      "No matches yet. The other saved sources are still being searched."},
-    {ModelStatus::search_wait_guide, "No matches yet. The programme guide is still loading."},
+    {ModelStatus::search_wait_guide, "No matches yet. The program guide is still loading."},
     {ModelStatus::search_no_matches, "No matches in the available lists."},
     {ModelStatus::starting, "Starting"},
     {ModelStatus::no_source, "No source"},
@@ -160,80 +161,32 @@ const Key<ModelStatus> kModel[] = {
     {ModelStatus::failure_channel, "this channel"},
     {ModelStatus::failure_offline, "The channel may be offline right now."},
     {ModelStatus::already_saved, "This account is already saved as %s."},
-};
-
-// Wordings put together from keys, values and inner lines, as the code once added them.
-struct Piece
-{
-    enum Kind : std::uint8_t
-    {
-        end,
-        key,    // translated
-        plain,  // as it is
-        arg,    // a value
-        number, // a value's digits, grouped
-        count,  // a value's digits, counted: text is the one form, other the other
-        inner,  // an inner line, worded
-    } kind = end;
-    const char *text = nullptr;
-    unsigned index = 0;
-    const char *other = nullptr;
-};
-constexpr Piece K(const char *text)
-{
-    return {Piece::key, text, 0};
-}
-constexpr Piece P(const char *text)
-{
-    return {Piece::plain, text, 0};
-}
-constexpr Piece A(unsigned index)
-{
-    return {Piece::arg, nullptr, index};
-}
-constexpr Piece N(unsigned index)
-{
-    return {Piece::number, nullptr, index};
-}
-constexpr Piece C(const char *one, const char *other, unsigned index)
-{
-    return {Piece::count, one, index, other};
-}
-constexpr Piece I(unsigned index)
-{
-    return {Piece::inner, nullptr, index};
-}
-constexpr Piece kChannels = C("%s channel", "%s channels", 0);
-struct Composite
-{
-    ModelStatus code;
-    Piece pieces[5];
-};
-const Composite kComposite[] = {
-    {ModelStatus::verbatim, {A(0)}},
-    {ModelStatus::using_source, {K("Using "), I(0)}},
-    {ModelStatus::now_using_source, {K("Now using "), I(0)}},
-    {ModelStatus::downloading_source, {K("Downloading "), I(0)}},
-    {ModelStatus::detail_saved, {kChannels, K(" from "), I(0), P(".")}},
+    {ModelStatus::verbatim, nullptr}, // the first value, as it is
+    {ModelStatus::using_source, "Using %s"},
+    {ModelStatus::now_using_source, "Now using %s"},
+    {ModelStatus::downloading_source, "Downloading %s"},
+    {ModelStatus::detail_saved, "%1$s channel from %2$s.", Arg::count, "%1$s channels from %2$s."},
     {ModelStatus::detail_not_saved,
-     {kChannels,
-      K(". The console's storage refused the copy, so it lasts until ProsperoTV is closed.")}},
-    {ModelStatus::update_failed_detail,
-     {I(0), P(" "),
-      C("Showing the %s channel saved on this console.",
-        "Showing the %s channels saved on this console.", 0)}},
-    {ModelStatus::channel_count, {kChannels}},
-    {ModelStatus::showing_first, {K("Showing its first "), N(0), P(".")}},
-    {ModelStatus::expiry_detail, {A(0), P(". "), K("Check the account details in Sources.")}},
+     "%s channel. The console's storage refused the copy, so it lasts until ProsperoTV is closed.",
+     Arg::count,
+     "%s channels. The console's storage refused the copy, so it lasts until ProsperoTV is "
+     "closed."},
+    // After the problem, its inner line: two sentences.
+    {ModelStatus::update_failed_detail, "Showing the %s channel saved on this console.", Arg::count,
+     "Showing the %s channels saved on this console."},
+    {ModelStatus::channel_count, "%s channel", Arg::count, "%s channels"},
+    {ModelStatus::showing_first, "Showing the first channel.", Arg::count,
+     "Showing the first %s channels."},
+    {ModelStatus::expiry_detail, "%s. Check the account details in Sources."},
 };
 
 // Where a notice's body comes from.
 enum class Body : std::uint8_t
 {
-    key,     // its own key, or nothing
-    arg,     // the first value, as it is
-    arg_key, // the first value, translated
-    line,    // the first line, worded, if there is one
+    key,  // its own key, or nothing
+    arg,  // the first value, as it is
+    job,  // the first value, a job's result
+    line, // the first line, worded, if there is one
 };
 struct NoticeKey
 {
@@ -247,8 +200,8 @@ const NoticeKey kNotice[] = {
     {NoticeCode::check_unavailable, "Source check is unavailable",
      "Stop playback, previews and recording first."},
     {NoticeCode::check_not_saved, "Check results could not be saved", nullptr},
-    {NoticeCode::programme_not_started, "This programme has not started", nullptr},
-    {NoticeCode::no_catch_up, "Catch-up is not available for this programme", nullptr},
+    {NoticeCode::programme_not_started, "This program has not started", nullptr},
+    {NoticeCode::no_catch_up, "Catch-up is not available for this program", nullptr},
     {NoticeCode::guide_url_not_saved, "The guide address could not be saved",
      "Use an HTTP or HTTPS XMLTV address, or leave it empty."},
     {NoticeCode::guide_match_not_saved, "The guide match could not be saved", nullptr},
@@ -257,25 +210,25 @@ const NoticeKey kNotice[] = {
     {NoticeCode::home_channel_unavailable, "Channel unavailable or locked", nullptr},
     {NoticeCode::home_episode_unavailable, "Next episode unavailable",
      "Starting your saved episode. Resume from Home again to retry the episode list."},
-    {NoticeCode::schedule_locked, "Unlock parental controls before scheduling programmes", nullptr},
+    {NoticeCode::schedule_locked, "Unlock parental controls before scheduling programs", nullptr},
     {NoticeCode::no_usb_drive, "Connect a writable USB drive",
      "Recording uses /mnt/usb0 through /mnt/usb7"},
     {NoticeCode::schedule_not_saved, "Schedule could not be saved",
-     "Recordings cannot overlap. Keep at most 128 programme jobs."},
+     "Recordings cannot overlap. Keep at most 128 program jobs."},
     {NoticeCode::recording_scheduled, "Recording scheduled",
-     "Keep ProsperoTV running; the console cannot wake for a programme."},
+     "Keep ProsperoTV running; the console cannot wake for a program."},
     {NoticeCode::reminder_set, "Reminder set",
-     "Keep ProsperoTV running; the console cannot wake for a programme."},
+     "Keep ProsperoTV running; the console cannot wake for a program."},
     {NoticeCode::recording_stopping, "Stopping recording", nullptr},
-    {NoticeCode::programme_job_removed, "Programme job removed", nullptr},
-    {NoticeCode::recording_saved, "Recording saved", nullptr, Body::arg_key},
-    {NoticeCode::recording_failed, "Recording failed", nullptr, Body::arg_key},
-    {NoticeCode::programme_starting, "Programme starting", nullptr, Body::arg},
+    {NoticeCode::programme_job_removed, "Program job removed", nullptr},
+    {NoticeCode::recording_saved, "Recording saved", nullptr, Body::job},
+    {NoticeCode::recording_failed, "Recording failed", nullptr, Body::job},
+    {NoticeCode::programme_starting, "Program starting", nullptr, Body::arg},
     {NoticeCode::recording_conflict, "Recording conflict", nullptr, Body::arg},
     {NoticeCode::recording_drive_missing, "Recording failed", "Connect the selected USB drive"},
     {NoticeCode::recording_started, "Recording started", nullptr, Body::arg},
     {NoticeCode::recording_not_started, "Recording failed", nullptr, Body::arg},
-    {NoticeCode::schedules_not_opened, "Programme schedules could not be opened", nullptr},
+    {NoticeCode::schedules_not_opened, "Program schedules could not be opened", nullptr},
     {NoticeCode::parental_unreadable, "Parental settings could not be read",
      "Playback is locked until the profile settings are recovered."},
     {NoticeCode::keyboard_unavailable, "The keyboard is not available",
@@ -347,18 +300,44 @@ const NoticeKey kNotice[] = {
      "Check the PIN and available storage. Five failed attempts require a 30-second wait."},
 };
 
+// What a scheduled job can say when it ends (recording.cpp, model_recording.cpp, tv_recording.cpp).
+const char *const kJobResults[] = {
+    "Stopping recording",
+    "Missed while the app was closed",
+    "Interrupted when the app closed",
+    "Parental controls locked this program",
+    "This source was removed",
+    "Reminder shown",
+    "Another recording is running",
+    "The source cache is unavailable",
+    "The source changed since this program was scheduled",
+    "This source or channel was removed",
+    "The selected USB drive is unavailable",
+    "Recording",
+    "Recording could not start",
+    "Cannot create recording on the USB drive",
+    "The portal recording address could not be resolved",
+    "USB recording stopped: drive disconnected, full, or file size limit reached",
+    "Recording failed; a partial file was retained",
+    "Recording network initialization failed",
+    "The recording stream could not be opened",
+    "The recording stream returned no media",
+    "The stream or USB recording write failed",
+    "This stream format cannot be recorded",
+    "The stream ended before the recording finished",
+};
+// The jobs database keeps these two in their first spelling.
+constexpr std::pair<const char *, const char *> kSavedSpelling[] = {
+    {"Parental controls locked this programme", "Parental controls locked this program"},
+    {"The source changed since this programme was scheduled",
+     "The source changed since this program was scheduled"},
+};
+
 template <class Code, std::size_t N> const Key<Code> *find(const Key<Code> (&table)[N], Code code)
 {
     for (const auto &key : table)
         if (key.code == code)
             return &key;
-    return nullptr;
-}
-const Composite *composite(ModelStatus code)
-{
-    for (const auto &entry : kComposite)
-        if (entry.code == code)
-            return &entry;
     return nullptr;
 }
 const NoticeKey *find(NoticeCode code)
@@ -369,26 +348,6 @@ const NoticeKey *find(NoticeCode code)
     return nullptr;
 }
 
-// The values in order, in place of %s, %u and %d, as snprintf put them.
-std::string put(const char *wording, const std::vector<std::string> &args)
-{
-    if (args.empty())
-        return wording;
-    std::string text;
-    std::size_t next = 0;
-    for (const char *at = wording; *at; ++at)
-        if (at[0] == '%' && at[1] == '%')
-            text += *++at;
-        else if (at[0] == '%' && (at[1] == 's' || at[1] == 'u' || at[1] == 'd'))
-        {
-            ++at;
-            if (next < args.size())
-                text += args[next++];
-        }
-        else
-            text += *at;
-    return text;
-}
 // A value of digits as a number; nothing for anything else.
 std::optional<std::uint64_t> digits(const std::string &value)
 {
@@ -408,23 +367,22 @@ std::string number(const std::string &value)
     const auto n = digits(value);
     return n ? locale::number(*n) : value;
 }
-// The counted form; the other form when the value is not a number.
-std::string counted(const char *one, const char *other, const std::string &value)
-{
-    const auto n = digits(value);
-    return n ? locale::count(one, other, *n) : put(tr_plural(one, other, 100).c_str(), {value});
-}
 template <class Code> std::string said(const Key<Code> *key, const std::vector<std::string> &args)
 {
-    if (!key || !key->english)
+    if (!key)
         return {};
-    if (args.empty() || key->arg == Arg::text)
-        return put(tr(key->english), args);
-    if (key->arg == Arg::count)
-        return counted(key->english, key->other, args.front());
+    if (!key->english)
+        return args.empty() ? std::string{} : args.front();
+    if (key->arg == Arg::count && !args.empty())
+        // The other form when the value is not a number.
+        if (const auto n = digits(args.front()))
+            return locale::count(key->english, key->other, *n, {args.begin() + 1, args.end()});
     auto values = args;
-    values.front() = number(args.front());
-    return put(tr(key->english), values);
+    if (key->arg != Arg::text && !values.empty())
+        values.front() = number(values.front());
+    return locale::fill(key->arg == Arg::count ? tr_plural(key->english, key->other, 100).c_str()
+                                               : tr(key->english),
+                        values);
 }
 } // namespace
 
@@ -438,44 +396,28 @@ std::string status_text(ModelStatus code, const std::vector<std::string> &args)
 }
 std::string status_text(const StatusLine<ModelStatus> &line)
 {
-    const auto *entry = composite(line.code);
-    if (!entry)
-    {
-        auto text = said(find(kModel, line.code), line.args);
-        for (const ModelStatus then : line.then)
-            text += " " + status_text(then);
-        return text;
-    }
-    std::string text;
-    for (const Piece &piece : entry->pieces)
-        switch (piece.kind)
-        {
-        case Piece::end:
-            return text;
-        case Piece::key:
-            text += tr(piece.text);
-            break;
-        case Piece::plain:
-            text += piece.text;
-            break;
-        case Piece::arg:
-            if (piece.index < line.args.size())
-                text += line.args[piece.index];
-            break;
-        case Piece::number:
-            if (piece.index < line.args.size())
-                text += number(line.args[piece.index]);
-            break;
-        case Piece::count:
-            if (piece.index < line.args.size())
-                text += counted(piece.text, piece.other, line.args[piece.index]);
-            break;
-        case Piece::inner:
-            if (piece.index < line.inner.size())
-                text += status_text(line.inner[piece.index]);
-            break;
-        }
+    const bool after_problem = line.code == ModelStatus::update_failed_detail;
+    auto values = line.args;
+    if (!after_problem)
+        for (const auto &inner : line.inner)
+            values.push_back(status_text(inner));
+    auto text = said(find(kModel, line.code), values);
+    if (after_problem && !line.inner.empty())
+        text = status_text(line.inner.front()) + " " + text;
+    for (const ModelStatus then : line.then)
+        text += " " + status_text(then);
     return text;
+}
+std::string job_result_text(const std::string &saved)
+{
+    std::string_view result = saved;
+    for (const auto &[first, now] : kSavedSpelling)
+        if (result == first)
+            result = now;
+    for (const char *text : kJobResults)
+        if (result == text)
+            return tr(text);
+    return locale::isolate(saved); // the recording's path
 }
 NoticeText notice_text(const Notice &notice)
 {
@@ -488,11 +430,11 @@ NoticeText notice_text(const Notice &notice)
     const std::string line =
         notice.lines.empty() ? std::string{} : status_text(notice.lines.front());
     return {key->title ? std::string(tr(key->title)) : line,
-            key->from == Body::arg       ? arg
-            : key->from == Body::arg_key ? std::string(tr(arg.c_str()))
-            : key->from == Body::line    ? line
-            : key->body                  ? std::string(tr(key->body))
-                                         : std::string{}};
+            key->from == Body::arg    ? arg
+            : key->from == Body::job  ? job_result_text(arg)
+            : key->from == Body::line ? line
+            : key->body               ? std::string(tr(key->body))
+                                      : std::string{}};
 }
 
 const char *status_key(VodStatus code)
@@ -507,7 +449,7 @@ const char *status_key(ModelStatus code)
 }
 bool status_worded(ModelStatus code)
 {
-    return status_key(code) || composite(code);
+    return find(kModel, code) != nullptr;
 }
 bool notice_worded(NoticeCode code)
 {
@@ -520,11 +462,8 @@ std::vector<const char *> status_keys()
         if (key.arg != Arg::count)
             keys.push_back(key.english);
     for (const auto &key : kModel)
-        keys.push_back(key.english);
-    for (const auto &entry : kComposite)
-        for (const Piece &piece : entry.pieces)
-            if (piece.kind == Piece::key)
-                keys.push_back(piece.text);
+        if (key.arg != Arg::count && key.english)
+            keys.push_back(key.english);
     for (const auto &key : kNotice)
         for (const char *english : {key.title, key.body})
             if (english)
@@ -537,10 +476,9 @@ std::vector<std::pair<const char *, const char *>> status_plurals()
     for (const auto &key : kVod)
         if (key.arg == Arg::count)
             plurals.emplace_back(key.english, key.other);
-    for (const auto &entry : kComposite)
-        for (const Piece &piece : entry.pieces)
-            if (piece.kind == Piece::count)
-                plurals.emplace_back(piece.text, piece.other);
+    for (const auto &key : kModel)
+        if (key.arg == Arg::count)
+            plurals.emplace_back(key.english, key.other);
     return plurals;
 }
 
@@ -559,15 +497,15 @@ std::string Model::search_status() const
                                                 : status_text(ModelStatus::search_unavailable);
     };
     const auto saved = discovering()        ? status_text(ModelStatus::search_discovering)
-                       : discovery_missing_ ? locale::isolate(locale::number(discovery_missing_)) +
-                                                  " " + status_text(ModelStatus::search_missing)
+                       : discovery_missing_ ? status_text(ModelStatus::search_missing,
+                                                          {std::to_string(discovery_missing_)})
                                             : status_text(ModelStatus::search_offline);
-    return saved + " / " + status_text(ModelStatus::search_movies) + ": " + state(search_movies_) +
-           " / " + status_text(ModelStatus::search_shows) + ": " + state(search_shows_) + " / " +
-           status_text(ModelStatus::search_guide) + ": " +
-           status_text(guide_refreshing() ? ModelStatus::search_guide_loading
-                       : guide_.count()   ? ModelStatus::search_guide_saved
-                                          : ModelStatus::search_guide_missing);
+    const auto guide = status_text(guide_refreshing() ? ModelStatus::search_guide_loading
+                                   : guide_.count()   ? ModelStatus::search_guide_saved
+                                                      : ModelStatus::search_guide_missing);
+    return saved + " · " + status_text(ModelStatus::search_movies, {state(search_movies_)}) +
+           " · " + status_text(ModelStatus::search_shows, {state(search_shows_)}) + " · " +
+           status_text(ModelStatus::search_guide, {guide});
 }
 std::string Model::search_empty_text() const
 {
@@ -575,14 +513,12 @@ std::string Model::search_empty_text() const
 }
 std::string Model::source_check_status() const
 {
-    return status_text(check_message_) + " | " + status_text(ModelStatus::check_passed) + " " +
-           locale::isolate(locale::number(check_passed_)) + " / " +
-           status_text(ModelStatus::check_failed) + " " +
-           locale::isolate(locale::number(check_failed_)) + " / " +
-           status_text(ModelStatus::check_skipped) + " " +
-           locale::isolate(locale::number(check_skipped_)) + " / " +
-           status_text(ModelStatus::check_total) + " " +
-           locale::isolate(locale::number(check_total_));
+    const auto result = [](ModelStatus code, std::size_t n)
+    { return " · " + status_text(code, {std::to_string(n)}); };
+    return status_text(check_message_) + result(ModelStatus::check_passed, check_passed_) +
+           result(ModelStatus::check_failed, check_failed_) +
+           result(ModelStatus::check_skipped, check_skipped_) +
+           result(ModelStatus::check_total, check_total_);
 }
 std::string Model::guide_status() const
 {
@@ -593,7 +529,7 @@ std::string Model::programme_notice() const
     if (!programme_notice_)
         return {};
     const auto text = notice_text(*programme_notice_);
-    return text.title + ": " + text.body;
+    return text.body.empty() ? text.title : text.title + ": " + text.body;
 }
 std::string Model::status() const
 {

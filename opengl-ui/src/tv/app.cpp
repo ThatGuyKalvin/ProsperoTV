@@ -253,7 +253,7 @@ App::App(Model &model, const ui::Fonts &fonts, std::uint32_t glass_texture,
     form_.add_header(tr("TROUBLESHOOTING"));
     form_.add_toggle(kRowDiagnostics, tr("Diagnostic log"), settings.diagnostics).description =
         std::string(tr("Records playback and decoder details for a problem report.")) + " " +
-        diag::destination();
+        locale::isolate(diag::destination());
     form_.add_toggle(kRowStatsLine, tr("Stats line"), settings.stats_line).description =
         tr("Keeps the codec and performance line on screen during playback.");
     form_.add_action(kRowReport, tr("Export failure report to USB")).description =
@@ -261,9 +261,9 @@ App::App(Model &model, const ui::Fonts &fonts, std::uint32_t glass_texture,
            "addresses.");
     form_.add_header(tr("HOUSEHOLD"));
     form_.add_value(kRowProfile, tr("Console profile"), tr("Current console user"))
-        .description = tr(tr(
+        .description = tr(
         "Sources, favorites, history and paired phones belong to the console user who opened the "
-        "app."));
+        "app.");
     form_.add_header(tr("PARENTAL CONTROLS"));
     form_.add_value(kRowParentState, tr("Protection"), "");
     form_.add_action(kRowParentPin, tr("Set or change parent PIN"));
@@ -401,7 +401,7 @@ void App::storage_question(ui::Feedback &feedback)
     content.title = restore  ? tr("Restore from USB?")
                     : report ? tr("Export failure report?")
                              : tr("Back up to USB?");
-    content.body = tr("Drive: ") + usb_drives_[usb_choice_] + "\n";
+    content.body = locale::fill(tr("Drive: %s"), {usb_drives_[usb_choice_]}) + "\n";
     content.body +=
         restore ? tr("ProsperoTV-backup.sqlite3 will replace this profile's sources, favorites and "
                      "settings.")
@@ -475,8 +475,8 @@ void App::draw_pairing(ui::Canvas &canvas) const
     {
         ui::text(list, fonts.mono, pair_code_, 825, 620, 78, tone::accent);
         ui::text(list, fonts.regular,
-                 tr("Expires in ") + std::to_string(pair_seconds_) + tr(" seconds"), 825, 680, 26,
-                 theme.text_muted);
+                 locale::count("Expires in %s second", "Expires in %s seconds", pair_seconds_), 825,
+                 680, 26, theme.text_muted);
     }
     else
     {
@@ -647,7 +647,7 @@ void App::open_failure(ui::Feedback &feedback)
     named.name = failure->channel_name;
     ui::DialogContent content;
     content.icon = ui::StatusKind::danger;
-    content.title = tr("Couldn't open ") + shown_name(shared_.fonts, named);
+    content.title = locale::fill(tr("Couldn't open %s"), {shown_name(shared_.fonts, named)});
     content.body = failure->reason;
     diag::event("failure dialog: \"%s\" attempts=%u retry=%d reason=\"%s\"",
                 failure->channel_name.c_str(), failure->attempts, failure->can_retry ? 1 : 0,
@@ -1080,7 +1080,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
         else
         {
             announcements_.push(ui::StatusKind::info,
-                                "ProsperoTV " + offer.version + tr(" is available"),
+                                locale::fill(tr("ProsperoTV %s is available"), {offer.version}),
                                 tr("Get it from prosperostore.net."), 10.0f);
         }
     }
@@ -1496,8 +1496,8 @@ void App::draw_about(ui::Canvas &canvas) const
     const float name_left = right - paint.heading_width("ProsperoTV", 40.0f);
     draw_mark(list, name_left - 54.0f, y + 20.0f, 68.0f);
     paint.heading("ProsperoTV", right, y + 20.0f, 40.0f, gfx::Align::right);
-    ui::text(list, fonts.mono, tr("Version ") + version_, right, y + 54.0f, 20.0f, theme.text_muted,
-             gfx::Align::right);
+    ui::text(list, fonts.mono, locale::fill(tr("Version %s"), {version_}), right, y + 54.0f, 20.0f,
+             theme.text_muted, gfx::Align::right);
     const float clear_x = name_left - 116.0f;
     const float clear_bottom = y + 62.0f;
     y += 36.0f;
@@ -1781,8 +1781,8 @@ void App::draw(Frame &frame, bool themed) const
         over.list.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::night.with_alpha(0.94f));
         ui::text(over.list, over.fonts.semibold,
                  storage_action_ == StorageAction::share_import
-                     ? tr("Importing shared sources and favorites...")
-                     : tr("Working with the USB drive..."),
+                     ? tr("Importing shared sources and favorites…")
+                     : tr("Working with the USB drive…"),
                  kWidth / 2, 490, 40, shared_.theme.text, gfx::Align::center);
         ui::text(over.list, over.fonts.regular,
                  storage_waiting_ ? tr("Waiting for the previous download to stop")

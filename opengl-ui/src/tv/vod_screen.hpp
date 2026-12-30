@@ -71,6 +71,8 @@ class VodScreen
     // A row that stands for one movie or episode, with its artwork beside it.
     static bool shows_a_title(const Row &row);
     const Row *focused() const;
+    // Cross starts the video, rather than opening a list.
+    bool focused_plays() const;
     Shared &shared_;
     std::vector<Row> rows_;
     unsigned revision_ = ~0u, model_revision_ = ~0u, counts_revision_ = ~0u;

@@ -6,6 +6,7 @@
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
 #include "tv/platform.hpp"
+#include "tv/status_text.hpp"
 #include <algorithm>
 
 namespace ptv
@@ -177,14 +178,14 @@ void GuideSheet::draw(ui::Canvas &canvas) const
     const auto &fonts = canvas.fonts;
     const auto &theme = shared_.theme;
     list.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::night.with_alpha(0.98f));
-    ui::text(list, fonts.display, tr("Programme guide"), kMargin, 155, 48, theme.text);
+    ui::text(list, fonts.display, tr("Program guide"), kMargin, 155, 48, theme.text);
     ui::text(list, fonts.semibold, locale::date_time(time_), kWidth - kMargin, 155, 27,
              tone::accent, gfx::Align::right);
     ui::text(list, fonts.regular, model.guide_status(), kMargin, 205, 22, theme.text_muted);
     if (!model.query().empty())
         ui::text(list, fonts.regular,
-                 tr("Search: ") + model.query() + tr(" (channels or programmes on now)"), kMargin,
-                 245, 22, tone::accent);
+                 locale::fill(tr("Search: %s (channels or programs on now)"), {model.query()}),
+                 kMargin, 245, 22, tone::accent);
     for (int tick = 0; tick <= 4; ++tick)
     {
         const float x = kTimeX + kTimeWidth * static_cast<float>(tick) / 4;
@@ -231,7 +232,7 @@ void GuideSheet::draw(ui::Canvas &canvas) const
             }
         }
         if (!any)
-            ui::text(list, fonts.regular, tr("No programme information"), kTimeX + 14, y + 40, 21,
+            ui::text(list, fonts.regular, tr("No program information"), kTimeX + 14, y + 40, 21,
                      theme.text_muted);
     }
     const auto now = static_cast<std::int64_t>(platform::unix_time());
@@ -249,10 +250,11 @@ void GuideSheet::draw(ui::Canvas &canvas) const
         const auto available = !model.programme_url(channel, *p, now).empty();
         const std::string status =
             locale::isolate(locale::time_of_day(p->start) + " - " + locale::time_of_day(p->end)) +
-            (available                         ? tr("   Catch-up available")
-             : p->start <= now && now < p->end ? tr("   On now")
-             : p->start > now                  ? tr("   Upcoming")
-                                               : tr("   Archive unavailable"));
+            " · " +
+            (available                         ? tr("Catch-up available")
+             : p->start <= now && now < p->end ? tr("On now")
+             : p->start > now                  ? tr("Upcoming")
+                                               : tr("Archive unavailable"));
         ui::text(list, fonts.regular, status, kMargin, 890, 22,
                  available ? tone::accent : theme.text_muted);
         const auto &body = face_for(fonts, fonts.regular, p->description);
@@ -265,14 +267,13 @@ void GuideSheet::draw(ui::Canvas &canvas) const
                  theme.text_muted);
     // What the buttons do, in two rows along the bottom.
     const ui::Hint keys[] = {{ui::Button::cross, tr("Watch")},
-                             {ui::Button::dpad, tr("Channel / programme")},
+                             {ui::Button::dpad, tr("Channel or program")},
                              {ui::Button::l1, tr("Day"), ui::Button::r1},
                              {ui::Button::l2, tr("Page"), ui::Button::r2},
                              {ui::Button::square, tr("Now")},
                              {ui::Button::triangle, tr("Search")},
                              {ui::Button::circle, tr("Back")}};
-    const ui::Hint options[] = {
-        {ui::Button::options, tr("Record / Remind / Scheduled programmes / Update / Match XMLTV")}};
+    const ui::Hint options[] = {{ui::Button::options, tr("Options")}};
     ui::HintLayout layout;
     layout.size = 30.0f;
     layout.text_size = 21.0f;
@@ -284,11 +285,14 @@ void GuideSheet::draw(ui::Canvas &canvas) const
     if (actions_ || jobs_)
     {
         list.rounded_rect({420, 230, 1140, 650}, 16, tone::night);
-        ui::text(list, fonts.semibold, tr(jobs_ ? "Scheduled programmes" : "Programme actions"),
+        ui::text(list, fonts.semibold, jobs_ ? tr("Scheduled programs") : tr("Program actions"),
                  460, 290, 32, theme.text);
         const auto jobs = model.programme_jobs();
-        const char *actions[] = {"Record to USB / cancel recording", "Set / cancel reminder",
-                                 "Scheduled programmes", "Update guide", "Match XMLTV channel"};
+        const char *actions[] = {tr("Record to USB or cancel recording"),
+                                 tr("Set or cancel reminder"), tr("Scheduled programs"),
+                                 tr("Update guide"), tr("Match XMLTV channel")};
+        const char *states[] = {tr("Pending"), tr("Recording"), tr("Done"), tr("Failed"),
+                                tr("Canceled")};
         const unsigned count = jobs_ ? static_cast<unsigned>(jobs.size()) : 5;
         const unsigned top = action_row_ / 6 * 6;
         for (unsigned i = top; i < count && i < top + 6; ++i)
@@ -300,22 +304,21 @@ void GuideSheet::draw(ui::Canvas &canvas) const
             if (jobs_)
             {
                 const auto &job = jobs[i];
-                const char *state[] = {"Pending", "Recording", "Done", "Failed", "Cancelled"};
-                label = std::string(tr(job.recording ? "Record  " : "Remind  ")) +
-                        locale::isolate(locale::date_time(job.start)) + "  " + job.title + "  [" +
-                        tr(state[std::clamp(job.state, 0, 4)]) + "]";
+                label = std::string(job.recording ? tr("Record") : tr("Remind")) + " · " +
+                        locale::isolate(locale::date_time(job.start)) + " · " +
+                        locale::isolate(job.title) + " · " + states[std::clamp(job.state, 0, 4)];
             }
             else
-                label = tr(actions[i]);
+                label = actions[i];
             const auto &face = face_for(fonts, fonts.regular, label);
             ui::text(list, face, face.font->fit(label, 24, 1040), 465, y, 24, theme.text);
         }
         if (jobs_ && action_row_ < jobs.size())
             ui::text(list, fonts.regular,
-                     fonts.regular.font->fit(tr(jobs[action_row_].result.c_str()), 21, 1040), 460,
-                     760, 21, theme.text_muted);
+                     fonts.regular.font->fit(job_result_text(jobs[action_row_].result), 21, 1040),
+                     460, 760, 21, theme.text_muted);
         const ui::Hint hints[] = {
-            {ui::Button::cross, jobs_ ? tr("Remove / stop selected job") : tr("Select")},
+            {ui::Button::cross, jobs_ ? tr("Remove or stop selected job") : tr("Select")},
             {ui::Button::circle, tr("Back")}};
         ui::HintLayout row;
         row.size = 30.0f;

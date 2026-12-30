@@ -186,7 +186,7 @@ TEST_F(RecordingTest, ReminderFiresOnceAfterReopeningProfile)
     ptv::Model reopened(dir);
     ASSERT_TRUE(reopened.open());
     reopened.poll_programme_jobs();
-    EXPECT_EQ(reopened.programme_notice(), "Programme starting: Next show");
+    EXPECT_EQ(reopened.programme_notice(), "Program starting: Next show");
     const auto jobs = reopened.programme_jobs();
     ASSERT_EQ(jobs.size(), 1u);
     EXPECT_EQ(jobs[0].state, 2);

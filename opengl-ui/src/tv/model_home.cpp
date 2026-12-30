@@ -27,7 +27,7 @@ std::array<std::vector<Model::HomeItem>, 3> Model::home_items() const
         const auto *programme =
             guide_.now(item.id, static_cast<std::int64_t>(platform::unix_time()));
         return HomeItem{std::string(item.id), std::string(item.name),
-                        programme ? programme->title : std::string(tr("No programme information")),
+                        programme ? programme->title : std::string(tr("No program information")),
                         std::string(item.tvg_logo)};
     };
     for (const auto &item : library_.unfinished_vod(selected_source_id_, source_id(active_source_)))

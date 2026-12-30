@@ -4,6 +4,7 @@
 #include "tv/home_screen.hpp"
 #include "tv/draw.hpp"
 #include "tv/i18n.hpp"
+#include "tv/locale_format.hpp"
 #include <algorithm>
 namespace ptv
 {
@@ -71,22 +72,22 @@ void HomeScreen::draw(ui::Canvas &canvas) const
     const auto &theme = shared_.theme;
     const auto &fonts = canvas.fonts;
     auto &list = canvas.list;
-    const char *titles[] = {"Continue watching", "Favorites", "On your usual channels"};
+    const char *titles[] = {tr("Continue watching"), tr("Favorites"), tr("On your usual channels")};
     const char *empty[] = {
-        "Your unfinished movies, episodes and last live channel appear here.",
-        "Favorite a channel in Live TV to keep it here.",
-        "Watch channels to build this list. Programme details appear when a guide is available."};
+        tr("Your unfinished movies, episodes and last live channel appear here."),
+        tr("Favorite a channel in Live TV to keep it here."),
+        tr("Watch channels to build this list. Program details appear when a guide is available.")};
     for (unsigned column = 0; column < rows_.size(); ++column)
     {
         const float x = kMargin + column * 584;
-        ui::text(list, fonts.semibold, tr(titles[column]), x, 204, 27, theme.text);
+        ui::text(list, fonts.semibold, titles[column], x, 204, 27, theme.text);
         if (rows_[column].empty())
         {
             list.bordered_rect({x, 232, 552, 592}, 18, kWhite.with_alpha(.025f),
                                int(column) == column_ ? 2 : 0, tone::accent);
             if (int(column) == column_)
                 list.rounded_rect({x + 8, 252, 5, 52}, 2, tone::accent);
-            ui::paragraph(list, fonts.regular, tr(empty[column]), x + 24, 298, 24, 504, 38,
+            ui::paragraph(list, fonts.regular, empty[column], x + 24, 298, 24, 504, 38,
                           theme.text_muted, 8);
         }
         for (int row = top_[column]; row < int(rows_[column].size()) && row < top_[column] + 5;
@@ -119,7 +120,7 @@ void HomeScreen::draw(ui::Canvas &canvas) const
             if (item.on_demand)
             {
                 const auto minutes = item.position_us / 60000000;
-                const auto text = std::to_string(minutes) + tr(" min watched");
+                const auto text = locale::count("%s min watched", "%s min watched", minutes);
                 ui::text(list, fonts.regular, text, text_x, y + 94, 18, theme.text_muted);
                 if (item.duration_us)
                 {
@@ -130,14 +131,15 @@ void HomeScreen::draw(ui::Canvas &canvas) const
             }
         }
         if (!rows_[column].empty())
-            ui::text(list, fonts.regular,
-                     std::to_string(focus_[column] + 1) + " / " +
-                         std::to_string(rows_[column].size()),
-                     x, 864, 19, theme.text_muted);
+            ui::text(
+                list, fonts.regular,
+                locale::isolate(locale::number(static_cast<std::uint64_t>(focus_[column] + 1)) +
+                                " / " + locale::number(rows_[column].size())),
+                x, 864, 19, theme.text_muted);
     }
     const auto *source = shared_.model.saved_source(shared_.model.selected_source_id());
     const std::string scope =
-        std::string(tr("Current source")) + ": " + (source ? source->name : tr("None yet"));
+        locale::fill(tr("Current source: %s"), {source ? source->name : tr("None yet")});
     const auto &face = face_for(fonts, fonts.regular, scope);
     ui::text(list, face, face.font->fit(readable(face, scope), 22, 1728), kMargin, 931, 22,
              theme.text_muted);
