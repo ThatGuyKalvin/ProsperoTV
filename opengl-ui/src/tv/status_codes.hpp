@@ -65,6 +65,7 @@ enum class ModelStatus : std::uint8_t
     guide_no_matches,
     guide_truncated,
     guide_up_to_date,
+    guide_saved,
     guide_not_saved,
     guide_failed_saved,
     guide_failed,

@@ -126,12 +126,15 @@ ModelStatus Model::guide_ready_status(bool saved) const
 // Only the guide of the source and guide settings chosen now; nothing else surfaces.
 void Model::apply_guide(GuideJob &job)
 {
-    if (!job.ok || job.file != guide_path() || job.source != guide_source_id())
+    if (job.file != guide_path() || job.source != guide_source_id())
+        return;
+    guide_status_due_ = false;
+    if (!job.ok)
         return;
     if (guide_.count() > 5000)
         jobs_.dispose(std::make_shared<const Guide>(std::move(guide_)));
     guide_ = std::move(job.guide);
-    guide_load_due_ = guide_status_due_ = false;
+    guide_load_due_ = false;
     (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);
     guide_status_ = guide_ready_status(job.saved);
     rebuild_visible();
@@ -152,12 +155,19 @@ void Model::load_guide()
             if (guide_.count() != 0) // the old one is freed off this thread
                 jobs_.dispose(std::make_shared<const Guide>(std::move(guide_)));
             guide_ = std::move(read);
+            if (std::exchange(guide_status_due_, false))
+            {
+                const auto ready = guide_ready_status(true);
+                const bool stale =
+                    refresh_due(schedule_, guide_.saved_unix, platform::unix_time());
+                guide_status_ = ready == ModelStatus::guide_up_to_date && stale
+                                    ? ModelStatus::guide_saved
+                                    : ready;
+            }
         }
     }
     cache_gate_.release(file);
     (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);
-    if (std::exchange(guide_status_due_, false))
-        guide_status_ = guide_ready_status(true);
 }
 
 void Model::poll_guide()
@@ -167,9 +177,12 @@ void Model::poll_guide()
     {
         auto job = std::exchange(guide_job_, {});
         apply_guide(*job);
-        if (!job->ok)
+        if (!job->ok && job->file == guide_path() && job->source == guide_source_id())
+        {
+            guide_status_due_ = false;
             guide_status_ =
                 guide_.count() ? ModelStatus::guide_failed_saved : ModelStatus::guide_failed;
+        }
         put_away(std::move(job)); // its guide was moved out, or freed on its thread
     }
     if (now / 60 != guide_minute_)
