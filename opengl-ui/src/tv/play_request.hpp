@@ -24,6 +24,7 @@ struct PlayRequest
     bool live = false;
     bool record_channel_result = true;
     bool on_demand = false;
+    bool numbered_episode = false; // channel_name may hold the app's own "Episode N"
     std::uint64_t start_position_us = 0;
     std::string series_id;
     PortalCredentials portal;

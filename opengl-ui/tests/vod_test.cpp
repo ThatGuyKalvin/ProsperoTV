@@ -1,6 +1,9 @@
 // ProsperoTV - Provider VOD, saved copies, controller navigation and playback.
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "tv/i18n.hpp"
+#include "tv/locale_format.hpp"
+#include "tv/title_text.hpp"
 #include "tv/vod.hpp"
 #include "tv/vod_screen.hpp"
 #include "tv/playback_osd.hpp"
@@ -1128,6 +1131,157 @@ TEST_F(VodTest, OpensARealSeasonAndOrdersEpisodesNumerically)
     EXPECT_EQ(request.urls.front(),
               "https://provider.invalid/sub/series/user%40home/p%26ss/202.mp4");
     EXPECT_EQ(request.channel_name, "Episode 2 · Earlier");
+    model.close();
+}
+
+// Worded where it is drawn; what is saved, compared and handed to the player stays as it was.
+TEST_F(VodTest, SeasonsAndEpisodesAreWordedAndTheirKeysStay)
+{
+    ptv::set_console_language(4);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.view.vod_kind = static_cast<int>(ptv::VodKind::series);
+    const hui::ui::Fonts fonts{};
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
+    ptv::VodScreen screen(shared);
+    hui::ui::Feedback feedback;
+    const auto confirm = [&]
+    {
+        hui::InputFrame input;
+        input.pressed = hui::action_bit(hui::Action::confirm);
+        screen.handle(input, feedback);
+    };
+    screen.enter();
+    ASSERT_TRUE(settle(model));
+    screen.update();
+    confirm(); // Browse all shows.
+    confirm(); // A show.
+    ASSERT_TRUE(settle(model));
+    screen.update();
+    EXPECT_EQ(screen.category_titles(), (std::vector<std::string>{"Staffel 2", "Staffel 10"}));
+    confirm(); // All its episodes.
+    EXPECT_EQ(
+        screen.result_titles(),
+        (std::vector<std::string>{"Folge 2 · Earlier", "Folge 10 · Later", "Folge 1 · Finale"}));
+    model.view.vod_query = "folge 10"; // what the screen says can be searched for
+    screen.enter();
+    EXPECT_EQ(screen.result_titles(), std::vector<std::string>{"Folge 10 · Later"});
+    model.view.vod_query = "episode 10";
+    screen.enter();
+    EXPECT_EQ(screen.result_titles(), std::vector<std::string>{"Folge 10 · Later"});
+    model.view.vod_query.clear();
+    model.view.vod_category = "Season 2";
+    screen.enter();
+    EXPECT_EQ(screen.result_count(), 2u);
+    ASSERT_TRUE(model.play_vod(2));
+    ptv::PlayRequest request;
+    ASSERT_TRUE(model.take_play_request(&request));
+    EXPECT_EQ(request.channel_name, "Episode 2 · Earlier");
+    EXPECT_TRUE(request.numbered_episode);
+    EXPECT_FALSE(model.finish_vod(request, 12000000, 100000000, false));
+    const auto rows = model.home_items();
+    ASSERT_EQ(rows[0].size(), 1u);
+    EXPECT_TRUE(rows[0][0].numbered_episode);
+    EXPECT_NE(rows[0][0].title.find("Episode 2 · Earlier"), std::string::npos);
+    EXPECT_NE(ptv::saved_episode_text(rows[0][0].title, true).find("Folge 2 · Earlier"),
+              std::string::npos);
+    model.close();
+    ptv::set_console_language(1);
+}
+
+TEST_F(VodTest, EpisodesAreSearchedAsShownAndSortedAsSavedInRtl)
+{
+    const auto titles = [](const ptv::VodScreen &screen)
+    {
+        auto shown = screen.result_titles();
+        for (auto &title : shown)
+            title = ptv::locale::without_isolates(title);
+        return shown;
+    };
+    const struct
+    {
+        unsigned language;
+        std::string episode;
+    } languages[] = {{8, "الحلقة"}, {9, "פרק"}};
+    for (const auto &[language, episode] : languages)
+    {
+        ptv::set_interface_language(language);
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        model.view.vod_kind = static_cast<int>(ptv::VodKind::episodes);
+        model.view.vod_series = "20";
+        model.view.vod_series_group = "Comedy";
+        model.view.vod_all = true;
+        const hui::ui::Fonts fonts{};
+        ptv::UiSession ui_session;
+        ptv::Shared shared(model, ui_session, fonts, {});
+        ptv::VodScreen screen(shared);
+        screen.enter();
+        ASSERT_TRUE(settle(model));
+        model.view.vod_query = episode + " 10 · la";
+        screen.enter();
+        EXPECT_EQ(titles(screen), std::vector<std::string>{episode + " 10 · Later"});
+        model.view.vod_query.clear();
+        // By title: "1 " before "10", as saved. The isolates would turn them round.
+        model.view.vod_sort = 1;
+        screen.enter();
+        EXPECT_EQ(titles(screen),
+                  (std::vector<std::string>{episode + " 1 · Finale", episode + " 10 · Later",
+                                            episode + " 2 · Earlier"}));
+        model.view.vod_sort = 2;
+        screen.enter();
+        EXPECT_EQ(titles(screen),
+                  (std::vector<std::string>{episode + " 2 · Earlier", episode + " 10 · Later",
+                                            episode + " 1 · Finale"}));
+        model.close();
+    }
+    ptv::set_interface_language(0);
+}
+
+TEST_F(VodTest, ATitleInNoCategoryIsUnderOtherInTheInterfacesLanguage)
+{
+    response(
+        "get_vod_streams",
+        R"([{"stream_id":10,"name":"Alpha movie","container_extension":"mkv","category_id":99}])");
+    ptv::set_console_language(4);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.view.vod_kind = static_cast<int>(ptv::VodKind::movies);
+    const hui::ui::Fonts fonts{};
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
+    ptv::VodScreen screen(shared);
+    screen.enter();
+    ASSERT_TRUE(settle(model));
+    model.view.vod_all = false;
+    screen.enter();
+    EXPECT_EQ(screen.category_titles(), std::vector<std::string>{"Sonstige"});
+    EXPECT_EQ(model.vod().catalog()[0].group_title, "Other");
+    model.view.vod_category = "Other";
+    screen.enter();
+    EXPECT_EQ(screen.result_count(), 1u);
+    model.close();
+    ptv::set_console_language(1);
+}
+
+TEST_F(VodTest, AnUnnumberedEpisodesOwnTitleIsNotTakenForTheApps)
+{
+    std::string series;
+    iptv::BuildXtreamSeriesUrl(account, "20", &series);
+    reply(
+        series,
+        R"({"info":{"name":"A show"},"episodes":{"0":[{"id":200,"title":"Episode 5 · Special","container_extension":"mp4"}]}})");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.vod().select(ptv::VodKind::episodes, "20");
+    ASSERT_TRUE(settle(model));
+    ASSERT_EQ(model.vod().catalog().size(), 1u);
+    EXPECT_EQ(model.vod().catalog()[0].name, "Episode 5 · Special");
+    ASSERT_TRUE(model.play_vod(0));
+    ptv::PlayRequest request;
+    ASSERT_TRUE(model.take_play_request(&request));
+    EXPECT_FALSE(request.numbered_episode);
     model.close();
 }
 

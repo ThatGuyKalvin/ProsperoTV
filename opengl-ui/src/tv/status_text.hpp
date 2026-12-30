@@ -22,9 +22,6 @@ template <class Code> std::string status_text(const StatusLine<Code> &line)
     return text;
 }
 
-// A scheduled job's saved result: worded when it is one of the app's, else (a path) as it is.
-std::string job_result_text(const std::string &saved);
-
 struct NoticeText
 {
     std::string title, body;

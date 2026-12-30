@@ -9,6 +9,7 @@
 
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
+#include "tv/title_text.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -759,8 +760,8 @@ void BrowseScreen::draw_hero_text(ui::Canvas &canvas, const iptv::ChannelView &c
         (favorites_ ? std::string(tr("FAVORITE"))
                     : locale::fill(tr("CHANNEL %s"), {shared_.model.number_label(index)})) +
         "  \xC2\xB7  " +
-        ui::upper(
-            readable(face_for(fonts, fonts.semibold, category_of(channel)), category_of(channel)));
+        ui::upper(readable(face_for(fonts, fonts.semibold, category_text(channel)),
+                           category_text(channel)));
     const ui::FontRef &kicker_face = face_for(fonts, fonts.semibold, kicker);
     ui::text(list, kicker_face, kicker_face.font->fit(kicker, 18.0f, kHeroText * 0.8f), x,
              156.0f + rise(0), 18.0f, tone::accent, gfx::Align::left, 4.0f);
@@ -783,7 +784,7 @@ void BrowseScreen::draw_hero_text(ui::Canvas &canvas, const iptv::ChannelView &c
     const auto *next = shared_.model.guide().next(channel.id, time);
     const std::string place = now    ? locale::fill(tr("Now: %s"), {now->title})
                               : next ? tr("No program on now")
-                                     : place_line(channel);
+                                     : place_text(channel);
     const ui::FontRef &place_face = face_for(fonts, fonts.regular, place);
     ui::text(list, place_face, place_face.font->fit(readable(place_face, place), 24.0f, kHeroText),
              x, 280.0f + rise(2), 24.0f, theme.text_muted);

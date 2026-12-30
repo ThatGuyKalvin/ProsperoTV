@@ -5,6 +5,8 @@
 #include "tv/draw.hpp"
 #include "tv/i18n.hpp"
 #include "tv/locale_format.hpp"
+#include "tv/persisted_text.hpp"
+#include "tv/title_text.hpp"
 #include <algorithm>
 namespace ptv
 {
@@ -111,12 +113,15 @@ void HomeScreen::draw(ui::Canvas &canvas) const
                            {0, 0, 1, 1}, kWhite);
             }
             const float text_x = x + (image.id ? 92 : 18), width = x + 532 - text_x;
-            const auto &title = face_for(fonts, fonts.semibold, item.title);
-            const auto &detail = face_for(fonts, fonts.regular, item.detail);
-            ui::text(list, title, title.font->fit(readable(title, item.title), 24, width), text_x,
-                     y + 34, 24, theme.text);
-            ui::text(list, detail, detail.font->fit(readable(detail, item.detail), 20, width),
-                     text_x, y + 66, 20, theme.text_muted);
+            const auto name = saved_episode_text(item.title, item.numbered_episode);
+            const auto about =
+                saved_season_text(group_text(item.id, item.detail), item.numbered_episode);
+            const auto &title = face_for(fonts, fonts.semibold, name);
+            const auto &detail = face_for(fonts, fonts.regular, about);
+            ui::text(list, title, title.font->fit(readable(title, name), 24, width), text_x, y + 34,
+                     24, theme.text);
+            ui::text(list, detail, detail.font->fit(readable(detail, about), 20, width), text_x,
+                     y + 66, 20, theme.text_muted);
             if (item.on_demand)
             {
                 const auto minutes = item.position_us / 60000000;
@@ -138,8 +143,8 @@ void HomeScreen::draw(ui::Canvas &canvas) const
                 x, 864, 19, theme.text_muted);
     }
     const auto *source = shared_.model.saved_source(shared_.model.selected_source_id());
-    const std::string scope =
-        locale::fill(tr("Current source: %s"), {source ? source->name : tr("None yet")});
+    const std::string scope = locale::fill(
+        tr("Current source: %s"), {source ? source_display_name(*source) : tr("None yet")});
     const auto &face = face_for(fonts, fonts.regular, scope);
     ui::text(list, face, face.font->fit(readable(face, scope), 22, 1728), kMargin, 931, 22,
              theme.text_muted);

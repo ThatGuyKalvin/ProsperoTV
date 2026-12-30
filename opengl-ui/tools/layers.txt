@@ -63,6 +63,9 @@ widgets/tokens      widgets # Dusk extended: colours, sizes, pace
 widgets/*           widgets # components: never a presenter or Model
 
 status_text         presenter   # status and notice codes, worded
+persisted_text      presenter   # texts saved in English, worded
+source_text         presenter   # a source's settings, worded
+title_text          presenter   # the app's words in channel and episode records
 
 i18n                i18n
 i18n_keys           i18n    # where a tr(variable)'s keys come from, for the tests
@@ -99,6 +102,7 @@ sleep_timer         domain
 stream_sniff        domain
 source_identity     domain
 source_record       domain  # SavedSource and its plain records: no store or net includes
+persisted_keys      domain  # the English the app saves, byte for byte
 status_codes        domain  # VodStatus, ModelStatus, NoticeCode, StatusLine
 guide               domain  # whole file: programmes, with their SQLite file for now
 

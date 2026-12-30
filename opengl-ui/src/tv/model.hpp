@@ -106,7 +106,8 @@ struct PlaybackFailure
     std::string channel_name;
     std::string reason;
     unsigned attempts = 0;
-    bool can_retry = false; // the channel is still in the catalog
+    bool can_retry = false;        // the channel is still in the catalog
+    bool numbered_episode = false; // PlayRequest::numbered_episode
 };
 
 // What the interface keeps across a channel: the menu is closed while video
@@ -432,7 +433,8 @@ class Model final : private jobs::Policy
         std::int64_t programme_start = 0;
         std::uint64_t source_id = 0;
         std::int64_t saved_source_id = 0;
-        std::string source_name{};
+        std::string source_name{}; // as saved; source_kind and saved_source_id to word it
+        int source_kind = 0;
     };
     void begin_search();
     void end_search();
@@ -473,6 +475,7 @@ class Model final : private jobs::Policy
         std::string id, title, detail, logo;
         bool on_demand = false;
         std::uint64_t position_us = 0, duration_us = 0;
+        bool numbered_episode = false; // PlayRequest::numbered_episode
     };
     std::array<std::vector<HomeItem>, 3> home_items() const;
     bool play_home(std::string_view id, bool on_demand);
@@ -737,7 +740,8 @@ class Model final : private jobs::Policy
     // Called when the menu reopens after a channel that would not play.
     void report_watch(std::string_view channel_id);
     void report_playback_failure(const char *channel_id, const char *channel_name, int result,
-                                 unsigned attempts, const char *detail);
+                                 unsigned attempts, const char *detail,
+                                 bool numbered_episode = false);
     // worded in status_text.cpp; moves to the presenter in L3
     const PlaybackFailure *failure() const;
     void dismiss_failure();

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/model.hpp"
+#include "tv/persisted_keys.hpp"
 #include "tv/usb_playlist.hpp"
 #include "tv/platform.hpp"
 #include "tv/backup.hpp"
@@ -88,7 +89,7 @@ void Model::cancel_programme_job(std::int64_t id)
     if (recording_job_ == id && recorder_.active())
     {
         recorder_.cancel();
-        programme_jobs_.finish(id, 4, "Stopping recording");
+        programme_jobs_.finish(id, 4, saved::kStopping);
         announce(Level::ready, NoticeCode::recording_stopping, {}, 3);
         return;
     }
@@ -219,31 +220,31 @@ void Model::poll_programme_jobs()
             continue;
         if (job.end <= static_cast<std::int64_t>(now))
         {
-            programme_jobs_.finish(job.id, 3, "Missed while the app was closed");
+            programme_jobs_.finish(job.id, 3, saved::kMissed);
             continue;
         }
         // Schedules must never bypass a PIN lock after restarting or switching profiles.
         if (!parental_.valid() || parental_.kids_only() ||
             (parental_.enabled() && !parental_.unlocked()))
         {
-            programme_jobs_.finish(job.id, 3, "Parental controls locked this programme");
+            programme_jobs_.finish(job.id, 3, saved::kParentalLocked);
             continue;
         }
         const auto *source = saved_source(job.source);
         if (!source)
         {
-            programme_jobs_.finish(job.id, 3, "This source was removed");
+            programme_jobs_.finish(job.id, 3, saved::kSourceRemoved);
             continue;
         }
         if (!job.recording)
         {
-            if (programme_jobs_.finish(job.id, 2, "Reminder shown"))
+            if (programme_jobs_.finish(job.id, 2, saved::kReminderShown))
                 notice(true, NoticeCode::programme_starting, {job.title});
             continue;
         }
         if (recorder_.active())
         {
-            programme_jobs_.finish(job.id, 3, "Another recording is running");
+            programme_jobs_.finish(job.id, 3, saved::kAnotherRecording);
             notice(false, NoticeCode::recording_conflict, {job.title});
             continue;
         }
@@ -286,7 +287,7 @@ void Model::poll_programme_jobs()
                 continue; // asked again
             if (!read)
             {
-                programme_jobs_.finish(job.id, 3, "The source cache is unavailable");
+                programme_jobs_.finish(job.id, 3, saved::kCacheUnavailable);
                 continue;
             }
         }
@@ -308,13 +309,12 @@ void Model::poll_programme_jobs()
         const auto expected_source = source->fingerprint;
         if (list_source != expected_source)
         {
-            programme_jobs_.finish(job.id, 3,
-                                   "The source changed since this programme was scheduled");
+            programme_jobs_.finish(job.id, 3, saved::kSourceChanged);
             continue;
         }
         if (!found)
         {
-            programme_jobs_.finish(job.id, 3, "This source or channel was removed");
+            programme_jobs_.finish(job.id, 3, saved::kChannelRemoved);
             continue;
         }
         if (!drives)
@@ -324,7 +324,7 @@ void Model::poll_programme_jobs()
         }
         if (std::find(usb_drives_.begin(), usb_drives_.end(), job.drive) == usb_drives_.end())
         {
-            programme_jobs_.finish(job.id, 3, "The selected USB drive is unavailable");
+            programme_jobs_.finish(job.id, 3, saved::kDriveUnavailable);
             notice(false, NoticeCode::recording_drive_missing);
             continue;
         }
@@ -364,7 +364,7 @@ void Model::poll_programme_jobs()
             next_job_check_ = 0; // begins once it has gone, a few frames from now
             return;
         }
-        if (!programme_jobs_.finish(job.id, 1, "Recording"))
+        if (!programme_jobs_.finish(job.id, 1, saved::kRecording))
             continue;
         if (recorder_.start(std::move(input), job.drive, job.end, now, job.id))
         {
@@ -373,7 +373,7 @@ void Model::poll_programme_jobs()
         }
         else
         {
-            programme_jobs_.finish(job.id, 3, "Recording could not start");
+            programme_jobs_.finish(job.id, 3, saved::kNotStarted);
             notice(false, NoticeCode::recording_not_started, {job.title});
         }
     }

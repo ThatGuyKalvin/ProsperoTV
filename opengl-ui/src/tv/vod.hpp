@@ -88,6 +88,13 @@ enum class VodWait
     channels,
     guide
 };
+// True for an episode of an account, whose group and name the app numbers. A playlist's are the
+// provider's own.
+bool account_episode(std::string_view id, std::string_view tvg_id);
+// True for any title of an account; a playlist's have other IDs.
+bool account_title(std::string_view id);
+// An account's episode keeps its season and number in source_line.
+inline constexpr unsigned kEpisodesPerSeason = 100000;
 // The file of a source's on-demand list, named after its channel list's.
 std::string vod_cache_file(const std::string &cache, VodKind kind, std::string_view series = {});
 // A list on disk by its library's own download, or one whose save was ended early.

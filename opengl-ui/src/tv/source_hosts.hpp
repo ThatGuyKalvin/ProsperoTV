@@ -128,7 +128,11 @@ class HostRoutes
         std::uint64_t probe_after = 0;
         unsigned probe_step = 0;
         bool dirty = false;
+        // This run's app log only, never saved: the errors said, and when the last one was.
+        std::vector<std::string> logged{};
+        std::uint64_t logged_at = 0;
     };
+    class ErrorLog;
     struct Row
     {
         std::vector<Entry> entries;

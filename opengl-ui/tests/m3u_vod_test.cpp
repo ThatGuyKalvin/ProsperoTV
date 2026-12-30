@@ -37,7 +37,7 @@ TEST(M3uVod, ImportsMixedPlusPlaylistAndKeepsMoviesAndEpisodesOutOfLiveAfterRest
            "https://provider.invalid/movie/u/p/2.mkv\n"
            "#EXTINF:-1 group-title=\"Drama\",Show "
            "S01E01\nhttps://provider.invalid/series/u/p/3.mp4\n"
-           "#EXTINF:-1 group-title=\"Drama\",Show "
+           "#EXTINF:-1 tvg-id=\"e2\" group-title=\"Drama\",Show "
            "S01E02\n#EXTVLCOPT:http-user-agent=EpisodeAgent\n"
            "#EXTVLCOPT:http-referrer=https://episode.invalid/\n"
            "https://provider.invalid/series/u/p/4.mp4\n";
@@ -111,6 +111,7 @@ TEST(M3uVod, ImportsMixedPlusPlaylistAndKeepsMoviesAndEpisodesOutOfLiveAfterRest
         ASSERT_TRUE(model.play_vod(1));
         ASSERT_TRUE(model.take_play_request(&request));
         EXPECT_EQ(request.channel_name, "Show S01E02");
+        EXPECT_FALSE(request.numbered_episode); // its words are the playlist's
         EXPECT_EQ(request.urls[0], "https://provider.invalid/series/u/p/4.mp4");
         if (launch == 0)
         {

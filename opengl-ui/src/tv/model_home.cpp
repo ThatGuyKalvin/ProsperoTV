@@ -33,7 +33,8 @@ std::array<std::vector<Model::HomeItem>, 3> Model::home_items() const
     for (const auto &item : library_.unfinished_vod(selected_source_id_, source_id(active_source_)))
         if (home_vod_allowed(item))
             rows[0].push_back({item.channel.id, item.channel.name, item.channel.group_title,
-                               item.channel.tvg_logo, true, item.position_us, item.duration_us});
+                               item.channel.tvg_logo, true, item.position_us, item.duration_us,
+                               account_episode(item.channel.id, item.channel.tvg_id)});
     const auto last = library_.last_channel();
     const auto at = catalog_.Find(last.second);
     if (last.first == selected_source_id_ && at != iptv::Catalog::npos && channel_visible(at))

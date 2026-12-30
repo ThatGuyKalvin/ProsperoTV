@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "tv/library.hpp"
+#include "tv/persisted_keys.hpp"
 #include "tv/usb_playlist.hpp"
 #include "tv/source_identity.hpp"
 #include "tv/workers.hpp"
@@ -522,19 +523,6 @@ bool refresh_due(RefreshSchedule schedule, std::uint64_t saved, std::uint64_t no
     return now - saved >= interval;
 }
 
-const char *schedule_name(RefreshSchedule schedule)
-{
-    switch (schedule)
-    {
-    case RefreshSchedule::weekly:
-        return "Weekly";
-    case RefreshSchedule::manual:
-        return "Only when asked";
-    default:
-        return "Daily";
-    }
-}
-
 Library::~Library()
 {
     close();
@@ -938,16 +926,7 @@ bool Library::save_source(SavedSource *source, std::uint64_t adopt_fingerprint,
         }
     std::string name = row.name;
     if (name.empty())
-    {
-        constexpr const char *original[] = {"No source", "Custom playlist", "Xtream Codes account",
-                                            "MAC-code portal"};
-        constexpr const char *prefix[] = {
-            "", "Playlist", "Xtream account", "MAC-code portal", "HDHomeRun", "Tvheadend"};
-        // The original slots keep their own names; others are numbered by ID.
-        name = id >= 1 && id <= 4 && row.kind == id - 1
-                   ? std::string(original[id - 1])
-                   : std::string(prefix[row.kind]) + " #" + std::to_string(id);
-    }
+        name = saved::source_name(id, row.kind);
     Statement query(
         db_,
         "INSERT INTO sources VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"

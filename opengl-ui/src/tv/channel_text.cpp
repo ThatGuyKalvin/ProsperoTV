@@ -380,6 +380,11 @@ std::string display_name(const iptv::ChannelView &channel, std::vector<std::stri
     return std::string(rest);
 }
 
+bool has_name(const iptv::ChannelView &channel)
+{
+    return !trimmed(channel.name).empty();
+}
+
 std::string monogram(const iptv::ChannelView &channel)
 {
     const std::string_view source = !channel.tvg_name.empty() ? channel.tvg_name
@@ -439,7 +444,7 @@ std::string place_line(const iptv::ChannelView &channel)
 {
     std::string line = first_value(channel.tvg_country);
     if (line.empty())
-        line = "World";
+        line = kWorld;
     const std::string language = first_value(channel.tvg_language);
     if (!language.empty())
         line += "  \xC2\xB7  " + language;

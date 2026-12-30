@@ -4,6 +4,7 @@
 #include "tv/draw.hpp"
 #include "tv/i18n.hpp"
 #include "tv/locale_format.hpp"
+#include "tv/persisted_text.hpp"
 #include "iptv_ime.h"
 #include <utility>
 
@@ -212,7 +213,7 @@ void ShareSheet::draw(ui::Canvas &canvas) const
              " · " + locale::count("%s favorite", "%s favorites", library_.favorites.size()) +
              " · " + locale::count("%s folder", "%s folders", library_.folders.size()));
         for (unsigned i = 0; i < library_.sources.size() && i < 5; ++i)
-            line(library_.sources[i].source.name);
+            line(source_display_name(library_.sources[i].source));
         line(locale::count("%s USB playlist skipped (not portable).",
                            "%s USB playlists skipped (not portable).", library_.skipped_local));
         line(tr("Existing accounts stay unchanged. Favorites and matching folders merge."), 22);
