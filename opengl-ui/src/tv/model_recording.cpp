@@ -6,6 +6,7 @@
 #include "tv/platform.hpp"
 #include "tv/backup.hpp"
 #include "tv/local_tv.hpp"
+#include "tv/diag.hpp"
 #include "iptv_store.h"
 #include <algorithm>
 namespace ptv
@@ -162,10 +163,26 @@ void Model::poll_programme_jobs()
             programme_jobs_.finish(job.id, 3, "This source was removed");
             continue;
         }
+        // An Off source makes no network requests: a reminder says to turn it on, a recording
+        // does not start.
+        const bool off = !source_prefs(job.source).enabled;
         if (!job.recording)
         {
             if (programme_jobs_.finish(job.id, 2, "Reminder shown"))
-                notice(true, NoticeCode::programme_starting, {job.title});
+            {
+                if (off)
+                    notice(true, NoticeCode::programme_starting_off, {job.title, source->name});
+                else
+                    notice(true, NoticeCode::programme_starting, {job.title});
+            }
+            continue;
+        }
+        if (off)
+        {
+            diag::event("recording %lld skipped: source %lld is off",
+                        static_cast<long long>(job.id), static_cast<long long>(job.source));
+            programme_jobs_.finish(job.id, 3, "The source is turned off");
+            notice(false, NoticeCode::recording_skipped_off, {source->name});
             continue;
         }
         if (recorder_.active())
@@ -259,6 +276,7 @@ void Model::poll_programme_jobs()
         if (recorder_.start(std::move(input), job.drive, job.end, now, job.id))
         {
             recording_job_ = job.id;
+            recording_source_ = job.source;
             notice(true, NoticeCode::recording_started, {job.title});
         }
         else

@@ -3372,6 +3372,41 @@ TEST_F(VodTest, SearchFindsSavedProvidersWithoutSwitchingAndRoutesMovieToItsSour
     again.close();
 }
 
+// A source that is Off is not searched with the others.
+TEST_F(VodTest, SearchLeavesOutSourcesThatAreOff)
+{
+    const std::string url = "https://second.invalid/list.m3u";
+    const auto fingerprint = iptv::CustomSourceId(url);
+    const auto cached = iptv::ParseExtendedM3u(
+        "#EXTM3U\n#EXTINF:-1 group-title=\"Cinema\",Second movie\n"
+        "https://second.invalid/movie/u/p/40.mp4\n"
+        "#EXTINF:-1 group-title=\"News\",Second live\nhttps://second.invalid/live/u/p/1.ts\n",
+        fingerprint);
+    ASSERT_EQ(iptv::SaveCatalog(dir + "/prosperotv-source-6.sqlite3", cached),
+              iptv::StoreStatus::ok);
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source{6,  1,  "Second provider",           url, {},
+                                {}, {}, ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&source));
+        ASSERT_TRUE(library.set_source_enabled(6, false));
+    }
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.begin_search();
+    model.set_query("Second");
+    for (int i = 0; i < 600 && model.search_loading(); ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_FALSE(model.search_loading()) << model.search_status();
+    for (const auto &result : model.search_results("Second"))
+        EXPECT_NE(result.saved_source_id, 6) << result.title;
+    model.close();
+}
+
 TEST_F(VodTest, SearchRespectsInactiveProviderPolicyAndRejectsChangedCredentials)
 {
     const std::string url = "https://second.invalid/list.m3u";

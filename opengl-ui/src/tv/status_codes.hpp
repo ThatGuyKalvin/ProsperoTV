@@ -128,6 +128,10 @@ enum class ModelStatus : std::uint8_t
     showing_saved_copy,
     copy_fresh,
     copy_stale,
+    // The last refresh of the source in use ended so; its saved list is shown.
+    last_refresh_failed,
+    last_sign_in_failed,
+    last_refresh_offline,
     downloading_list,
     first_download,
     update_not_started_yet,
@@ -191,9 +195,15 @@ enum class NoticeCode : std::uint8_t
     reminder_set,
     recording_stopping,
     programme_job_removed,
-    recording_saved,    // the recorder's result, translated as a key
-    recording_failed,   // the recorder's result, translated as a key
-    programme_starting, // the title
+    recording_saved,        // the recorder's result, translated as a key
+    recording_failed,       // the recorder's result, translated as a key
+    programme_starting,     // the title
+    programme_starting_off, // the title, then the source's name
+    recording_skipped_off,  // the source's name
+    source_off_no_check,
+    address_saved_off,
+    source_recording,
+    source_saved_off,
     recording_conflict, // the title
     recording_drive_missing,
     recording_started,     // the title

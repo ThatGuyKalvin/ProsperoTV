@@ -25,15 +25,17 @@
 namespace
 {
 // Runs a row of the focused source's menu on Sources: Triangle, Down, Cross.
-void run_source_menu(ptv::SourcesScreen &screen, hui::ui::Feedback &feedback, int row)
+void run_source_menu(ptv::SourcesScreen &screen, hui::ui::Feedback &feedback,
+                     const std::string &label)
 {
     hui::InputFrame input;
     input.pressed = hui::action_bit(hui::Action::north);
     screen.handle(input, feedback);
     input = {};
     input.nav = hui::Direction::down;
-    for (int i = 0; i < row; ++i)
+    for (int i = 0; i < 12 && screen.menu_row() != label; ++i)
         screen.handle(input, feedback);
+    EXPECT_EQ(screen.menu_row(), label);
     input = {};
     input.pressed = hui::action_bit(hui::Action::confirm);
     screen.handle(input, feedback);
@@ -535,7 +537,7 @@ TEST_F(GuideTest, OverrideAndMatchingInvalidateOldGuideAndSurviveOfflineRestart)
         ptv::Shared shared(model, fonts, {});
         ptv::SourcesScreen sources(shared);
         hui::ui::Feedback feedback;
-        run_source_menu(sources, feedback, 3); // XMLTV guide
+        run_source_menu(sources, feedback, "XMLTV guide");
         EXPECT_NE(host::keyboard_title().find("XMLTV URL"), std::string::npos);
         host::set_keyboard_text("https://guide.invalid/custom.xml");
         settle(model);
@@ -674,7 +676,7 @@ TEST_F(GuideTest, ControllerTimingUpdatesGuideHomeSearchAndSurvivesOfflineRestar
         ptv::Shared shared(model, fonts, {});
         ptv::SourcesScreen screen(shared);
         hui::ui::Feedback feedback;
-        run_source_menu(screen, feedback, 2); // Guide timing
+        run_source_menu(screen, feedback, "Guide timing");
         ASSERT_TRUE(screen.choosing_timing());
         hui::InputFrame input;
         input.nav = hui::Direction::right;

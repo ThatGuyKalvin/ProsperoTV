@@ -62,6 +62,7 @@ int Model::remote_sources(std::string_view input, std::string &output)
                 ",\"referrer\":" + quoted(source.referrer) +
                 ",\"schedule\":" + std::to_string(static_cast<int>(source.schedule)) +
                 ",\"selected\":" + (source.id == selected_source_id_ ? "true" : "false") +
+                ",\"off\":" + (source_prefs(source.id).enabled ? "false" : "true") +
                 ",\"passwordSet\":" + (source.password.empty() ? "false" : "true") + "}";
             if (output.size() >= 120u * 1024u)
             {
@@ -112,6 +113,12 @@ int Model::remote_sources(std::string_view input, std::string &output)
     {
         if (!previous || previous->kind == 0 || previous->url.empty())
             return 400;
+        // Turned on from the TV only: the phone says so.
+        if (!source_prefs(id).enabled)
+        {
+            output = "This source is turned off. Turn it on in Sources on the TV first.";
+            return 409;
+        }
         iptv_ime_cancel();
         use_saved_source(id);
         output = selected_source_id_ == id ? "Source selected" : "The source could not be selected";

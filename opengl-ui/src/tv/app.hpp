@@ -168,6 +168,18 @@ class App
     {
         return form_.row_at(form_.focus()).label;
     }
+    std::string sources_menu_row() const
+    {
+        return sources_.menu_row();
+    }
+    bool sources_menu_row_available() const
+    {
+        return sources_.menu_row_available();
+    }
+    std::string sources_row_state(std::int64_t id) const
+    {
+        return sources_.row_state(id);
+    }
     bool searching() const
     {
         return search_.is_open();

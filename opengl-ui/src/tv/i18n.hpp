@@ -13,4 +13,7 @@ void set_interface_language(unsigned choice);
 bool interface_rtl();
 // Only presentation text belongs here, never source IDs or provider metadata.
 const char *tr(const char *english);
+// "context|English": the English after the bar unless a translation is keyed by the whole, for a
+// word whose translation depends on where it stands.
+const char *tr_in(const char *keyed);
 } // namespace ptv

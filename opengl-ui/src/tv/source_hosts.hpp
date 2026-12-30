@@ -84,6 +84,10 @@ class HostRoutes
     // Replaces a row's addresses; keeps live state of addresses it already had.
     void configure(std::int64_t row, const std::vector<SourceHost> &hosts);
     void keep_only(const std::vector<std::int64_t> &rows);
+    // A resting row (an Off source) gets no probe, asked for or due; its queued checks go, its
+    // health is kept.
+    void set_resting(std::int64_t row, bool resting);
+    bool resting(std::int64_t row) const;
     bool routed(std::int64_t row) const;
     // Enabled addresses to try: the active one, then healthy and unknown, then unhealthy.
     std::vector<std::string> order(std::int64_t row) const;
@@ -135,6 +139,7 @@ class HostRoutes
         std::size_t active = 0;
         std::vector<std::string> checks;
         CheckProgress progress;
+        bool resting = false;
     };
     static bool live(const Entry &entry);
     static Entry *find(Row &row, std::string_view url);

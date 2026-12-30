@@ -63,6 +63,50 @@ TEST(Sharing, RoundtripExcludesLocalIdsAndRejectsTruncationTrailingAndLocalSourc
     input.sources[0].source.url = "/mnt/usb0/private.m3u";
     EXPECT_FALSE(ptv::encode_shared_library(input, bytes));
 }
+// An Off source is shared off and arrives off; a share with none off keeps the older format.
+TEST(Sharing, AnOffSourceArrivesOff)
+{
+    auto input = sample();
+    std::string bytes;
+    ASSERT_TRUE(ptv::encode_shared_library(input, bytes));
+    EXPECT_FALSE(bytes.starts_with("PTVSHARE3"));
+    input.sources[0].off = true;
+    ASSERT_TRUE(ptv::encode_shared_library(input, bytes));
+    EXPECT_TRUE(bytes.starts_with("PTVSHARE3"));
+    ptv::SharedLibrary output;
+    ASSERT_TRUE(ptv::decode_shared_library(bytes, output));
+    ASSERT_EQ(output.sources.size(), 1u);
+    EXPECT_TRUE(output.sources[0].off);
+    ptv::SharedLibrary cut;
+    for (std::size_t i = 0; i < bytes.size(); ++i)
+        EXPECT_FALSE(ptv::decode_shared_library(std::string_view(bytes).substr(0, i), cut));
+    char pattern[] = "/tmp/ptv-share-off-XXXXXX";
+    const std::string root = mkdtemp(pattern);
+    struct Cleanup
+    {
+        std::string path;
+        ~Cleanup()
+        {
+            std::filesystem::remove_all(path);
+        }
+    } cleanup{root};
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(root + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource reserved{4, 3, "Portal", {}, {}, {}, {}, ptv::RefreshSchedule::daily};
+        ASSERT_TRUE(library.save_source(&reserved));
+    }
+    std::string error;
+    ASSERT_TRUE(ptv::import_shared_library(root, output, error)) << error;
+    ptv::Library library;
+    ASSERT_TRUE(library.open(root + "/prosperotv-library.sqlite3"));
+    const auto sources = library.sources();
+    ASSERT_EQ(sources.size(), 2u);
+    bool off = false;
+    for (const auto &prefs : library.source_prefs())
+        off = off || (prefs.source == sources[1].id && !prefs.enabled);
+    EXPECT_TRUE(off);
+}
 TEST(Sharing, RequiresFullFingerprintAndRejectsPublicOrInvalidDestination)
 {
     std::string normalized;

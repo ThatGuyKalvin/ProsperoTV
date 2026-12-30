@@ -299,9 +299,11 @@ void GuideSheet::draw(ui::Canvas &canvas) const
             {
                 const auto &job = jobs[i];
                 const char *state[] = {"Pending", "Recording", "Done", "Failed", "Cancelled"};
+                // A pending job of an Off source will not record or play.
+                const bool off = job.state == 0 && !model.source_prefs(job.source).enabled;
                 label = std::string(tr(job.recording ? "Record  " : "Remind  ")) +
                         programme_time(job.start, true) + "  " + job.title + "  [" +
-                        tr(state[std::clamp(job.state, 0, 4)]) + "]";
+                        (off ? tr("Source off") : tr(state[std::clamp(job.state, 0, 4)])) + "]";
             }
             else
                 label = tr(actions[i]);

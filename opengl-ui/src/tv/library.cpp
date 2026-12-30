@@ -6,12 +6,14 @@
 #include "tv/usb_playlist.hpp"
 #include "tv/source_identity.hpp"
 #include "tv/workers.hpp"
+#include "tv/diag.hpp"
 
 #include "iptv_catalog.h"
 #include "iptv_xtream.h"
 
 #include <sqlite3.h>
 #include <algorithm>
+#include <optional>
 
 // Xtream data follows the account, not its address; other kinds still reset on a new URL.
 #define CREDENTIALS_CHANGED                                                                        \
@@ -39,6 +41,31 @@
     "identity_source_changed AFTER UPDATE OF kind,url,username,password,mac ON sources "           \
     "WHEN " CREDENTIALS_CHANGED MAC_CHANGED ADDRESS_CHANGED                                        \
     " BEGIN UPDATE source_identity SET stale=1 WHERE source=OLD.id; END;"
+
+// Library v2: choices and refresh state follow the account, as the data triggers above do. A slot
+// reset (any build) empties the URL and turns the slot back on.
+#define V2_CHANGED_TRIGGER                                                                         \
+    "v2_source_changed AFTER UPDATE ON sources WHEN " CREDENTIALS_CHANGED                          \
+        MAC_CHANGED ADDRESS_CHANGED " BEGIN DELETE FROM version_choice WHERE source=OLD.id;"       \
+    " DELETE FROM copy_choice WHERE source=OLD.id;"                                                \
+    " DELETE FROM store_migration WHERE source=OLD.id;"                                            \
+    " UPDATE source_prefs SET outcome=0,outcome_unix=NULL,ok_unix=NULL WHERE "                     \
+    "source=OLD.id;"                                                                               \
+    " UPDATE source_prefs SET enabled=1 WHERE source=OLD.id AND NEW.url=''; END;"
+// Also covers a connection without foreign keys.
+#define V2_REMOVED_TRIGGER                                                                         \
+    "v2_source_removed AFTER DELETE ON sources BEGIN"                                              \
+    " DELETE FROM source_prefs WHERE source=OLD.id;"                                               \
+    " DELETE FROM version_choice WHERE source=OLD.id;"                                             \
+    " DELETE FROM copy_choice WHERE source=OLD.id;"                                                \
+    " DELETE FROM store_migration WHERE source=OLD.id; END;"
+// Rows without preferences go last, on, by id. One statement: the SELECT reads source_prefs
+// before any row goes in.
+#define V2_FILL_PREFS                                                                              \
+    "INSERT OR IGNORE INTO source_prefs(source,position) SELECT id,(SELECT "                       \
+    "IFNULL(MAX(position)+1,0) FROM source_prefs)+(SELECT count(*) FROM sources o WHERE "          \
+    "o.id<s.id AND NOT EXISTS(SELECT 1 FROM source_prefs p WHERE p.source=o.id)) FROM sources s "  \
+    "WHERE NOT EXISTS(SELECT 1 FROM source_prefs p WHERE p.source=s.id)"
 
 namespace ptv
 {
@@ -86,6 +113,53 @@ class Statement
     }
     sqlite3_stmt *stmt = nullptr;
 };
+
+// A uint64 hash or fingerprint in an INTEGER column: the same bits, written and read alike.
+std::int64_t stored_key(std::uint64_t key)
+{
+    return static_cast<std::int64_t>(key);
+}
+
+// The stored text of the v2 triggers, as CREATE TRIGGER leaves it in sqlite_master.
+constexpr std::string_view without_semicolon(std::string_view sql)
+{
+    return sql.substr(0, sql.size() - 1);
+}
+constexpr std::string_view kChangedSql = without_semicolon("CREATE TRIGGER " V2_CHANGED_TRIGGER);
+constexpr std::string_view kRemovedSql = without_semicolon("CREATE TRIGGER " V2_REMOVED_TRIGGER);
+constexpr std::string_view kCopyChoiceShape =
+    "copy_key INTEGER 1 - 1;country TEXT 1 '' 2;source INTEGER 1 - 0;item TEXT 1 - 0;"
+    "chosen INTEGER 0 - 0;";
+constexpr std::string_view kStoreMigrationShape =
+    "source INTEGER 0 - 1;source_fp INTEGER 1 - 2;list TEXT 0 - 3;tries INTEGER 1 0 0;"
+    "last_try INTEGER 0 - 0;";
+
+// What migrate_v2 finds; whole: nothing to make again.
+struct V2State
+{
+    bool read = false;
+    int tables = 0, triggers = 0, trigger_text = 0;
+    bool copy_shape = true, migration_shape = true; // true when absent: nothing to drop
+    bool whole() const
+    {
+        return tables == 4 && triggers == 2 && trigger_text == 2 && copy_shape && migration_shape;
+    }
+};
+
+// The stored country: upper case, so "gb" and "GB" are one group. Empty when unusable.
+std::optional<std::string> country_key(std::string_view country)
+{
+    if (country.size() > 16 || !std::all_of(country.begin(), country.end(),
+                                            [](unsigned char c) { return c > 32 && c < 127; }))
+    {
+        diag::event("copy choice country rejected (%zu bytes)", country.size());
+        return std::nullopt;
+    }
+    std::string key(country);
+    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c)
+                   { return static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c); });
+    return key;
+}
 
 bool valid_text(std::string_view text, std::size_t max)
 {
@@ -664,6 +738,11 @@ bool Library::open(const std::string &path)
         db_ = nullptr;
         return false;
     }
+    // Neither stops the library opening: without v2 it reads as an older build left it.
+    if (!migrate_v2())
+        diag::event("library v2 migration failed; retried on the next open");
+    else if (!fill_source_prefs())
+        diag::event("library source preferences not filled");
     return true;
 }
 
@@ -689,6 +768,259 @@ bool Library::migrate_v1()
         return true;
     (void)sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
     return false;
+}
+
+// Additive: new tables and triggers only, so an older build still opens and edits the library.
+// Decided from sqlite_master: a trigger whose table is gone fails every write to sources, and one
+// whose text differs is an older rule. copy_choice and store_migration hold only choices, so a
+// wrong shape is rebuilt. A later version owns the schema: it is never repaired here.
+bool Library::migrate_v2()
+{
+    int version = 0;
+    {
+        Statement query(db_, "PRAGMA user_version");
+        if (!query.row())
+            return false;
+        version = sqlite3_column_int(query.stmt, 0);
+    }
+    const auto state = [this]
+    {
+        V2State result;
+        // A view of a table's name is not the table.
+        Statement tables(db_, "SELECT name FROM sqlite_master WHERE type='table' AND name IN("
+                              "'source_prefs','version_choice','copy_choice','store_migration')");
+        while (tables.row())
+        {
+            ++result.tables;
+            const auto name = tables.string(0);
+            if (name == "copy_choice")
+                result.copy_shape = table_shape(name) == kCopyChoiceShape;
+            else if (name == "store_migration")
+                result.migration_shape = table_shape(name) == kStoreMigrationShape;
+        }
+        Statement triggers(db_, "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND "
+                                "name IN('v2_source_changed','v2_source_removed')");
+        while (triggers.row())
+        {
+            ++result.triggers;
+            const auto name = triggers.string(0);
+            const auto sql = triggers.string(1);
+            result.trigger_text +=
+                name == "v2_source_changed" ? sql == kChangedSql : sql == kRemovedSql;
+        }
+        result.read = tables.stmt != nullptr && triggers.stmt != nullptr;
+        return result;
+    };
+    auto before = state();
+    if (!before.read)
+        return false;
+    if (version >= 2 && before.whole())
+        return true;
+    if (version > 2)
+    {
+        diag::event("library v%d: v2 objects differ (%d of 4 tables, %d of 2 triggers); left alone",
+                    version, before.tables, before.triggers);
+        return true;
+    }
+    const std::string script =
+        std::string("BEGIN IMMEDIATE;") +
+        (before.copy_shape ? "" : "DROP TABLE IF EXISTS copy_choice;") +
+        (before.migration_shape ? "" : "DROP TABLE IF EXISTS store_migration;") +
+        "CREATE TABLE IF NOT EXISTS source_prefs (source INTEGER PRIMARY KEY "
+        "REFERENCES sources(id) ON DELETE CASCADE,position INTEGER NOT NULL,enabled "
+        "INTEGER NOT NULL DEFAULT 1,outcome INTEGER NOT NULL DEFAULT 0,outcome_unix "
+        "INTEGER,ok_unix INTEGER);"
+        // Keyed by the chosen member's item id, which never moves between groups.
+        "CREATE TABLE IF NOT EXISTS version_choice (item TEXT PRIMARY KEY,kind "
+        "INTEGER,source INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,"
+        "chosen INTEGER);"
+        // The country is not in the copy hash; '' is unknown. The key is the uint64
+        // hash as int64.
+        "CREATE TABLE IF NOT EXISTS copy_choice (copy_key INTEGER NOT NULL,country "
+        "TEXT NOT NULL DEFAULT '',source INTEGER NOT NULL REFERENCES sources(id) ON "
+        "DELETE CASCADE,item TEXT NOT NULL,chosen INTEGER,PRIMARY "
+        "KEY(copy_key,country));"
+        // A try counter only: the migration's state lives in the store file. The
+        // store's meta(source_fp), as int64, so another console's counter never
+        // applies.
+        "CREATE TABLE IF NOT EXISTS store_migration (source INTEGER REFERENCES "
+        "sources(id) ON DELETE CASCADE,source_fp INTEGER NOT NULL,list TEXT,tries "
+        "INTEGER NOT NULL DEFAULT 0,last_try INTEGER,PRIMARY "
+        "KEY(source,source_fp,list));"
+        "DROP TRIGGER IF EXISTS v2_source_changed;"
+        "CREATE TRIGGER " V2_CHANGED_TRIGGER "DROP TRIGGER IF EXISTS v2_source_removed;"
+        "CREATE TRIGGER " V2_REMOVED_TRIGGER V2_FILL_PREFS ";" +
+        (version < 2 ? "PRAGMA user_version=2;" : "") + "COMMIT;";
+    if (sqlite3_exec(db_, script.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK)
+        (void)sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    else if (const auto after = state(); after.whole())
+    {
+        if (version >= 2)
+            diag::event("library v2 made again: had %d of 4 tables, %d of 2 triggers, %d current",
+                        before.tables, before.triggers, before.trigger_text);
+        return true;
+    }
+    // Without their tables the triggers would stop every edit to sources, in older builds too.
+    if (const auto after = state(); after.read && after.tables < 4 && after.triggers > 0 &&
+                                    sqlite3_exec(db_,
+                                                 "DROP TRIGGER IF EXISTS v2_source_changed;"
+                                                 "DROP TRIGGER IF EXISTS v2_source_removed;",
+                                                 nullptr, nullptr, nullptr) == SQLITE_OK)
+        diag::event("library v2 triggers dropped until their tables can be made");
+    return false;
+}
+
+// "name type notnull default pk;" per column: enough to tell a table made by another rule.
+std::string Library::table_shape(const std::string &table) const
+{
+    std::string shape;
+    Statement query(db_, ("PRAGMA table_info(" + table + ")").c_str());
+    while (query.row())
+        shape += query.string(1) + ' ' + query.string(2) + ' ' + query.string(3) + ' ' +
+                 (sqlite3_column_type(query.stmt, 4) == SQLITE_NULL ? "-" : query.string(4)) + ' ' +
+                 query.string(5) + ';';
+    return shape;
+}
+
+bool Library::fill_source_prefs()
+{
+    {
+        Statement pending(db_, "SELECT 1 FROM sources s WHERE NOT EXISTS(SELECT 1 FROM "
+                               "source_prefs p WHERE p.source=s.id) LIMIT 1");
+        if (!pending.stmt)
+            return false;
+        if (!pending.row())
+            return true;
+    }
+    Statement fill(db_, V2_FILL_PREFS);
+    return fill.done();
+}
+
+std::vector<SourcePrefs> Library::source_prefs() const
+{
+    std::vector<SourcePrefs> result;
+    Statement query(db_, "SELECT source,position,enabled,outcome,IFNULL(outcome_unix,0),"
+                         "IFNULL(ok_unix,0) FROM source_prefs ORDER BY position,source");
+    while (query.row())
+    {
+        SourcePrefs prefs;
+        prefs.source = sqlite3_column_int64(query.stmt, 0);
+        prefs.position = sqlite3_column_int64(query.stmt, 1);
+        prefs.enabled = sqlite3_column_int(query.stmt, 2) != 0;
+        const int outcome = sqlite3_column_int(query.stmt, 3);
+        prefs.outcome = outcome >= 0 && outcome <= static_cast<int>(SourceOutcome::offline)
+                            ? static_cast<SourceOutcome>(outcome)
+                            : SourceOutcome::none;
+        prefs.outcome_unix = std::max<std::int64_t>(0, sqlite3_column_int64(query.stmt, 4));
+        prefs.ok_unix = std::max<std::int64_t>(0, sqlite3_column_int64(query.stmt, 5));
+        result.push_back(prefs);
+    }
+    return result;
+}
+
+bool Library::set_source_order(const std::vector<std::int64_t> &ids)
+{
+    if (db_ == nullptr ||
+        sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK)
+        return false;
+    bool ok = true;
+    std::int64_t position = 0;
+    for (const auto id : ids)
+    {
+        Statement move(db_, "UPDATE source_prefs SET position=?2 WHERE source=?1 AND "
+                            "position<>?2");
+        ok = ok && move.integer(1, id) && move.integer(2, position++) && move.done();
+    }
+    // The rest keep their order, after the rows named.
+    std::vector<std::int64_t> rest;
+    if (ok)
+    {
+        Statement query(db_, "SELECT source FROM source_prefs ORDER BY position,source");
+        ok = query.stmt != nullptr;
+        while (ok && query.row())
+            if (const auto id = sqlite3_column_int64(query.stmt, 0);
+                std::find(ids.begin(), ids.end(), id) == ids.end())
+                rest.push_back(id);
+    }
+    for (const auto id : rest)
+    {
+        Statement move(db_, "UPDATE source_prefs SET position=?2 WHERE source=?1 AND "
+                            "position<>?2");
+        ok = ok && move.integer(1, id) && move.integer(2, position++) && move.done();
+    }
+    if (ok && sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK)
+        return true;
+    (void)sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    return false;
+}
+
+bool Library::set_source_enabled(std::int64_t id, bool enabled)
+{
+    Statement query(db_, "UPDATE source_prefs SET enabled=?2 WHERE source=?1");
+    return query.integer(1, id) && query.integer(2, enabled ? 1 : 0) && query.done() &&
+           sqlite3_changes(db_) == 1;
+}
+
+bool Library::save_source_outcome(std::int64_t id, SourceOutcome outcome, std::int64_t when)
+{
+    if (when <= 0)
+        return false;
+    Statement query(db_, "UPDATE source_prefs SET outcome=?2,outcome_unix=?3,ok_unix=CASE WHEN "
+                         "?2=1 THEN ?3 ELSE ok_unix END WHERE source=?1");
+    return query.integer(1, id) && query.integer(2, static_cast<int>(outcome)) &&
+           query.integer(3, when) && query.done() && sqlite3_changes(db_) == 1;
+}
+
+std::optional<CopyChoice> Library::copy_choice(std::uint64_t copy_key,
+                                               std::string_view country) const
+{
+    Statement query(db_, "SELECT source,item,IFNULL(chosen,0) FROM copy_choice WHERE copy_key=?1 "
+                         "AND country=?2");
+    // Key 0 is a lone row (a divider or header): it never joins a group.
+    const auto key = copy_key == 0 ? std::nullopt : country_key(country);
+    if (!key || !query.integer(1, stored_key(copy_key)) || !query.text(2, *key) || !query.row())
+        return std::nullopt;
+    CopyChoice choice;
+    choice.source = sqlite3_column_int64(query.stmt, 0);
+    choice.item = query.string(1);
+    choice.chosen = sqlite3_column_int64(query.stmt, 2);
+    return choice;
+}
+
+bool Library::save_copy_choice(std::uint64_t copy_key, std::string_view country,
+                               const CopyChoice &choice)
+{
+    const auto key = copy_key == 0 ? std::nullopt : country_key(country);
+    if (!key || choice.source <= 0 || !valid_text(choice.item, 1024))
+        return false;
+    Statement query(db_, "INSERT INTO copy_choice VALUES(?1,?2,?3,?4,?5) ON CONFLICT(copy_key,"
+                         "country) DO UPDATE SET source=excluded.source,item=excluded.item,"
+                         "chosen=excluded.chosen");
+    return query.integer(1, stored_key(copy_key)) && query.text(2, *key) &&
+           query.integer(3, choice.source) && query.text(4, choice.item) &&
+           query.integer(5, choice.chosen) && query.done();
+}
+
+int Library::store_migration_tries(std::int64_t source, std::uint64_t source_fp,
+                                   std::string_view list) const
+{
+    Statement query(db_, "SELECT tries FROM store_migration WHERE source=?1 AND source_fp=?2 AND "
+                         "list=?3");
+    if (!valid_text(list, 1024) || !query.integer(1, source) ||
+        !query.integer(2, stored_key(source_fp)) || !query.text(3, list) || !query.row())
+        return 0;
+    return std::max(0, sqlite3_column_int(query.stmt, 0));
+}
+
+bool Library::count_store_migration_try(std::int64_t source, std::uint64_t source_fp,
+                                        std::string_view list, std::int64_t when)
+{
+    if (source <= 0 || !source_fp || !valid_text(list, 1024))
+        return false;
+    Statement query(db_, "INSERT INTO store_migration VALUES(?1,?2,?3,1,?4) ON CONFLICT(source,"
+                         "source_fp,list) DO UPDATE SET tries=tries+1,last_try=excluded.last_try");
+    return query.integer(1, source) && query.integer(2, stored_key(source_fp)) &&
+           query.text(3, list) && query.integer(4, when) && query.done();
 }
 
 // Seeds missing identities and settles stale ones; writes only when one needs it.
@@ -799,8 +1131,14 @@ bool Library::save_channel_order(std::uint64_t source, bool favorites,
 std::vector<SavedSource> Library::sources() const
 {
     std::vector<SavedSource> result;
-    Statement query(
-        db_, "SELECT id,kind,name,url,username,password,mac,schedule FROM sources ORDER BY id");
+    // Source order; by id, as before, when the v2 tables are missing.
+    Statement ordered(db_, "SELECT s.id,s.kind,s.name,s.url,s.username,s.password,s.mac,"
+                           "s.schedule FROM sources s LEFT JOIN source_prefs p ON p.source=s.id "
+                           "ORDER BY p.position IS NULL,p.position,s.id");
+    Statement by_id(ordered.stmt ? nullptr : db_,
+                    "SELECT id,kind,name,url,username,password,mac,schedule FROM sources ORDER "
+                    "BY id");
+    auto &query = ordered.stmt ? ordered : by_id;
     while (query.row())
     {
         SavedSource source{sqlite3_column_int64(query.stmt, 0),
@@ -973,6 +1311,8 @@ bool Library::save_source(SavedSource *source, std::uint64_t adopt_fingerprint,
     }
     if (saved && sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK)
     {
+        if (!stored)
+            (void)fill_source_prefs(); // its own write: the row is saved even without v2
         source->id = id;
         source->name = std::move(name);
         source->url = std::move(row.url);

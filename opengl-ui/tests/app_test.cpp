@@ -7,6 +7,8 @@
 #include "host_preview.hpp"
 #include "large_list.hpp"
 #include "tv/app.hpp"
+#include "tv/settings.hpp"
+#include "tv/backup.hpp"
 #include "tv/i18n.hpp"
 #include "tv/draw.hpp"
 #include "tv/diag.hpp"
@@ -16,6 +18,7 @@
 #include "iptv_xtream.h"
 
 #include <gtest/gtest.h>
+#include <sqlite3.h>
 
 #include <algorithm>
 #include <chrono>
@@ -144,6 +147,9 @@ class AppTest : public ::testing::Test
         app_->update(input, kDt, feedback_);
         app_->draw(frame_);
         cues_ += static_cast<int>(feedback_.cues.size());
+        error_cues_ += static_cast<int>(
+            std::count_if(feedback_.cues.begin(), feedback_.cues.end(),
+                          [](const auto &event) { return event.cue == hui::audio::Cue::error; }));
     }
     void idle(int frames = 20)
     {
@@ -194,12 +200,13 @@ class AppTest : public ::testing::Test
         }
         return model_->refreshing() || !model_->has_catalog() ? 0 : model_->selected_source_id();
     }
-    // Runs a row of the focused source's menu: 0 Edit, 1 schedule, 2 timing, 3 XMLTV, 4 HTTP.
-    void source_menu(int row)
+    // Runs the focused source's menu row with that label.
+    void source_menu(const std::string &label)
     {
         press(Action::north);
-        for (int i = 0; i < row; ++i)
+        for (int i = 0; i < 12 && app_->sources_menu_row() != label; ++i)
             move(Direction::down, 0);
+        ASSERT_EQ(app_->sources_menu_row(), label);
         idle();
         press(Action::confirm);
     }
@@ -207,7 +214,7 @@ class AppTest : public ::testing::Test
     void focus_remove()
     {
         press(Action::north);
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < 12; ++i)
             move(Direction::down, 0);
         idle();
     }
@@ -256,6 +263,7 @@ class AppTest : public ::testing::Test
     ptv::Frame frame_;
     hui::ui::Feedback feedback_;
     int cues_ = 0;
+    int error_cues_ = 0;
 };
 
 TEST_F(AppTest, TranslatedMenusUseBakedGlyphsAndPreserveProviderNames)
@@ -1001,30 +1009,30 @@ TEST_F(AppTest, SourceUserAgentPickerCancelsSelectsPresetsAndRetainsCustomEntry)
     press(Action::page_next);
     press(Action::page_next); // Sources: the playlist in use is the first row
     const auto selected = model_->selected_source_id();
-    source_menu(4); // HTTP settings
+    source_menu("HTTP settings");
     press(Action::page_next); // The chooser owns input until selected or cancelled.
     EXPECT_EQ(app_->tab(), 4);
     press(Action::back);
     EXPECT_EQ(app_->tab(), 4);
     EXPECT_EQ(host::keyboard_requests(), 0);
     EXPECT_TRUE(model_->saved_source(2)->user_agent.empty());
-    source_menu(4); // HTTP settings
+    source_menu("HTTP settings");
     move(Direction::down);
     move(Direction::down);
     press(Action::confirm);
     EXPECT_EQ(model_->saved_source(2)->user_agent, "IPTVSmartersPro");
     EXPECT_EQ(model_->selected_source_id(), selected);
     EXPECT_EQ(host::keyboard_requests(), 0);
-    source_menu(4); // HTTP settings
+    source_menu("HTTP settings");
     for (unsigned i = 0; i < 3; ++i)
         move(Direction::down);
     press(Action::confirm);
     EXPECT_EQ(model_->saved_source(2)->user_agent, "VLC/3.0.21 LibVLC/3.0.21");
-    source_menu(4); // HTTP settings
+    source_menu("HTTP settings");
     move(Direction::down);
     press(Action::confirm);
     EXPECT_TRUE(model_->saved_source(2)->user_agent.empty());
-    source_menu(4); // HTTP settings
+    source_menu("HTTP settings");
     press(Action::confirm);
     EXPECT_EQ(host::keyboard_title(), "Source user agent (1 of 3)");
     host::cancel_keyboard();
@@ -1039,7 +1047,7 @@ TEST_F(AppTest, SourceTimingPanelOwnsControllerAndReturnsToSources)
     press(Action::page_next);
     ASSERT_EQ(app_->tab(), 4);
     const auto source = model_->selected_source_id();
-    source_menu(2); // Guide timing
+    source_menu("Guide timing");
     move(Direction::right);
     EXPECT_EQ(model_->guide_timing(source), (std::pair{30, 0}));
     press(Action::page_next);
@@ -1047,12 +1055,517 @@ TEST_F(AppTest, SourceTimingPanelOwnsControllerAndReturnsToSources)
     press(Action::back);
     EXPECT_EQ(app_->tab(), 4);
     EXPECT_EQ(host::keyboard_requests(), 0);
-    source_menu(2); // Guide timing
+    source_menu("Guide timing");
     press(Action::confirm);
     EXPECT_EQ(model_->guide_timing(source), (std::pair{0, 0}));
     press(Action::back);
     press(Action::page_next);
     EXPECT_EQ(app_->tab(), 5);
+}
+
+// Health is kept per row: a second playlist neither shares nor overwrites the first one's.
+TEST_F(AppTest, TwoPlaylistsHaveTheirOwnHealth)
+{
+    const auto playlist = model_->selected_source_id();
+    ASSERT_EQ(model_->health(playlist), ptv::SourceHealth::ready);
+    const auto first = add_test_playlist(0);
+    ASSERT_GT(first, 4);
+    EXPECT_EQ(model_->health(first), ptv::SourceHealth::ready);
+    EXPECT_EQ(model_->source_prefs(first).outcome, ptv::SourceOutcome::ok);
+    const auto updated = model_->source_prefs(first).ok_unix;
+    EXPECT_GT(updated, 0);
+    // Back on the slot's playlist, offline: only that row fails.
+    model_->use_saved_source(playlist);
+    idle();
+    host::set_network(false, playlist_);
+    model_->refresh();
+    for (int i = 0; i < 400 && model_->refreshing(); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_FALSE(model_->refreshing());
+    EXPECT_EQ(model_->health(playlist), ptv::SourceHealth::stale);
+    // No address could be reached: No internet, not just a failed refresh.
+    EXPECT_EQ(model_->source_prefs(playlist).outcome, ptv::SourceOutcome::offline);
+    EXPECT_GT(model_->source_prefs(playlist).ok_unix, 0); // the list it shows
+    EXPECT_EQ(model_->health(first), ptv::SourceHealth::ready);
+    EXPECT_EQ(model_->source_prefs(first).outcome, ptv::SourceOutcome::ok);
+    EXPECT_EQ(model_->source_prefs(first).ok_unix, updated);
+}
+
+// Move up keeps the menu on the source and on Move up, so Cross moves it again; an arrow leaves.
+TEST_F(AppTest, SourcesMoveUpKeepsFocusUntilTheNextArrow)
+{
+    const auto first = add_test_playlist(0);
+    const auto second = add_test_playlist(1);
+    ASSERT_EQ(model_->selected_source_id(), second);
+    const auto order = [&]
+    {
+        std::vector<std::int64_t> ids;
+        for (const auto &source : model_->saved_sources())
+            if (source.kind != 0)
+                ids.push_back(source.id);
+        return ids;
+    };
+    ASSERT_EQ(order(), (std::vector<std::int64_t>{2, 3, 4, first, second}));
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    for (int row = 0; row < 3; ++row)
+        move(Direction::down);
+    source_menu("Move up");
+    EXPECT_EQ(order(), (std::vector<std::int64_t>{2, 3, first, 4, second}));
+    EXPECT_EQ(app_->sources_menu_row(), "Move up");
+    EXPECT_EQ(model_->view.focused_source, 2);
+    press(Action::confirm);
+    EXPECT_EQ(order(), (std::vector<std::int64_t>{2, first, 3, 4, second}));
+    EXPECT_EQ(app_->sources_menu_row(), "Move up");
+    EXPECT_EQ(model_->view.focused_source, 1);
+    move(Direction::down);
+    EXPECT_EQ(app_->sources_menu_row(), "Move down");
+    EXPECT_EQ(model_->view.focused_source, 1);
+    // At the top, Move up stays focused and does nothing more.
+    move(Direction::up);
+    press(Action::confirm);
+    EXPECT_EQ(order(), (std::vector<std::int64_t>{first, 2, 3, 4, second}));
+    EXPECT_EQ(app_->sources_menu_row(), "Move up");
+    EXPECT_EQ(model_->view.focused_source, 0);
+    const int errors = error_cues_;
+    press(Action::confirm);
+    EXPECT_EQ(order(), (std::vector<std::int64_t>{first, 2, 3, 4, second}));
+    EXPECT_EQ(app_->sources_menu_row(), "Move up");
+    EXPECT_FALSE(app_->sources_menu_row_available());
+    EXPECT_EQ(error_cues_, errors + 1);
+    // The order is saved, and the playlist in use stays in use.
+    EXPECT_EQ(model_->selected_source_id(), second);
+    {
+        ptv::Library saved;
+        ASSERT_TRUE(saved.open(dir_ + "/prosperotv-library.sqlite3"));
+        std::vector<std::int64_t> ids;
+        for (const auto &source : saved.sources())
+            if (source.kind != 0)
+                ids.push_back(source.id);
+        EXPECT_EQ(ids, order());
+    }
+    press(Action::back);
+    EXPECT_EQ(app_->sources_menu_row(), "");
+    EXPECT_EQ(model_->view.focused_source, 0);
+}
+
+// Turn off: the row says Off, Cross turns it on again, and the source in use has no such row.
+TEST_F(AppTest, SourcesTurnOffAndOn)
+{
+    const auto first = add_test_playlist(0);
+    const auto second = add_test_playlist(1);
+    ASSERT_EQ(model_->selected_source_id(), second);
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    for (int row = 0; row < 3; ++row)
+        move(Direction::down);
+    source_menu("Turn off");
+    EXPECT_TRUE(app_->sources_menu_row_available());
+    EXPECT_FALSE(model_->source_prefs(first).enabled);
+    EXPECT_EQ(app_->sources_menu_row(), "Turn on");
+    press(Action::back);
+    // Off, it cannot be used; Cross turns it on.
+    model_->use_saved_source(first);
+    EXPECT_EQ(model_->selected_source_id(), second);
+    press(Action::confirm);
+    EXPECT_TRUE(model_->source_prefs(first).enabled);
+    EXPECT_EQ(model_->selected_source_id(), second);
+    EXPECT_FALSE(model_->set_source_enabled(second, false));
+    // The source in use keeps its Turn off row, unavailable: Cross leaves it on.
+    move(Direction::down);
+    const int errors = error_cues_;
+    source_menu("Turn off");
+    EXPECT_TRUE(model_->source_prefs(second).enabled);
+    EXPECT_EQ(app_->sources_menu_row(), "Turn off");
+    EXPECT_FALSE(app_->sources_menu_row_available());
+    EXPECT_EQ(error_cues_, errors + 1);
+}
+
+// An Off account's addresses rest: no probe is due, and Check now says to turn it on.
+TEST_F(AppTest, AnOffAccountChecksNothing)
+{
+    app_.reset();
+    model_->close();
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir_ + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource account{6,        2,        "Account", "https://account.example.invalid",
+                                 "viewer", "secret", {},        ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&account));
+    }
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    make_app();
+    ASSERT_NE(model_->selected_source_id(), 6);
+    EXPECT_FALSE(model_->source_hosts_resting(6));
+    const auto until = [&](const auto &done)
+    {
+        for (int i = 0; i < 1000 && !done(); ++i)
+        {
+            idle(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return done();
+    };
+    // A check in flight is stopped by Turn off, and the checks queued behind it go.
+    host::hold_worker("iptv-probe", host::HoldAt::silent);
+    ASSERT_TRUE(model_->check_source_hosts(6));
+    ASSERT_TRUE(until(host::worker_held));
+    ASSERT_TRUE(model_->set_source_enabled(6, false));
+    EXPECT_TRUE(model_->source_hosts_resting(6));
+    EXPECT_TRUE(until([] { return !host::worker_held(); })); // cancelled, never released
+    host::release_workers();
+    EXPECT_TRUE(until([&] { return !model_->source_hosts_check(6).running; }));
+    EXPECT_EQ(model_->source_hosts_check(6).total, 0u);
+    // Off, nothing is probed however long it waits.
+    host::hold_worker("iptv-probe", host::HoldAt::start);
+    for (int i = 0; i < 200; ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_FALSE(host::worker_held());
+    host::release_workers();
+    model_->take_notices();
+    EXPECT_FALSE(model_->check_source_hosts(6));
+    const auto notices = model_->take_notices();
+    ASSERT_EQ(notices.size(), 1u);
+    EXPECT_EQ(notices[0].code, ptv::NoticeCode::source_off_no_check);
+    ASSERT_TRUE(model_->set_source_enabled(6, true));
+    EXPECT_FALSE(model_->source_hosts_resting(6));
+}
+
+// Removing a slot that is Off resets it, on, through the library's trigger.
+TEST_F(AppTest, RemovingAnOffSlotTurnsItOn)
+{
+    const auto playlist = model_->selected_source_id();
+    ASSERT_EQ(playlist, 2);
+    const auto first = add_test_playlist(0);
+    ASSERT_EQ(model_->selected_source_id(), first);
+    ASSERT_TRUE(model_->set_source_enabled(playlist, false));
+    ASSERT_TRUE(model_->remove_source(playlist));
+    EXPECT_TRUE(model_->saved_source(playlist)->url.empty());
+    EXPECT_TRUE(model_->source_prefs(playlist).enabled);
+    ptv::Library saved;
+    ASSERT_TRUE(saved.open(dir_ + "/prosperotv-library.sqlite3"));
+    for (const auto &prefs : saved.source_prefs())
+        if (prefs.source == playlist)
+            EXPECT_TRUE(prefs.enabled);
+}
+
+// Without its trigger, a reset slot is still turned on.
+TEST_F(AppTest, RemovingAnOffSlotTurnsItOnWithoutTheTrigger)
+{
+    const auto playlist = model_->selected_source_id();
+    const auto first = add_test_playlist(0);
+    ASSERT_EQ(model_->selected_source_id(), first);
+    ASSERT_TRUE(model_->set_source_enabled(playlist, false));
+    sqlite3 *db = nullptr;
+    ASSERT_EQ(sqlite3_open((dir_ + "/prosperotv-library.sqlite3").c_str(), &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "DROP TRIGGER v2_source_changed", nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_close(db);
+    ASSERT_TRUE(model_->remove_source(playlist));
+    EXPECT_TRUE(model_->source_prefs(playlist).enabled);
+}
+
+// Turned on only for a choice that is taken: not while a refresh runs.
+TEST_F(AppTest, AnOffSourceIsNotTurnedOnForAChoiceThatIsRefused)
+{
+    const auto playlist = model_->selected_source_id();
+    const auto first = add_test_playlist(0);
+    ASSERT_EQ(model_->selected_source_id(), first);
+    ASSERT_TRUE(model_->set_source_enabled(playlist, false));
+    host::hold_worker("iptv-catalog", host::HoldAt::start);
+    model_->refresh();
+    for (int i = 0; i < 200 && !host::worker_held(); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_TRUE(model_->refresh_running());
+    EXPECT_FALSE(model_->use_turning_on(playlist));
+    EXPECT_FALSE(model_->source_prefs(playlist).enabled);
+    host::release_workers();
+    for (int i = 0; i < 400 && model_->refreshing(); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_TRUE(model_->use_turning_on(playlist));
+    EXPECT_TRUE(model_->source_prefs(playlist).enabled);
+}
+
+// An Off source edited and saved says so, and stays Off and unused.
+TEST_F(AppTest, SavingAnOffSourceSaysItIsOff)
+{
+    const auto playlist = model_->selected_source_id();
+    const auto first = add_test_playlist(0);
+    ASSERT_EQ(model_->selected_source_id(), first);
+    ASSERT_TRUE(model_->set_source_enabled(playlist, false));
+    std::string response;
+    const std::string body =
+        R"({"operation":"save","id":)" + std::to_string(playlist) +
+        R"(,"kind":1,"schedule":2,"url":"https://lists.example.invalid/edited.m3u","name":"Edited"})";
+    model_->take_notices();
+    ASSERT_EQ(model_->remote_sources(body, response), 200) << response;
+    EXPECT_EQ(model_->selected_source_id(), first);
+    EXPECT_FALSE(model_->source_prefs(playlist).enabled);
+    bool said = false;
+    for (const auto &notice : model_->take_notices())
+        said = said || notice.code == ptv::NoticeCode::source_saved_off;
+    EXPECT_TRUE(said);
+}
+
+// The source in use never reads Off: another that is on is used, else it is turned on.
+TEST_F(AppTest, AChosenSourceThatIsOffIsNotUsedOff)
+{
+    const auto playlist = model_->selected_source_id();
+    const auto first = add_test_playlist(0);
+    ASSERT_GT(first, 4);
+    const auto reopen = [&](bool first_on)
+    {
+        app_.reset();
+        model_->close();
+        model_.reset();
+        {
+            ptv::Library saved; // as an older build leaves it: Off and chosen
+            ASSERT_TRUE(saved.open(dir_ + "/prosperotv-library.sqlite3"));
+            ASSERT_TRUE(saved.set_source_enabled(playlist, false));
+            ASSERT_TRUE(saved.set_source_enabled(first, first_on));
+            ASSERT_TRUE(saved.select_source(playlist));
+        }
+        model_ = std::make_unique<ptv::Model>(dir_);
+        ASSERT_TRUE(model_->open());
+        make_app();
+    };
+    reopen(true);
+    EXPECT_EQ(model_->selected_source_id(), first);
+    EXPECT_FALSE(model_->source_prefs(playlist).enabled);
+    reopen(false);
+    EXPECT_EQ(model_->selected_source_id(), playlist);
+    EXPECT_TRUE(model_->source_prefs(playlist).enabled);
+    EXPECT_FALSE(model_->source_prefs(first).enabled);
+}
+
+// A backup whose chosen source is Off, with nothing else on: restored, the source is turned on.
+TEST_F(AppTest, ARestoredBackupWithItsChosenSourceOffIsRepaired)
+{
+    const auto playlist = model_->selected_source_id();
+    const auto first = add_test_playlist(0);
+    ASSERT_EQ(model_->selected_source_id(), first);
+    app_.reset();
+    model_->close();
+    model_.reset();
+    {
+        ptv::Library saved;
+        ASSERT_TRUE(saved.open(dir_ + "/prosperotv-library.sqlite3"));
+        ASSERT_TRUE(saved.set_source_enabled(playlist, false));
+        ASSERT_TRUE(saved.set_source_enabled(first, false));
+    }
+    const auto drive = dir_ + "-drive";
+    std::filesystem::create_directory(drive);
+    std::string error;
+    ASSERT_TRUE(ptv::backup_settings(dir_, drive + "/ProsperoTV-backup.sqlite3", error)) << error;
+    std::filesystem::remove(dir_ + "/prosperotv-library.sqlite3");
+    ASSERT_TRUE(ptv::restore_settings(dir_, drive + "/ProsperoTV-backup.sqlite3", error)) << error;
+    std::filesystem::remove_all(drive);
+    {
+        ptv::Library restored;
+        ASSERT_TRUE(restored.open(dir_ + "/prosperotv-library.sqlite3"));
+        for (const auto &prefs : restored.source_prefs())
+            if (prefs.source == first)
+                ASSERT_FALSE(prefs.enabled); // the backup carried it Off
+    }
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    make_app();
+    EXPECT_EQ(model_->selected_source_id(), first);
+    EXPECT_TRUE(model_->source_prefs(first).enabled);
+    EXPECT_FALSE(model_->source_prefs(playlist).enabled);
+    ptv::Library saved;
+    ASSERT_TRUE(saved.open(dir_ + "/prosperotv-library.sqlite3"));
+    for (const auto &prefs : saved.source_prefs())
+        if (prefs.source == first)
+            EXPECT_TRUE(prefs.enabled);
+}
+
+// Without the v2 tables, order and on/off say they could not be saved.
+TEST_F(AppTest, SourceOrderAndOffSayWhenTheyCannotBeSaved)
+{
+    const auto playlist = model_->selected_source_id();
+    const auto first = add_test_playlist(0);
+    ASSERT_GT(first, 4);
+    model_->use_saved_source(playlist);
+    idle();
+    app_.reset();
+    model_->close();
+    model_.reset();
+    sqlite3 *db = nullptr;
+    ASSERT_EQ(sqlite3_open((dir_ + "/prosperotv-library.sqlite3").c_str(), &db), SQLITE_OK);
+    EXPECT_EQ(sqlite3_exec(db,
+                           "DROP TABLE source_prefs; CREATE VIEW source_prefs AS SELECT 1 AS "
+                           "source",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_close(db);
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    make_app();
+    model_->take_notices();
+    const auto said = [&]
+    {
+        bool found = false;
+        for (const auto &notice : model_->take_notices())
+            found = found || notice.code == ptv::NoticeCode::source_not_saved;
+        return found;
+    };
+    EXPECT_FALSE(model_->move_source(first, -1));
+    EXPECT_TRUE(said());
+    EXPECT_FALSE(model_->set_source_enabled(first, false));
+    EXPECT_TRUE(said());
+    // A move that is not possible says nothing.
+    EXPECT_FALSE(model_->move_source(first, 1));
+    EXPECT_FALSE(said());
+}
+
+// After a restart the panel agrees with the row: the last refresh did not work.
+TEST_F(AppTest, AFailedRefreshStillShowsAfterARestart)
+{
+    const auto playlist = model_->selected_source_id();
+    host::set_network(false, playlist_);
+    model_->refresh();
+    for (int i = 0; i < 400 && model_->refreshing(); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(model_->source_prefs(playlist).outcome, ptv::SourceOutcome::offline);
+    ASSERT_TRUE(model_->set_schedule(playlist, ptv::RefreshSchedule::manual)); // none at open
+    app_.reset();
+    model_->close();
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    make_app();
+    ASSERT_FALSE(model_->refreshing());
+    EXPECT_EQ(model_->health(playlist), ptv::SourceHealth::stale);
+    EXPECT_EQ(model_->level(), ptv::Level::warning);
+    EXPECT_NE(model_->source_detail().find("no internet at the last refresh"), std::string::npos)
+        << model_->source_detail();
+    // A refresh that works puts it right.
+    host::set_network(true, playlist_);
+    model_->refresh();
+    for (int i = 0; i < 400 && model_->refreshing(); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_EQ(model_->source_prefs(playlist).outcome, ptv::SourceOutcome::ok);
+    EXPECT_EQ(model_->health(playlist), ptv::SourceHealth::ready);
+}
+
+// A last channel from a source that is Off is not where the app opens; the saved choice is.
+TEST_F(AppTest, StartupIgnoresALastChannelFromAnOffSource)
+{
+    const auto first = add_test_playlist(0);
+    const auto second = add_test_playlist(1);
+    ASSERT_EQ(model_->selected_source_id(), second);
+    const auto reopen = [&](bool first_on)
+    {
+        app_.reset();
+        model_->close();
+        model_.reset();
+        auto settings = ptv::load_settings(dir_);
+        settings.resume_last = true;
+        ASSERT_TRUE(ptv::save_settings(dir_, settings));
+        {
+            ptv::Library saved;
+            ASSERT_TRUE(saved.open(dir_ + "/prosperotv-library.sqlite3"));
+            ASSERT_TRUE(saved.remember_channel(first, "some-channel"));
+            ASSERT_TRUE(saved.select_source(second));
+            ASSERT_TRUE(saved.set_source_enabled(first, first_on));
+        }
+        model_ = std::make_unique<ptv::Model>(dir_);
+        ASSERT_TRUE(model_->open());
+        make_app();
+    };
+    reopen(true);
+    EXPECT_EQ(model_->selected_source_id(), first); // resumed, as before
+    reopen(false);
+    EXPECT_EQ(model_->selected_source_id(), second);
+}
+
+// With no source in use and every one Off, Live TV says so; the phone marks them and refuses.
+TEST_F(AppTest, EverySourceOff)
+{
+    const auto playlist = model_->selected_source_id();
+    EXPECT_FALSE(model_->all_sources_off());
+    model_->use_saved_source(1);
+    idle();
+    ASSERT_EQ(model_->selected_source_id(), 1);
+    ASSERT_TRUE(model_->set_source_enabled(playlist, false));
+    EXPECT_TRUE(model_->all_sources_off());
+    std::string response;
+    ASSERT_EQ(model_->remote_sources("", response), 200);
+    EXPECT_NE(response.find("\"id\":" + std::to_string(playlist)), std::string::npos);
+    EXPECT_NE(response.find("\"off\":true"), std::string::npos) << response;
+    EXPECT_EQ(model_->remote_sources(
+                  R"({"operation":"select","id":)" + std::to_string(playlist) + "}", response),
+              409);
+    EXPECT_NE(response.find("turned off"), std::string::npos);
+    EXPECT_EQ(model_->selected_source_id(), 1);
+    ASSERT_TRUE(model_->set_source_enabled(playlist, true));
+    EXPECT_FALSE(model_->all_sources_off());
+}
+
+// A source never refreshed says so in its row, whether or not it is in use.
+TEST_F(AppTest, ASourceNeverRefreshedSaysSo)
+{
+    std::string response;
+    const std::string body =
+        R"({"operation":"save","id":0,"kind":1,"schedule":2,"url":"https://lists.example.invalid/never.m3u","name":"Never"})";
+    ASSERT_EQ(model_->remote_sources(body, response), 200);
+    for (int i = 0; i < 400 && model_->refreshing(); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::int64_t never = 0;
+    for (const auto &source : model_->saved_sources())
+        if (source.name == "Never")
+            never = source.id;
+    ASSERT_GT(never, 4);
+    // Saved and refreshed on save; another source in use, and its list file gone.
+    model_->use_saved_source(2);
+    idle();
+    app_.reset();
+    model_->close();
+    model_.reset();
+    {
+        ptv::Library saved;
+        ASSERT_TRUE(saved.open(dir_ + "/prosperotv-library.sqlite3"));
+        sqlite3 *db = nullptr;
+        ASSERT_EQ(sqlite3_open((dir_ + "/prosperotv-library.sqlite3").c_str(), &db), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(db,
+                               "UPDATE source_prefs SET outcome=0,outcome_unix=NULL,ok_unix=NULL",
+                               nullptr, nullptr, nullptr),
+                  SQLITE_OK);
+        sqlite3_close(db);
+    }
+    std::filesystem::remove(dir_ + "/prosperotv-source-" + std::to_string(never) + ".sqlite3");
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    make_app();
+    EXPECT_EQ(model_->source_list_unix(never), 0);
+    EXPECT_GT(model_->source_list_unix(2), 0); // the one in use: its saved list
+    EXPECT_NE(app_->sources_row_state(never).find("Not refreshed yet"), std::string::npos)
+        << app_->sources_row_state(never);
+    EXPECT_EQ(app_->sources_row_state(2).find("Not refreshed yet"), std::string::npos)
+        << app_->sources_row_state(2);
 }
 
 TEST_F(AppTest, CrossOnASourceRowUsesIt)
@@ -1077,10 +1590,7 @@ TEST_F(AppTest, SourceMenuHttpSettingsChoosesAUserAgent)
     for (int tab = 0; tab < 3; ++tab)
         press(Action::page_next);
     ASSERT_EQ(app_->tab(), 4);
-    press(Action::north);
-    for (int row = 0; row < 4; ++row)
-        move(Direction::down); // Edit, schedule, timing, XMLTV, then HTTP settings.
-    press(Action::confirm);
+    source_menu("HTTP settings");
     move(Direction::down);
     move(Direction::down);
     press(Action::confirm);
@@ -1093,12 +1603,12 @@ TEST_F(AppTest, SourceMenuHttpPresetSavesAfterACancelledXtreamForm)
         press(Action::page_next);
     ASSERT_EQ(app_->tab(), 4);
     move(Direction::down); // The Xtream slot.
-    source_menu(0);        // Edit: its three-step form.
+    source_menu("Edit");   // its three-step form
     EXPECT_EQ(host::keyboard_title(), "Xtream server (1 of 3)");
     host::cancel_keyboard(); // The system keyboard reports no answer.
     idle();
     move(Direction::up);
-    source_menu(4);
+    source_menu("HTTP settings");
     move(Direction::down);
     move(Direction::down);
     press(Action::confirm);
@@ -1110,16 +1620,16 @@ TEST_F(AppTest, SourceMenuHttpPresetSavesAfterCancelledPrompts)
     for (int tab = 0; tab < 3; ++tab)
         press(Action::page_next);
     ASSERT_EQ(app_->tab(), 4);
-    source_menu(3); // XMLTV guide
+    source_menu("XMLTV guide");
     EXPECT_NE(host::keyboard_title().find("XMLTV URL"), std::string::npos);
     host::cancel_keyboard();
     idle();
-    source_menu(4);
+    source_menu("HTTP settings");
     press(Action::confirm); // Custom user agent: the HTTP form.
     EXPECT_EQ(host::keyboard_title(), "Source user agent (1 of 3)");
     host::cancel_keyboard();
     idle();
-    source_menu(4);
+    source_menu("HTTP settings");
     for (int i = 0; i < 3; ++i)
         move(Direction::down);
     press(Action::confirm);
@@ -1395,15 +1905,15 @@ TEST_F(AppTest, ServerAddressSheetEditsTheListWithoutReloadingTheChannels)
     make_app();
     ASSERT_EQ(app_->tab(), 4);
 
-    // The playlist's menu has no address row: its second row is still the schedule.
+    // The playlist's menu has no address row.
     move(Direction::up);
     const auto schedule = model_->saved_source(2)->schedule;
-    source_menu(1);
+    source_menu("Refresh schedule");
     EXPECT_NE(model_->saved_source(2)->schedule, schedule);
     press(Action::back);
     move(Direction::down);
 
-    source_menu(1); // Server addresses: kA, Add address, the suggestion, Check all addresses.
+    source_menu("Server addresses"); // kA, Add address, the suggestion, Check all addresses.
     press(Action::page_next); // The sheet owns L1/R1 and Circle.
     EXPECT_EQ(app_->tab(), 4);
     EXPECT_EQ(host::keyboard_requests(), 0);
@@ -1823,12 +2333,12 @@ TEST_F(AppTest, SourceHttpSettingsSayWhyTheyAreRefused)
     host::set_network(true, playlist_, 3000);
     press(Action::menu, 2);
     ASSERT_TRUE(model_->refreshing());
-    source_menu(4);
+    source_menu("HTTP settings");
     EXPECT_EQ(app_->tab(), 4);
     EXPECT_TRUE(traced("An update is running"));
     press(Action::back);
     // Edit and XMLTV guide say so too and keep the menu open.
-    for (const int row : {0, 3})
+    for (const char *row : {"Edit", "XMLTV guide"})
     {
         g_traced.clear();
         source_menu(row);

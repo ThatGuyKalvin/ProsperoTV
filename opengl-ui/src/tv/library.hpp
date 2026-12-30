@@ -89,6 +89,22 @@ class Library
     // Stores the health of one address, matched by its stored URL.
     bool save_host_health(std::int64_t id, const SourceHost &host);
     bool remove_source(std::int64_t id);
+    // Every source's preferences in source order; empty when the v2 tables are missing.
+    std::vector<SourcePrefs> source_prefs() const;
+    // Positions follow `ids`; rows not named keep theirs after them.
+    bool set_source_order(const std::vector<std::int64_t> &ids);
+    bool set_source_enabled(std::int64_t id, bool enabled);
+    // An ok outcome also becomes the last refresh that worked.
+    bool save_source_outcome(std::int64_t id, SourceOutcome outcome, std::int64_t when);
+    // Country '' is unknown; one key and country is one copy group.
+    std::optional<CopyChoice> copy_choice(std::uint64_t copy_key, std::string_view country) const;
+    bool save_copy_choice(std::uint64_t copy_key, std::string_view country,
+                          const CopyChoice &choice);
+    // Failed store migrations of one list, for the store with that fingerprint.
+    int store_migration_tries(std::int64_t source, std::uint64_t source_fp,
+                              std::string_view list) const;
+    bool count_store_migration_try(std::int64_t source, std::uint64_t source_fp,
+                                   std::string_view list, std::int64_t when);
     bool save_account_info(std::int64_t source, const AccountInfo &info);
     std::pair<int, int> guide_timing(std::int64_t source) const;
     bool set_guide_timing(std::int64_t source, int guide_minutes, int catchup_minutes);
@@ -145,6 +161,10 @@ class Library
 
   private:
     bool migrate_v1();
+    bool migrate_v2();
+    std::string table_shape(const std::string &table) const;
+    // Rows an older build added: on, and after every other row.
+    bool fill_source_prefs();
     bool reconcile_identities();
     sqlite3 *db_ = nullptr;
 };

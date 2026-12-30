@@ -119,6 +119,12 @@ const Key<ModelStatus> kModel[] = {
     {ModelStatus::showing_saved_copy, "Showing the copy saved on this console"},
     {ModelStatus::copy_fresh, "It is up to date. Press Options to download it again."},
     {ModelStatus::copy_stale, "A newer copy is being downloaded in the background."},
+    {ModelStatus::last_refresh_failed,
+     "The last refresh did not work. Press Options to try again."},
+    {ModelStatus::last_sign_in_failed,
+     "The last refresh could not sign in. Check the account, then press Options."},
+    {ModelStatus::last_refresh_offline,
+     "There was no internet at the last refresh. Press Options to try again."},
     {ModelStatus::downloading_list, "Downloading the channel list"},
     {ModelStatus::first_download, "Nothing is saved on this console yet. This happens once."},
     {ModelStatus::update_not_started_yet, "The update has not started yet"},
@@ -209,6 +215,7 @@ enum class Body : std::uint8_t
     arg,     // the first value, as it is
     arg_key, // the first value, translated
     line,    // the first line, worded, if there is one
+    format,  // its own key, translated, each %s given the next value
 };
 struct NoticeKey
 {
@@ -246,6 +253,14 @@ const NoticeKey kNotice[] = {
     {NoticeCode::recording_saved, "Recording saved", nullptr, Body::arg_key},
     {NoticeCode::recording_failed, "Recording failed", nullptr, Body::arg_key},
     {NoticeCode::programme_starting, "Programme starting", nullptr, Body::arg},
+    {NoticeCode::programme_starting_off, "Programme starting", "%s. Turn on %s to watch.",
+     Body::format},
+    {NoticeCode::recording_skipped_off, "Recording skipped", "%s is turned off.", Body::format},
+    {NoticeCode::source_off_no_check, "This source is turned off",
+     "Turn it on to check its addresses."},
+    {NoticeCode::address_saved_off, "Address saved", "It is checked once the source is turned on."},
+    {NoticeCode::source_recording, "Recording from this source", "Stop it first."},
+    {NoticeCode::source_saved_off, "Source saved", "It is turned off. Turn it on to use it."},
     {NoticeCode::recording_conflict, "Recording conflict", nullptr, Body::arg},
     {NoticeCode::recording_drive_missing, "Recording failed", "Connect the selected USB drive"},
     {NoticeCode::recording_started, "Recording started", nullptr, Body::arg},
@@ -422,6 +437,22 @@ NoticeText notice_text(const Notice &notice)
     const std::string arg = notice.args.empty() ? std::string{} : notice.args.front();
     const std::string line =
         notice.lines.empty() ? std::string{} : status_text(notice.lines.front());
+    if (key->from == Body::format)
+    {
+        std::string body;
+        std::size_t next = 0;
+        for (const char *at = tr(key->body); *at; ++at)
+            if (at[0] == '%' && at[1] == 's')
+            {
+                if (next < notice.args.size())
+                    body += notice.args[next];
+                ++next;
+                ++at;
+            }
+            else
+                body += *at;
+        return {tr(key->title), body};
+    }
     return {key->title ? std::string(tr(key->title)) : line,
             key->from == Body::arg       ? arg
             : key->from == Body::arg_key ? std::string(tr(arg.c_str()))

@@ -221,6 +221,29 @@ void HostRoutes::keep_only(const std::vector<std::int64_t> &ids)
                   { return std::find(ids.begin(), ids.end(), row.first) == ids.end(); });
 }
 
+void HostRoutes::set_resting(std::int64_t row, bool resting)
+{
+    const std::lock_guard lock(mutex_);
+    const auto found = rows_.find(row);
+    if (found == rows_.end())
+        return;
+    found->second.resting = resting;
+    // Checks asked for are dropped, not kept for later; one running ends as cancelled.
+    if (resting && !found->second.checks.empty())
+    {
+        found->second.checks.clear();
+        if (!found->second.progress.running)
+            found->second.progress = {};
+    }
+}
+
+bool HostRoutes::resting(std::int64_t row) const
+{
+    const std::lock_guard lock(mutex_);
+    const auto found = rows_.find(row);
+    return found != rows_.end() && found->second.resting;
+}
+
 bool HostRoutes::routed(std::int64_t id) const
 {
     const std::lock_guard lock(mutex_);
@@ -383,7 +406,7 @@ std::optional<HostRoutes::Probe> HostRoutes::next_probe(std::uint64_t now)
         if (row.progress.running)
             return std::nullopt;
     for (auto &[id, row] : rows_)
-        if (!row.checks.empty())
+        if (!row.checks.empty() && !row.resting)
         {
             Probe probe{id, row.checks.front(), true};
             row.checks.erase(row.checks.begin());
@@ -391,7 +414,7 @@ std::optional<HostRoutes::Probe> HostRoutes::next_probe(std::uint64_t now)
             return probe;
         }
     for (auto &[id, row] : rows_)
-        for (std::size_t i = 0; i < row.active && i < row.entries.size(); ++i)
+        for (std::size_t i = 0; i < row.active && i < row.entries.size() && !row.resting; ++i)
             if (live(row.entries[i]) && row.entries[i].probe_after <= now)
                 return Probe{id, row.entries[i].host.url, false};
     return std::nullopt;
@@ -405,6 +428,8 @@ bool HostRoutes::has_due_probe(std::uint64_t now) const
             return false;
     for (const auto &[id, row] : rows_)
     {
+        if (row.resting)
+            continue;
         if (!row.checks.empty())
             return true;
         for (std::size_t i = 0; i < row.active && i < row.entries.size(); ++i)
@@ -425,7 +450,7 @@ void HostRoutes::probe_finished(const Probe &probe, ProbeResult result, std::uin
     {
         auto &progress = row->second.progress;
         progress.running = false;
-        if (result == ProbeResult::cancelled)
+        if (result == ProbeResult::cancelled && !row->second.resting)
             row->second.checks.insert(row->second.checks.begin(), probe.url);
         else
             ++progress.done;

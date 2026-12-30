@@ -49,12 +49,20 @@ class SourcesScreen
     {
         return !owns_input() && list_.focus() <= 0;
     }
+    // The focused row of the open source menu, as shown; empty when it is closed. For tests.
+    std::string menu_row() const;
+    bool menu_row_available() const;
+    // A source row's state line, as shown. For tests.
+    std::string row_state(std::int64_t id) const;
 
   private:
     enum class Act : std::uint8_t
     {
         edit,
         addresses,
+        toggle,
+        up,
+        down,
         schedule,
         timing,
         guide,
@@ -69,8 +77,14 @@ class SourcesScreen
     void open_menu(std::int64_t id);
     void close_menu();
     void handle_menu(const InputFrame &input, ui::Feedback &feedback);
+    std::pair<std::string, std::string> menu_label(Act act, const SavedSource &source) const;
+    // Whether a row can be chosen now: Move up at the top cannot, nor Turn off for the source in
+    // use. Its row stays, so the focus never jumps.
+    bool available(Act act, std::int64_t id) const;
     void run(Act act, std::int64_t id, ui::Feedback &feedback);
     void remove(std::int64_t id, ui::Feedback &feedback);
+    // Move up or down: the list and the menu stay on the source and the action.
+    void move(Act act, std::int64_t id, ui::Feedback &feedback);
 
     // The address sheet: one row per address, then Add, the provider's suggestion, Check.
     enum class HostAct : std::uint8_t
@@ -91,7 +105,7 @@ class SourcesScreen
     void handle_host_menu(const InputFrame &input, ui::Feedback &feedback);
     void run_host(HostAct act, ui::Feedback &feedback);
     void draw_addresses(ui::Canvas &canvas) const;
-    // What the sources list says about each account's addresses, to notice a change.
+    // What the sources list says about each source's health and addresses, to notice a change.
     std::string host_signature() const;
 
     Shared &shared_;

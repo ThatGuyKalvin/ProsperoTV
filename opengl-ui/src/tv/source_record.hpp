@@ -59,4 +59,33 @@ struct SavedSource
     std::vector<SourceHost> hosts{};
     std::uint64_t fingerprint = 0;
 };
+
+// Persisted in source_prefs.outcome: how the last refresh ended.
+enum class SourceOutcome : int
+{
+    none, // not refreshed since the source was set up
+    ok,
+    failed,  // the list could not be fetched or read
+    sign_in, // the account was refused or is inactive
+    offline,
+};
+
+// A source's place in the list, on or off, and its last refresh.
+struct SourcePrefs
+{
+    std::int64_t source = 0;
+    std::int64_t position = 0;
+    bool enabled = true;
+    SourceOutcome outcome = SourceOutcome::none;
+    std::int64_t outcome_unix = 0; // when it ended; 0: never
+    std::int64_t ok_unix = 0;      // the last refresh that worked; 0: none
+};
+
+// The copy a channel's copy group plays, by (copy key, country).
+struct CopyChoice
+{
+    std::int64_t source = 0;
+    std::string item;
+    std::int64_t chosen = 0; // when, unix
+};
 } // namespace ptv
