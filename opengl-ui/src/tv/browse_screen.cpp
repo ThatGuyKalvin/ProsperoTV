@@ -196,11 +196,11 @@ int BrowseScreen::current_letter() const
     return grid_.count() > 0 ? shared_.model.letter_at(static_cast<unsigned>(grid_.focus())) : 0;
 }
 
-std::vector<std::string> BrowseScreen::image_urls() const
+std::vector<ArtWant> BrowseScreen::image_urls() const
 {
-    std::vector<std::string> urls;
+    std::vector<ArtWant> urls;
     if (const auto channel = focused())
-        urls.emplace_back(channel->tvg_logo);
+        urls.emplace_back(std::string(channel->tvg_logo));
     // Two rows in view, plus the rows entering/leaving during a scroll.
     const int first = std::max(0, grid_.focus() / kColumns * kColumns - kColumns);
     const int end = std::min(grid_.count(), first + kColumns * 5);
@@ -211,7 +211,7 @@ std::vector<std::string> BrowseScreen::image_urls() const
             continue;
         const auto channel = shared_.model.channel(shared_.model.visible(static_cast<unsigned>(i)));
         if (!channel.tvg_logo.empty())
-            urls.emplace_back(channel.tvg_logo);
+            urls.emplace_back(std::string(channel.tvg_logo));
     }
     return urls;
 }

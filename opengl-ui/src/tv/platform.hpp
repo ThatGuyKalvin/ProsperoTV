@@ -55,10 +55,32 @@ iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacit
 iptv::http::FetchResult fetch_list(const char *url, const iptv::http::ListSink &sink,
                                    std::size_t max_bytes, const iptv::http::RequestControl *control,
                                    const iptv::http::RequestHeaders *headers = nullptr);
-// Artwork has an independent connection and cancellation lifetime, so a slow
-// logo cannot interrupt a source refresh or programme guide download.
-bool fetch_image(const char *url, std::vector<std::uint8_t> *bytes,
-                 const iptv::http::RequestControl *control);
+// Artwork has connections of its own (art_fetch.hpp pools them), so a slow logo cannot
+// interrupt a source refresh or programme guide download. One connection is one curl handle on
+// the console, reset before each transfer; it keeps its connection cache, so a host is reused.
+struct ArtConnection;
+ArtConnection *art_connection_open();
+void art_connection_close(ArtConnection *connection);
+struct ArtTransfer
+{
+    enum class End : std::uint8_t
+    {
+        done,           // an answer came; see http_status
+        stopped,        // the sink wanted no more
+        cancelled,      // the control said so
+        connect_failed, // name lookup or connect
+        timed_out,
+        failed, // reset, or any other transport error
+    };
+    End end = End::failed;
+    int http_status = 0;
+    bool sized = true; // the answer gave a Content-Length
+};
+// Hands the body to `sink` piece by piece; the sink returns false to stop.
+using ArtSink = bool (*)(void *context, const std::uint8_t *data, std::size_t size);
+ArtTransfer art_transfer(ArtConnection *connection, const char *url, unsigned connect_timeout_ms,
+                         unsigned timeout_ms, ArtSink sink, void *sink_context,
+                         const iptv::http::RequestControl *control);
 
 // ---- updates ----
 // Once per launch the machine asks prosperostore.net whether a newer ProsperoTV is

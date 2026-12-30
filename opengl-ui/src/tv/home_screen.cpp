@@ -106,14 +106,15 @@ void HomeScreen::handle(const InputFrame &input, ui::Feedback &feedback)
             shared_.toasts.push(ui::StatusKind::warning, tr("Channel unavailable or locked"));
     }
 }
-std::vector<std::string> HomeScreen::image_urls() const
+std::vector<ArtWant> HomeScreen::image_urls() const
 {
-    std::vector<std::string> result;
+    std::vector<ArtWant> result;
     for (unsigned column = 0; column < rows_.size(); ++column)
         for (int row = top_[column]; row < int(rows_[column].size()) && row < top_[column] + 5;
              ++row)
             if (!rows_[column][row].logo.empty())
-                result.push_back(rows_[column][row].logo);
+                result.emplace_back(rows_[column][row].logo,
+                                    rows_[column][row].on_demand ? ArtRole::poster : ArtRole::logo);
     return result;
 }
 void HomeScreen::draw(ui::Canvas &canvas) const

@@ -18,7 +18,7 @@ class HomeScreen
         return focus_[static_cast<std::size_t>(column_)] == 0;
     }
     void draw(ui::Canvas &) const;
-    std::vector<std::string> image_urls() const;
+    std::vector<ArtWant> image_urls() const;
 
   private:
     // The column and each column's item, in the session's FocusMemory.
