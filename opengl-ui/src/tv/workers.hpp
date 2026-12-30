@@ -311,6 +311,8 @@ class View
     unsigned running(JobClass job_class) const;  // not let go
     unsigned stopping(JobClass job_class) const; // let go, not ended
     unsigned stopping() const;
+    // Started jobs, let go or not, with a file that starts so.
+    unsigned touching(std::string_view prefix) const;
     bool freeing() const;
 
   private:
@@ -359,14 +361,15 @@ class Scheduler
     void admit_now(std::shared_ptr<Job> job); // by value: the owner's slot may move meanwhile
     // network_cancel() again for each job let go and still on the network.
     void resend_cancels();
-    // OnClose for each running job; nothing is admitted until open(). Returns at once.
+    // OnClose for each running job; until open() only OnClose::finish classes are admitted.
+    // Returns at once.
     void close();
     void open();
     bool closed() const
     {
         return closed_;
     }
-    void hold_admission(bool on);
+    void hold_admission(bool on); // all but remove_files
     // Freed on the free worker, which starts itself; any thread.
     void dispose(std::shared_ptr<const void> item);
     bool freeing() const;
@@ -378,6 +381,8 @@ class Scheduler
     unsigned alive() const;
     // Job threads of the classes with `flag`, until each has let go of its job (~Job included).
     unsigned alive_with(bool ClassInfo::*flag) const;
+    // The live threads by name, for the log: "ptv-vod x2, ptv-free".
+    std::string alive_names() const;
     struct Stats
     {
         unsigned queued, running, stopping, saving, alive;
@@ -394,6 +399,7 @@ class Scheduler
     void launch(std::shared_ptr<Job> job);
     void admit_one(std::shared_ptr<Job> job);
     void unqueue(const Job &job);
+    bool admits(const Job &job) const;
     // Copies the UI thread holds for a moment. A copy left the last owner, because the job's
     // thread let go of it meanwhile, is freed on the free worker: ~Job never runs on the UI thread.
     struct Started
@@ -417,7 +423,7 @@ class Scheduler
     std::vector<std::shared_ptr<Job>> queue_;
     std::vector<std::weak_ptr<Job>> active_; // weak: ~Job runs on its thread, not here
     std::uint64_t sequence_ = 0;
-    bool closed_ = false, held_ = false;
+    bool closed_ = false, held_ = false, shut_ = false;
 };
 } // namespace ptv::jobs
 

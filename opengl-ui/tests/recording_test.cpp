@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <sys/resource.h>
@@ -41,7 +42,7 @@ class RecordingTest : public ::testing::Test
         for (unsigned i = 0; i < 600 && !r.done(); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         ASSERT_TRUE(r.done());
-        r.join();
+        r.finish();
     }
 };
 TEST_F(RecordingTest, WritesBytesAndFinalizesOnlyAfterSuccessfulFlush)
@@ -78,6 +79,34 @@ TEST_F(RecordingTest, CancelAndUnplugDoNotClaimSuccess)
     wait(recorder);
     EXPECT_FALSE(recorder.succeeded());
     EXPECT_NE(recorder.result().find("disconnected"), std::string::npos);
+}
+TEST_F(RecordingTest, CancelDoesNotWait)
+{
+    ptv::Recorder recorder;
+    ptv::RecordingInput input;
+    input.url = "https://test.invalid/live.ts";
+    const auto held = host::hold({"iptv-record", "start"});
+    ASSERT_TRUE(recorder.start(input, dir + "/usb0", 1100, 1000, 5));
+    for (unsigned i = 0; i < 600 && !host::held(held); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(host::held(held));
+    std::atomic<bool> returned{false};
+    std::thread watchdog(
+        [&]
+        {
+            for (unsigned i = 0; i < 200 && !returned.load(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            host::release(held); // a cancel that waits is let go, so the test fails, not hangs
+        });
+    recorder.cancel();
+    EXPECT_TRUE(host::held(held)); // returned with the job still held
+    returned.store(true);
+    watchdog.join();
+    EXPECT_TRUE(recorder.active());
+    wait(recorder);
+    EXPECT_FALSE(recorder.active());
+    EXPECT_FALSE(recorder.succeeded());
+    EXPECT_FALSE(fs::exists(dir + "/usb0/ProsperoTV-1000-5.ts"));
 }
 TEST_F(RecordingTest, FileWriteFailureKeepsPartialAndReportsFailure)
 {

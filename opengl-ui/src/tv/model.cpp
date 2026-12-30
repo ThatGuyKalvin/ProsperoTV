@@ -163,9 +163,13 @@ Model::Model(std::string data_dir, std::string cache_dir)
 Model::~Model()
 {
     const jobs::AllowBlocking teardown("~Model");
+    source_check_.stop();
+    recorder_.cancel();
     release_workers();
-    wait_for_workers();
     jobs_.shutdown();
+    // Every job has ended. What this puts away goes to the free worker, which ~Scheduler waits
+    // for.
+    (void)settle_closing();
 }
 
 void Model::shutdown()
@@ -325,6 +329,8 @@ bool Model::open()
     const bool first = !opened_once_;
     opened_once_ = true;
 
+    (void)settle_closing(); // what the last close() cut and has ended since, before the reads
+    jobs_.open();
     account_form_ = {};
     account_step_ = AccountStep::none;
     account_prompt_pending_ = false;
@@ -415,35 +421,34 @@ bool Model::open()
 
 void Model::close()
 {
-    const jobs::KnownStall known("Model::close");
     cancel_source_check();
     (void)viewing_tick(false);
     clear_pin();
-    const auto started = platform::monotonic_us();
-    std::vector<VodKind> unfinished;
+    // Counted once however often it closes before it settles: the lists are stopped by then.
+    const auto unfinished = [&](VodKind kind)
+    {
+        if (std::find(closing_unfinished_.begin(), closing_unfinished_.end(), kind) ==
+            closing_unfinished_.end())
+            closing_unfinished_.push_back(kind);
+    };
     if (vod_refetching_ >= 0)
-        unfinished.push_back(static_cast<VodKind>(vod_refetching_));
+        unfinished(static_cast<VodKind>(vod_refetching_));
     for (const auto *library : {&vod_, &search_movies_, &search_shows_})
         if ((library->downloading() || library->list_requested()) &&
-            library->kind() != VodKind::episodes &&
-            std::find(unfinished.begin(), unfinished.end(), library->kind()) == unfinished.end())
-            unfinished.push_back(library->kind());
-    saved_closing_ = {};
-    auto refresh = stop_refresh();
+            library->kind() != VodKind::episodes)
+            unfinished(library->kind());
+    if (!closing_)
+        saved_closing_ = {};
+    closing_ = true;
+    if (auto refresh = stop_refresh())
+        closing_refreshes_.push_back(std::move(refresh));
     release_workers();
-    wait_for_workers();
-    // Never taken in from memory: a save that completed is read at the next open.
-    if (refresh && refresh->ended() && refresh->saved)
-        saved_after_close_ = refresh->cache_path;
-    put_away(std::move(refresh));
-    requeue_interrupted(std::move(unfinished));
+    jobs_.close(); // every save ends early and keeps the old file; nothing waits for it here
     if (keyboard_ready_)
     {
         iptv_ime_shutdown();
         keyboard_ready_ = false;
     }
-    diag::log("[stall] workers joined for closing in %u ms",
-              static_cast<unsigned>((platform::monotonic_us() - started) / 1000u));
     if (health_[static_cast<unsigned>(active_source_)] == SourceHealth::refreshing)
         health_[static_cast<unsigned>(active_source_)] =
             catalog_loaded_ ? SourceHealth::cached : SourceHealth::saved;
@@ -451,19 +456,130 @@ void Model::close()
     account_step_ = AccountStep::none;
     account_prompt_pending_ = false;
     flush_host_health(true);
+    const auto stats = jobs_.stats();
+    diag::log("[jobs] closing: running=%u stopping=%u", stats.running, stats.stopping);
 }
 
+bool Model::settle()
+{
+    jobs_.poll();
+    return settle_closing();
+}
+// Once what close() cut has ended: a refresh that saved is read at the next open, and the lists
+// it ended are queued again, once.
+bool Model::settle_closing()
+{
+    if (!closing_)
+        return true;
+    bool clear = reap_workers();
+    for (const auto &refresh : closing_refreshes_)
+        clear &= refresh->ended();
+    if (!clear)
+        return false;
+    for (auto &refresh : std::exchange(closing_refreshes_, {}))
+    {
+        // Never taken in from memory: a save that completed is read from its file.
+        if (refresh->saved)
+            saved_after_close_ = refresh->cache_path;
+        put_away(std::move(refresh));
+    }
+    take_saved_lists();
+    requeue_interrupted(std::exchange(closing_unfinished_, {}));
+    closing_ = false;
+    // Open already: the list in memory stands until the next open() reads the newer file, never
+    // in the middle of browsing.
+    return true;
+}
+
+bool Model::settle_for_player(unsigned budget_ms)
+{
+    // No menu frame exists now: the display is closed, or the menu was not opened.
+    const jobs::AllowBlocking starting("player start");
+    const auto started = platform::monotonic_us();
+    const auto heap_before = platform::heap_live_bytes();
+    bool ready = false;
+    // Counted too: a clock a test holds still must not keep the player waiting for ever.
+    for (unsigned slept_ms = 0;; slept_ms += 10)
+    {
+        (void)settle();
+        const auto live = platform::heap_live_bytes();
+        const auto capacity = platform::heap_capacity_bytes();
+        const bool room = capacity > live && capacity - live >= kPlayerNeed;
+        const bool big = jobs_.alive_with(&jobs::ClassInfo::big_results) != 0 || jobs_.freeing();
+        if (jobs_.alive_with(&jobs::ClassInfo::decoder) == 0 && (!big || room))
+        {
+            ready = true;
+            break;
+        }
+        if (slept_ms >= budget_ms ||
+            platform::monotonic_us() - started >= std::uint64_t{budget_ms} * 1000u)
+            break;
+        platform::sleep_ms(10);
+    }
+    diag::log("%s[jobs] player start: waited %u ms, heap %zu->%zu MB, alive %u (%s)",
+              ready ? "" : "[stall] ",
+              static_cast<unsigned>((platform::monotonic_us() - started) / 1000u),
+              heap_before >> 20, platform::heap_live_bytes() >> 20, jobs_.alive(),
+              jobs_.alive_names().c_str());
+    return ready;
+}
+
+void Model::begin_storage()
+{
+    storage_cut_ = recorder_.active() ? recording_job_ : 0;
+    recorder_.cancel();
+    close();
+    jobs_.hold_admission(true);
+    jobs_.interrupt(); // queued ones too
+    storage_wait_ = true;
+    storage_logged_us_ = platform::monotonic_us();
+}
+bool Model::poll_storage()
+{
+    (void)settle();
+    if (jobs_.alive() == 0 && !removing_files()) // a removal still queued counts
+        return true;
+    if (const auto now = platform::monotonic_us(); now - storage_logged_us_ >= 5000000u)
+    {
+        storage_logged_us_ = now;
+        diag::log("[jobs] storage waits for %s", jobs_.alive_names().c_str());
+    }
+    return false;
+}
+void Model::cancel_storage()
+{
+    // The recording stopped for it records on, into a new file.
+    if (const auto cut = std::exchange(storage_cut_, 0); cut != 0)
+    {
+        if (cut == recording_job_)
+            restart_recording_ = cut;
+        else if (programme_on(cut))
+            (void)programme_jobs_.restart(cut);
+        next_job_check_ = 0;
+    }
+    storage_wait_ = false;
+    jobs_.hold_admission(false);
+    (void)open();
+}
+
+// After begin_storage() and poll_storage(): nothing is alive.
 bool Model::close_for_storage()
 {
-    const jobs::KnownStall known("Model::close_for_storage");
-    recorder_.cancel();
-    recorder_.join();
+    if (!storage_wait_ || jobs_.alive() != 0)
+    {
+        diag::log("[stall] [jobs] storage refused: %s, alive %u (%s)",
+                  storage_wait_ ? "still running" : "not begun", jobs_.alive(),
+                  jobs_.alive_names().c_str());
+        return false;
+    }
+    storage_cut_ = 0;
     if (recording_job_ != 0)
     {
+        recorder_.finish();
         programme_jobs_.finish(recording_job_, recorder_.succeeded() ? 2 : 3, recorder_.result());
         recording_job_ = 0;
     }
-    close();
+    storage_wait_ = false;
     const bool programmes_closed = programme_jobs_.close();
     const bool library_closed = library_.close();
     return programmes_closed && library_closed;
@@ -480,8 +596,13 @@ void Model::poll()
     poll_pin();
     continue_account_form();
     consume_refresh();
+    (void)settle_closing();
     poll_probe();
     flush_host_health(false);
+    for (auto &removal : removals_)
+        if (removal->ended())
+            jobs_.dispose(std::exchange(removal, {}));
+    std::erase(removals_, nullptr);
     (void)reap_workers();
     // A running guide is let go by Model::cancel_running; this drops a queued one and takes in
     // one that ended.
@@ -610,17 +731,6 @@ void Model::interrupt_files(const std::string &prefix)
 {
     jobs_.interrupt(prefix); // the libraries', the guide's and the channel list's, queued or not
 }
-void Model::wait_for_workers()
-{
-    interrupt_files();
-    while (!reap_workers())
-    {
-        jobs_.resend_cancels(); // jobs_.poll() does it in a frame; nothing polls here
-        platform::sleep_ms(5);
-    }
-    take_saved_lists();
-}
-
 // Playback needs the memory and the disk, so it ends a download and a save early. The list
 // is fetched again afterwards by itself, twice at most in a row: for a viewer who goes on to
 // the next video each time it then waits until it is opened, which finds it due.
@@ -2164,6 +2274,7 @@ void Model::consume_refresh()
     if (success)
     {
         catalog_ = std::move(job.catalog);
+        saved_after_close_.clear(); // newer than a list saved as the menu closed
         index_ = std::move(job.index);
         catalog_loaded_ = true;
         playlist_cache_needs_refresh_ = false;

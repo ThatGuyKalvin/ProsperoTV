@@ -1649,6 +1649,36 @@ TEST_F(AppTest, UsbRestoreRequiresConfirmationAndCanChooseAnotherDrive)
     EXPECT_EQ(app_->tab(), 5);
     EXPECT_EQ(app_->take_storage_request().action, ptv::StorageAction::none);
     EXPECT_FALSE(frame_.overlay.empty());
+    press(Action::back); // the job itself runs: Back does nothing
+    EXPECT_TRUE(app_->storage_busy());
+    EXPECT_FALSE(app_->take_storage_cancelled());
+}
+
+// S2: while the Model's jobs end before it, Back gives the backup or restore up.
+TEST_F(AppTest, BackGivesUpAStorageThatWaitsForTheJobs)
+{
+    fs::create_directory(dir_ + "/usb0");
+    app_->set_usb_root(dir_);
+    for (int i = 0; i < 4; ++i)
+        press(Action::page_next);
+    settings_row("Back up to USB");
+    press(Action::confirm);
+    ASSERT_TRUE(app_->storage_open());
+    move(Direction::right);
+    press(Action::confirm);
+    ASSERT_EQ(app_->take_storage_request().action, ptv::StorageAction::backup);
+    ASSERT_TRUE(app_->storage_busy());
+    app_->set_storage_waiting(true);
+    press(Action::page_prev);
+    EXPECT_TRUE(app_->storage_busy());
+    EXPECT_FALSE(app_->take_storage_cancelled());
+    press(Action::back);
+    EXPECT_FALSE(app_->storage_busy());
+    EXPECT_TRUE(app_->take_storage_cancelled());
+    EXPECT_FALSE(app_->take_storage_cancelled()); // once
+    // The settings are the viewer's again.
+    press(Action::page_prev);
+    EXPECT_EQ(app_->tab(), 4);
 }
 
 TEST_F(AppTest, SharingCanBeCancelledAndKeyboardStepsAreSequential)
@@ -2838,6 +2868,62 @@ TEST_F(AppTest, PreviewsMultiviewAndSourceChecksWaitForAnAddressCheckLetGo)
         host::release_workers();
         EXPECT_TRUE(until([] { return host::preview_starts() != 0; }));
         EXPECT_FALSE(model_->releasing());
+        app_->stop_preview();
+        app_.reset();
+        model_->close();
+        host::set_preview(false);
+    }
+}
+
+// P-S1: a source check let go holds a decoder and a connection until it has ended.
+TEST_F(AppTest, PreviewsAndMultiviewWaitForASourceCheckLetGo)
+{
+    for (const char *what : {"preview", "multiview"})
+    {
+        SCOPED_TRACE(what);
+        const bool preview = std::string_view(what) == "preview";
+        app_.reset();
+        model_->close();
+        host::set_preview(true);
+        host::set_preview_probe(static_cast<int>(ptv::ProbeOutcome::unknown), 0, 1000);
+        model_ = std::make_unique<ptv::Model>(dir_);
+        ASSERT_TRUE(model_->open());
+        model_->view.tab = preview ? 4 : 1;
+        ptv::Settings settings;
+        settings.live_preview = preview;
+        app_ = std::make_unique<ptv::App>(*model_, font_set().fonts, 7u, settings, "test");
+        app_->configure_preview([](unsigned old, const ptv::ImagePixels &)
+                                { return old ? old : 91u; }, [](unsigned) {});
+        const auto until = [&](const auto &done)
+        {
+            for (int i = 0; i < 1000 && !done(); ++i)
+            {
+                idle(1);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return done();
+        };
+        host::hold_worker("ptv-check", host::HoldAt::start);
+        model_->toggle_source_check();
+        ASSERT_TRUE(model_->checking_source());
+        ASSERT_TRUE(until(host::worker_held));
+        const auto before = host::preview_starts();
+        if (preview)
+            for (int i = 0; i < 3; ++i)
+                press(Action::page_prev);
+        else
+            press(Action::l3);
+        for (int i = 0; i < 100; ++i)
+        {
+            idle(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_FALSE(model_->checking_source()); // let go, still alive
+        EXPECT_TRUE(model_->source_check_alive());
+        EXPECT_EQ(host::preview_starts(), before);
+        host::release_workers();
+        EXPECT_TRUE(until([&] { return host::preview_starts() != before; }));
+        EXPECT_FALSE(model_->source_check_alive());
         app_->stop_preview();
         app_.reset();
         model_->close();

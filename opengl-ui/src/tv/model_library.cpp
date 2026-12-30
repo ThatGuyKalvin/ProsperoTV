@@ -866,7 +866,7 @@ void Model::on_portal_mac(const char *text, void *self)
 }
 
 // All that was saved for one added source: its channel list, and every file named after that one.
-void Model::remove_cache_files(const SourcePaths &paths) const
+void Model::remove_cache_files(const SourcePaths &paths)
 {
     const auto &cache = paths.catalog;
     std::vector<std::string> files;
@@ -889,6 +889,26 @@ void Model::remove_cache_files(const SourcePaths &paths) const
         (void)std::remove(file.c_str());
 }
 
+struct Model::RemoveFilesJob final : jobs::Job
+{
+    RemoveFilesJob(CacheGate *gate, SourcePaths paths)
+        : Job(jobs::JobClass::remove_files), gate(gate), paths(std::move(paths))
+    {
+    }
+    CacheGate *gate;
+    SourcePaths paths;
+    void run() override
+    {
+        gate->wait_until_free(paths.catalog);
+        remove_cache_files(paths);
+    }
+};
+bool Model::removing_files() const
+{
+    return std::any_of(removals_.begin(), removals_.end(),
+                       [](const auto &job) { return !job->ended(); });
+}
+
 bool Model::remove_source(std::int64_t id)
 {
     if (!require_parent())
@@ -901,8 +921,8 @@ bool Model::remove_source(std::int64_t id)
     const auto *source = saved_source(id);
     if (source == nullptr || id <= 1 || source->kind == 0 || source->url.empty())
         return false;
-    // Waits for the files alone: a download let go before its save never touches them, and a
-    // save past stopping is ended, or it would bring them back.
+    // A download let go before its save never touches the files, and a save past stopping is
+    // ended, or it would bring them back. They are deleted once free, off the UI thread.
     if (id == selected_source_id_)
     {
         drop_queued_refresh();
@@ -912,12 +932,7 @@ bool Model::remove_source(std::int64_t id)
         stop_discovery();
     const auto paths = SourcePaths::of(cache_dir_, id, static_cast<iptv::SourceKind>(source->kind));
     const auto &files = paths.catalog;
-    {
-        const diag::Section timed("frame: wait for a removed source's files");
-        const jobs::KnownStall known("remove_source files");
-        interrupt_files(files);
-        cache_gate_.wait_until_free(files);
-    }
+    interrupt_files(files);
     if (id >= 2 && id <= 4)
     {
         auto empty = original_source(id);
@@ -934,7 +949,14 @@ bool Model::remove_source(std::int64_t id)
     {
         if (!library_.remove_source(id))
             return false;
-        remove_cache_files(paths); // an original slot's stay, as the slot does
+        // An original slot's stay, as the slot does. Admitted once no alive job has a file of
+        // the source. Files left by a crash before this ends stay; a restore brings back the
+        // id sequence, so a row given the same id again could find them.
+        // TODO(L4): cancel_class(any, id) here once several sources run jobs at once.
+        auto removal = std::make_shared<RemoveFilesJob>(&cache_gate_, paths);
+        jobs_.submit(removal, {paths.catalog});
+        jobs_.admit_now(removal);
+        removals_.push_back(std::move(removal));
         std::erase_if(interrupted_saves_,
                       [&](const auto &list) { return list.first.starts_with(files); });
     }

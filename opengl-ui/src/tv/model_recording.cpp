@@ -94,6 +94,14 @@ void Model::toggle_recording(std::string_view channel)
     schedule_programme(static_cast<unsigned>(index),
                        {now, now + 2 * 3600, std::string(catalog_[index].name), {}, {}}, true);
 }
+bool Model::programme_on(std::int64_t id) const
+{
+    const auto now = static_cast<std::int64_t>(platform::unix_time());
+    for (const auto &job : programme_jobs_.list())
+        if (job.id == id)
+            return job.end > now;
+    return false;
+}
 void Model::poll_programme_jobs()
 {
     const auto now = platform::unix_time();
@@ -112,12 +120,20 @@ void Model::poll_programme_jobs()
         if (recorder_.active())
             recorder_.cancel();
     }
-    if (recorder_.active() && recorder_.done())
+    if (restart_recording_ != 0 && recorder_.done() && recording_job_ == restart_recording_)
     {
+        // Stopped for a backup or restore that was given up: it records on, below. One whose
+        // programme has ended keeps what it recorded.
+        restart_recording_ = 0;
+        if (programme_on(recording_job_))
         {
-            const jobs::KnownStall known("recorder join");
-            recorder_.join();
+            recorder_.finish();
+            (void)programme_jobs_.restart(std::exchange(recording_job_, 0));
         }
+    }
+    if (recorder_.done())
+    {
+        recorder_.finish();
         const auto message = recorder_.result();
         const bool ok = recorder_.succeeded();
         programme_jobs_.finish(recording_job_, ok ? 2 : 3, message);
