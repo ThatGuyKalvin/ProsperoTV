@@ -9,6 +9,7 @@
 #include <sqlite3.h>
 #include <sys/stat.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <cstdio>
@@ -23,7 +24,7 @@ namespace ptv
 using namespace store;
 namespace
 {
-constexpr int kLayout = 1;                   // user_version
+constexpr int kLayout = 2;                   // user_version
 constexpr sqlite3_int64 kMagic = 0x50545653; // application_id, "PTVS"
 constexpr std::int64_t kTickSeconds = 2;     // no drive's file times are coarser
 constexpr int kWriterWaitsMs = 2000;
@@ -54,10 +55,15 @@ constexpr const char *kPragmas = "PRAGMA cache_size=-4096;"
                                  "PRAGMA journal_mode=DELETE;"
                                  "PRAGMA synchronous=NORMAL;";
 // A row's `words` is NULL when its fold shows them all, each at the start of a word.
+// The part of a file that every build reads in every other's, so it never changes: application_id,
+// the layout in user_version, and this table. A row is a whole list in the file (0 live, 1 movies,
+// 2 series). Of two files the higher turn has the later list; no clock is asked.
+constexpr const char *kKept = "CREATE TABLE kept(list INTEGER PRIMARY KEY,turn INTEGER)";
 constexpr const char *kSchema =
     "CREATE TABLE meta(key TEXT PRIMARY KEY,value) WITHOUT ROWID;"
     "CREATE TABLE list(name TEXT PRIMARY KEY,gen INTEGER,saved INTEGER,source_fp INTEGER,"
-    "state INTEGER,rows INTEGER,legacy_saved INTEGER,keys INTEGER) WITHOUT ROWID;"
+    "state INTEGER,rows INTEGER,origin INTEGER,keys INTEGER,behind INTEGER,known BLOB,extra BLOB) "
+    "WITHOUT ROWID;"
     "CREATE TABLE channel(gen INTEGER,pos INTEGER,id TEXT,name TEXT,fold TEXT,"
     "country TEXT,copy_key INTEGER,quality INTEGER,weak INTEGER,lone INTEGER,cat INTEGER,number "
     "INTEGER,logo "
@@ -108,6 +114,10 @@ enum Sql : unsigned
     s_journal,
     s_list,
     s_any_ready,
+    s_kept,
+    s_keep,
+    s_unkeep,
+    s_set_origin,
     s_add_list,
     s_flip,
     s_channels,
@@ -115,6 +125,7 @@ enum Sql : unsigned
     s_channel_at,
     s_channel_key,
     s_alts,
+    s_alts_of,
     s_titles,
     s_titles_by,
     s_title_at,
@@ -175,15 +186,21 @@ constexpr const char *kSql[] = {
     "INSERT OR REPLACE INTO meta VALUES(?1,?2)",
     "UPDATE meta SET value=1 WHERE key='clean'",
     "PRAGMA journal_mode=DELETE",
-    "SELECT gen,saved,source_fp,state,rows,legacy_saved,keys FROM list WHERE name=?1",
-    "SELECT 1 FROM list WHERE state=1 LIMIT 1",
-    "INSERT OR IGNORE INTO list VALUES(?1,0,0,?2,0,0,0,0)",
-    "INSERT OR REPLACE INTO list VALUES(?1,?2,?3,?4,1,?5,?6,?7)",
+    "SELECT gen,saved,source_fp,state,rows,origin,keys,behind,known,extra FROM list WHERE name=?1",
+    "SELECT 1 FROM kept WHERE list>=0 LIMIT 1",
+    "SELECT list,turn FROM kept WHERE list>=-3", // doubt_row() of each kind too
+    "INSERT OR REPLACE INTO kept VALUES(?1,?2)",
+    "DELETE FROM kept WHERE list=?1",
+    "UPDATE list SET origin=?4 WHERE name=?1 AND gen=?2 AND source_fp=?3 AND state=1 "
+    "AND origin<>3", // Origin::rejected: its rows may be gone
+    "INSERT OR IGNORE INTO list VALUES(?1,0,0,?2,0,0,0,0,0,NULL,NULL)",
+    "INSERT OR REPLACE INTO list VALUES(?1,?2,?3,?4,1,?5,?6,?7,?8,?9,?10)",
     PTV_CHANNEL "channel t WHERE gen=?1 AND pos>=?2 ORDER BY pos LIMIT ?3",
     PTV_CHANNEL PTV_BY("channel", "pos"),
     PTV_CHANNEL PTV_RANKED,
     "SELECT t.fold,t.id FROM " PTV_RANKED,
     "SELECT url,grp FROM alt WHERE gen=?1 AND pos=?2 ORDER BY slot",
+    "SELECT pos,url,grp FROM alt WHERE gen=?1 AND pos>=?2 AND pos<=?3 ORDER BY pos,slot",
     PTV_TITLE "title t WHERE gen=?1 AND rank>=?2 ORDER BY rank LIMIT ?3",
     PTV_TITLE PTV_BY("title", "rank"),
     PTV_TITLE "title t WHERE gen=?1 AND rank=?2",
@@ -266,13 +283,52 @@ std::string scratch_of(const std::string &path)
 {
     return path + ".sort";
 }
-bool set_aside(const std::string &path)
+std::string bad_of(const std::string &path) // damaged
 {
-    const auto bad = path + ".bad";
+    return path + ".bad";
+}
+// Set aside since the last list was saved here.
+std::string unreadable_of(const std::string &path)
+{
+    return path + ".unreadable";
+}
+// Those before it: they only keep the bad parts of the drive taken.
+constexpr int kMostUnreadable = 3;
+std::string taken_of(const std::string &path, int number)
+{
+    return unreadable_of(path) + std::to_string(number + 1);
+}
+// Files of other layouts, for as many builds that take turns.
+constexpr int kAsides = 3;
+std::string aside_of(const std::string &path, int number)
+{
+    return path + ".old" + (number == 0 ? "" : std::to_string(number + 1));
+}
+// To a free name. Its journal goes first, as it means nothing without its file.
+bool move_file(const std::string &from, const std::string &to)
+{
+    if (!delete_file(to))
+        return false;
+    if (exists(journal_of(from)) &&
+        std::rename(journal_of(from).c_str(), journal_of(to).c_str()) != 0)
+        return false;
+    return std::rename(from.c_str(), to.c_str()) == 0;
+}
+bool set_aside(const std::string &path, const std::string &bad)
+{
     if (!delete_file(bad) || std::rename(path.c_str(), bad.c_str()) != 0)
         return false;
     return !exists(journal_of(path)) ||
            std::rename(journal_of(path).c_str(), journal_of(bad).c_str()) == 0;
+}
+// The last place is used again: a drive with that many bad parts is failing, and to save counts
+// for more.
+bool keep_taken(const std::string &path, const std::string &file)
+{
+    int number = 0;
+    while (number + 1 < kMostUnreadable && exists(taken_of(path, number)))
+        ++number;
+    return set_aside(file, taken_of(path, number));
 }
 
 // Saved rows depend on word_byte, has_word and hash_of: a change to one is a new kLayout.
@@ -335,7 +391,8 @@ struct SourceStore::File
     std::uint64_t source_fp = 0;                        // mutex; whom it was checked for
     std::vector<std::weak_ptr<Connection>> connections; // mutex; the readers'
     std::atomic<bool> checked{false}, replacing{false};
-    std::atomic<bool> wanted{false}; // a read was refused, and none has gone through since
+    std::atomic<bool> wanted{false};   // a read was refused, and none has gone through since
+    std::atomic<KindMask> outdated{0}; // lists here with a later one in another build's file
 
     // The writer, between two transactions. One outgrows its cache and shuts readers out long
     // before it commits, and the next would begin at once: a refused reader, back within 100 ms,
@@ -392,6 +449,7 @@ struct SourceStore::Connection
     sqlite3 *db = nullptr;
     sqlite3_stmt *statements[s_count] = {};
     int error = SQLITE_OK;      // the first since it was cleared
+    int detail = SQLITE_OK;     // the same with SQLite's extended code
     bool tuned = false;         // a reader's cache size is set
     int no_journal = SQLITE_OK; // why a mark that failed left it so: it may not write
     bool drive_failed = false;  // under a rollback or a mark, whatever `error` says: to be doubted
@@ -412,16 +470,23 @@ struct SourceStore::Connection
     }
     int open(const std::string &path, int flags)
     {
-        const int result = sqlite3_open_v2(path.c_str(), &db, flags | SQLITE_OPEN_NOMUTEX, nullptr);
+        int result = sqlite3_open_v2(path.c_str(), &db, flags | SQLITE_OPEN_NOMUTEX, nullptr);
+        if (result == SQLITE_IOERR && db != nullptr)
+            result = sqlite3_extended_errcode(db);
         if (result != SQLITE_OK)
             close();
-        return result;
+        return result == SQLITE_IOERR_NOMEM ? SQLITE_NOMEM : result;
     }
     void note(int result)
     {
         if (error == SQLITE_OK && result != SQLITE_OK && result != SQLITE_ROW &&
             result != SQLITE_DONE)
-            error = result == SQLITE_IOERR_NOMEM ? SQLITE_NOMEM : result;
+        {
+            error = detail = result == SQLITE_IOERR_NOMEM ? SQLITE_NOMEM : result;
+            if (error == SQLITE_IOERR && db != nullptr)
+                if (const int code = sqlite3_extended_errcode(db); (code & 0xff) == SQLITE_IOERR)
+                    detail = code;
+        }
     }
     // Its end is prepared first: that should not fail for lack of memory.
     bool begin(const char *how)
@@ -671,6 +736,12 @@ sqlite3_file *main_file(sqlite3 *db)
         return nullptr;
     return file && file->pMethods ? file : nullptr;
 }
+// The drive could not give what is there: EIO is a "corrupt file system" to SQLite. Not a write, a
+// lock or a delete that failed.
+bool read_failed(int error)
+{
+    return error == SQLITE_IOERR_READ || error == SQLITE_IOERR_CORRUPTFS;
+}
 // The numbers at the start of the file, as they lie there; zeros when it has none.
 struct Header
 {
@@ -678,7 +749,8 @@ struct Header
     {
         auto *file = main_file(db);
         const int result =
-            file ? file->pMethods->xRead(file, bytes, sizeof bytes, 0) : SQLITE_IOERR;
+            file ? file->pMethods->xRead(file, bytes, sizeof bytes, 0) : SQLITE_CANTOPEN;
+        drive_failed = read_failed(result);
         known = result == SQLITE_OK || result == SQLITE_IOERR_SHORT_READ;
         if (result != SQLITE_OK)
             std::fill(std::begin(bytes), std::end(bytes), static_cast<unsigned char>(0));
@@ -708,6 +780,7 @@ struct Header
     }
     unsigned char bytes[100] = {};
     bool known = false; // else it could not be read
+    bool drive_failed = false;
 };
 
 // What tells one state of a file from another without going through it.
@@ -784,6 +857,15 @@ void forget_doubt(const std::string &path)
 {
     const std::lock_guard lock(g_files_mutex);
     g_doubts.erase(path);
+}
+// The highest turn seen in any of a store's files since the app was started; every store it opens
+// may be the last for a while.
+std::map<std::string, std::int64_t> g_turns; // g_files_mutex
+std::int64_t highest_turn(const std::string &path, std::int64_t seen = 0)
+{
+    const std::lock_guard lock(g_files_mutex);
+    auto &highest = g_turns[path];
+    return highest = std::max(highest, seen);
 }
 // A mistake of ours, not the drive's. A damaged file may cause SQLITE_CONSTRAINT too.
 void report(int error)
@@ -940,17 +1022,39 @@ int check_error(std::string_view line)
 {
     if (line == "ok")
         return SQLITE_OK;
-    // Of a page whose number is known to be good, without the code.
-    if (line.find("failed to get page ") != line.npos)
-        return SQLITE_IOERR;
     constexpr std::string_view kCode = "error code=";
     int code = SQLITE_CORRUPT;
     if (const auto at = line.find(kCode); at != line.npos)
         (void)std::from_chars(line.data() + at + kCode.size(), line.data() + line.size(), code);
     if (code == SQLITE_IOERR_NOMEM)
         return SQLITE_NOMEM;
-    code &= 0xff;
-    return code == SQLITE_IOERR || code == SQLITE_NOMEM ? code : SQLITE_CORRUPT;
+    return (code & 0xff) == SQLITE_IOERR || code == SQLITE_NOMEM ? code : SQLITE_CORRUPT;
+}
+// Why quick_check could not get the page it names, which it doesn't say; nullopt when it names
+// none. Read once more: the drive fails again, or the page is there now.
+std::optional<int> unread_page(Connection &db, std::string_view line)
+{
+    constexpr std::string_view kPage = "failed to get page ",
+                               kMapped = "Failed to read ptrmap key=";
+    const bool mapped = line.find(kMapped) != line.npos; // a page's entry in a page of pointers
+    const auto kFailed = mapped ? kMapped : kPage;
+    const auto at = line.find(kFailed);
+    if (at == line.npos)
+        return std::nullopt;
+    std::int64_t page = 0;
+    (void)std::from_chars(line.data() + at + kFailed.size(), line.data() + line.size(), page);
+    const auto size = db.pragma("PRAGMA page_size");
+    auto *file = main_file(db.db);
+    if (page < 1 || size < 1 || file == nullptr)
+        return SQLITE_NOMEM;
+    if (mapped)
+        page = (std::max<std::int64_t>(page, 2) - 2) / (size / 5 + 1) * (size / 5 + 1) + 2;
+    std::string bytes(static_cast<std::size_t>(size), '\0');
+    const int result =
+        file->pMethods->xRead(file, bytes.data(), static_cast<int>(size), (page - 1) * size);
+    if (result == SQLITE_IOERR_NOMEM)
+        return SQLITE_NOMEM;
+    return result == SQLITE_IOERR_SHORT_READ ? SQLITE_CORRUPT : result; // it ends before
 }
 // quick_check, on a file that was not closed or is in doubt. Damage becomes the connection's error.
 // It does not look at how the tables were made: the statements do.
@@ -975,8 +1079,13 @@ void check(Connection &db)
         // A read that failed or damage, it doesn't say which.
         if (!last && line.find("Failed to read ptrmap key=") != line.npos)
             continue;
+        const auto unread = result == SQLITE_ROW ? unread_page(db, line) : std::nullopt;
+        if (unread == SQLITE_OK && !last && db.error == SQLITE_OK)
+            continue;
         if (result == SQLITE_ROW)
-            db.note(check_error(line));
+            db.note(unread == SQLITE_OK && line.find("ptrmap") == line.npos ? SQLITE_NOMEM
+                    : unread.value_or(SQLITE_OK) != SQLITE_OK               ? *unread
+                                                                            : check_error(line));
         break;
     }
     for (const char *sql : kSql)
@@ -987,23 +1096,300 @@ void check(Connection &db)
     }
 }
 
+// ---- files of other layouts ----
+// Turns go up by one. Where one could not be read, at the flip or before, the next is this much
+// higher, which passes any that went up by ones; 2^30 such steps fit below the last. Every later
+// layout must keep both numbers.
+constexpr std::int64_t kUnseenStep = std::int64_t{1} << 32, kLastTurn = std::int64_t{1} << 62;
+// Such a list may be later than one with a higher turn, so its turn is there twice: in the row of
+// -1 - its kind too. It counts for as long as the two are the same.
+constexpr int doubt_row(std::size_t kind)
+{
+    return -1 - static_cast<int>(kind);
+}
+struct Held
+{
+    enum class State : std::uint8_t
+    {
+        absent,
+        cut, // no whole list
+        lists,
+        untold, // another layout's, from before `kept`, or that part of it is damaged
+        damaged,
+        unknown, // no memory for it, the drive failed, or somebody has it
+    };
+    State state = State::absent;
+    bool ours = false; // this layout's
+    int error = SQLITE_OK;
+    std::array<std::int64_t, 3> turns{}; // by Kind; 0: no such list
+    KindMask doubtful = 0;               // those that may be later than their turns say
+    std::int64_t last() const
+    {
+        return *std::ranges::max_element(turns);
+    }
+    // Else its turns may be later than those it shows.
+    bool told() const
+    {
+        return state == State::absent || state == State::cut || state == State::lists;
+    }
+    // Each of its lists has a later one in `other`, for certain; `seen` were saved there with this
+    // file read.
+    bool covered_by(const Held &other, KindMask seen = 0) const
+    {
+        if (state == State::cut)
+            return true;
+        if (state != State::lists || other.state != State::lists)
+            return false;
+        for (std::size_t kind = 0; kind < turns.size(); ++kind)
+            if (turns[kind] != 0 &&
+                (turns[kind] >= other.turns[kind] || (doubtful & ~seen & (1u << kind)) != 0))
+                return false;
+        return true;
+    }
+};
+bool read_kept(Connection &db, Held *held)
+{
+    Query query(db, s_kept);
+    std::array<std::int64_t, 3> doubts{};
+    while (query.row())
+        for (std::size_t kind = 0; kind < doubts.size(); ++kind)
+        {
+            const auto turn = std::clamp<std::int64_t>(query.number(1), 1, kLastTurn);
+            if (query.number(0) == static_cast<std::int64_t>(kind))
+                held->turns[kind] = turn;
+            else if (query.number(0) == doubt_row(kind))
+                doubts[kind] = turn;
+        }
+    for (std::size_t kind = 0; kind < doubts.size(); ++kind)
+        if (doubts[kind] != 0 && doubts[kind] == held->turns[kind])
+            held->doubtful |= 1u << kind;
+    return db.error == SQLITE_OK;
+}
+Held look_at(const std::string &path)
+{
+    Held held;
+    if (!exists(path))
+        return held;
+    held.state = Held::State::unknown;
+    Connection db;
+    held.error = db.open(path, SQLITE_OPEN_READWRITE);
+    if (held.error != SQLITE_OK)
+        return held;
+    sqlite3_busy_timeout(db.db, kMarkWaitsMs);
+    const bool empty = db.pragma("PRAGMA page_count") == 0; // takes back a cut transaction
+    const Header header(db.db);
+    held.ours = header.known && header.ours() && header.layout() == kLayout;
+    if (db.error == SQLITE_OK && !empty)
+        (void)read_kept(db, &held);
+    held.error = db.error == SQLITE_OK ? SQLITE_OK : db.detail;
+    const int error = db.error & 0xff;
+    if (!header.known)
+        held.error = header.drive_failed ? SQLITE_IOERR_READ : std::max(held.error, SQLITE_ERROR);
+    else if (error == SQLITE_OK)
+        held.state = held.last() != 0 ? Held::State::lists : Held::State::cut;
+    else if (is_damage(db.error))
+        held.state = header.ours() && !held.ours               ? Held::State::untold
+                     : !header.ours() && error == SQLITE_ERROR ? Held::State::cut // no store
+                                                               : Held::State::damaged;
+    return held;
+}
+// Once more where it could not be told: one bad read makes no difference then.
+Held held_at(const std::string &path)
+{
+    const auto held = look_at(path);
+    return held.state == Held::State::unknown ? look_at(path) : held;
+}
+bool any_aside(const std::string &path)
+{
+    for (int number = 0; number < kAsides; ++number)
+        if (exists(aside_of(path, number)))
+            return true;
+    return false;
+}
+using Asides = std::array<Held, kAsides>;
+Asides asides_at(const std::string &path)
+{
+    Asides asides;
+    for (int number = 0; number < kAsides; ++number)
+        asides[static_cast<std::size_t>(number)] = held_at(aside_of(path, number));
+    return asides;
+}
+// The one to have in the file's place: one this build reads, else the latest. -1: none.
+int best_of(const Asides &asides)
+{
+    const auto worth = [](const Held &held)
+    {
+        const bool lists = held.state == Held::State::lists;
+        const int rank = lists && held.ours                   ? 4
+                         : lists                              ? 3
+                         : held.state == Held::State::untold  ? 2
+                         : held.state == Held::State::damaged ? 1
+                                                              : 0;
+        return std::pair(rank, held.last());
+    };
+    int best = -1;
+    for (int number = 0; number < kAsides; ++number)
+        if (const auto now = worth(asides[static_cast<std::size_t>(number)]);
+            now.first != 0 && (best < 0 || now > worth(asides[static_cast<std::size_t>(best)])))
+            best = number;
+    return best;
+}
+// What passes: the same file may open the next time.
+bool passes(int error)
+{
+    const int kind = error & 0xff;
+    return error == SQLITE_IOERR_NOMEM || kind == SQLITE_NOMEM || kind == SQLITE_BUSY ||
+           kind == SQLITE_LOCKED || kind == SQLITE_INTERRUPT;
+}
+// A free name for a file of another layout, `main`. What is dropped for it has only lists there are
+// later ones of, if there is such a file. SQLITE_OK, or why there is none.
+int free_aside(const std::string &path, const Held &main, std::string *name)
+{
+    const auto asides = asides_at(path);
+    const auto take = [&](int number)
+    {
+        *name = aside_of(path, number);
+        return delete_file(*name) ? SQLITE_OK : SQLITE_CANTOPEN;
+    };
+    for (int number = 0; number < kAsides; ++number)
+        if (asides[static_cast<std::size_t>(number)].state == Held::State::absent)
+            return take(number);
+    for (int number = 0; number < kAsides; ++number)
+    {
+        const auto &held = asides[static_cast<std::size_t>(number)];
+        if (held.covered_by(main) ||
+            std::ranges::any_of(asides, [&](const Held &other) { return held.covered_by(other); }))
+            return take(number);
+    }
+    for (int number = 0; number < kAsides; ++number)
+        if (const auto &held = asides[static_cast<std::size_t>(number)];
+            held.state == Held::State::unknown && !passes(held.error)) // it stays on the drive
+            return keep_taken(path, aside_of(path, number)) ? take(number) : SQLITE_CANTOPEN;
+    for (const auto &held : asides)
+        if (held.state == Held::State::unknown)
+            return held.error;
+    const auto earliest = std::ranges::min_element(
+        asides, {}, [](const Held &held) { return std::pair(held.doubtful != 0, held.last()); });
+    return take(static_cast<int>(earliest - asides.begin()));
+}
+// Puts files of other layouts right after a cut, a save that failed or a change of builds: with no
+// whole list in the file's place the best one is back in it, and one this build can read comes
+// before one it can't, which goes aside. What can't be told is left alone. SQLITE_OK, or why a file
+// aside can't be read while there is no list of this build's in the place: it may be that one.
+// Under claim().
+int settle_asides(SourceStore::File &file)
+{
+    const auto &path = file.path;
+    file.outdated.store(0);
+    if (!any_aside(path))
+        return SQLITE_OK;
+    auto main = held_at(path);
+    if (main.state == Held::State::damaged || main.state == Held::State::unknown)
+        return SQLITE_OK; // whoever opens it finds out
+    (void)highest_turn(path, main.last());
+    auto asides = asides_at(path);
+    for (const auto &held : asides)
+        (void)highest_turn(path, held.last());
+    if (const int best = best_of(asides); best >= 0)
+    {
+        auto &back = asides[static_cast<std::size_t>(best)];
+        auto *const place_for = std::ranges::find(asides, Held::State::absent, &Held::state);
+        const auto aside = aside_of(path, static_cast<int>(place_for - asides.begin()));
+        const auto from = aside_of(path, best);
+        const bool none = main.state == Held::State::absent || main.state == Held::State::cut;
+        const bool change = !none && !main.ours && back.ours && back.state == Held::State::lists &&
+                            place_for != asides.end();
+        if ((none || change) && replace_file(file,
+                                             [&](const std::string &place) {
+                                                 return (none ? delete_file(place)
+                                                              : move_file(place, aside)) &&
+                                                        move_file(from, place);
+                                             }))
+        {
+            diag::log("source store: a file set aside is back");
+            if (change)
+                *place_for = main;
+            main = std::exchange(back, Held{});
+        }
+    }
+    if (main.ours && main.state == Held::State::lists)
+    {
+        KindMask outdated = 0;
+        for (const auto &held : asides)
+            for (std::size_t kind = 0; kind < held.turns.size(); ++kind)
+                if (main.turns[kind] != 0 && held.turns[kind] > main.turns[kind])
+                    outdated |= 1u << kind;
+        file.outdated.store(outdated);
+        return SQLITE_OK;
+    }
+    for (const auto &held : asides)
+        if (held.state == Held::State::unknown)
+            return held.error;
+    return SQLITE_OK;
+}
+// Deletes those with nothing but earlier lists. Only a writer's, once the file is known to be
+// whole.
+void drop_covered(const SourceStore::File &file)
+{
+    const auto &path = file.path;
+    if (!any_aside(path) || !file.checked.load() || doubted(path))
+        return;
+    const auto main = held_at(path);
+    if (!main.ours || main.state != Held::State::lists)
+        return;
+    const auto asides = asides_at(path);
+    for (int number = 0; number < kAsides; ++number)
+        if (const auto &held = asides[static_cast<std::size_t>(number)];
+            held.state != Held::State::absent && held.covered_by(main))
+            (void)delete_file(aside_of(path, number));
+}
+
+Opened not_opened(int error)
+{
+    if (error == SQLITE_NOMEM || error == SQLITE_IOERR_NOMEM)
+        return Opened::memory;
+    if ((error & 0xff) == SQLITE_BUSY)
+        return Opened::busy;
+    return read_failed(error) ? Opened::unreadable : Opened::failed;
+}
 // The file opened for writing once it is known to be whole and this source's. A writer replaces
-// any other; a reader makes, deletes and renames nothing, and says what it found. Under claim().
+// any other; a reader changes nothing but what settle_asides() does, and says what it found. Under
+// claim().
 Opened open_checked(SourceStore::File &file, std::uint64_t source_fp, Role role, jobs::Job &job,
                     std::shared_ptr<Connection> *opened)
 {
     const bool writer = role == Role::writer;
     if (writer)
         (void)delete_file(scratch_of(file.path)); // a killed save's
+    // A writer waits only for what passes, or a lost file aside would keep it from ever saving.
+    const auto unsettled = [&](int error)
+    { return error != SQLITE_OK && (!writer || passes(error)); };
+    if (const int error = settle_asides(file); unsettled(error))
+        return not_opened(error);
+    // For a new one. A file of another layout goes aside if it may have a list.
     const auto replace = [&](const Header &old)
     {
-        if (!replace_file(file, delete_file))
-            return false;
+        std::string aside;
+        if (!old.known) // it may be anything
+            return old.drive_failed ? Opened::unreadable : Opened::failed;
         if (old.ours() && old.layout() != kLayout)
+        {
+            const auto held = held_at(file.path);
+            if (held.state == Held::State::unknown)
+                return not_opened(held.error);
+            (void)highest_turn(file.path, held.last());
+            if (held.state != Held::State::cut)
+                if (const int error = free_aside(file.path, held, &aside); error != SQLITE_OK)
+                    return not_opened(error);
             diag::log("source store: layout %d replaced by %d", old.layout(), kLayout);
-        return true;
+        }
+        return replace_file(file, [&](const std::string &path)
+                            { return aside.empty() ? delete_file(path) : move_file(path, aside); })
+                   ? Opened::ok
+                   : Opened::failed;
     };
-    for (int attempt = 0; attempt < 2; ++attempt)
+    // A damaged file, one back in its place, a new one.
+    for (int attempt = 0; attempt < 4; ++attempt)
     {
         if (!exists(file.path))
         {
@@ -1014,9 +1400,10 @@ Opened open_checked(SourceStore::File &file, std::uint64_t source_fp, Role role,
         }
         auto connection = std::make_shared<Connection>();
         auto &db = *connection;
-        if (db.open(file.path, SQLITE_OPEN_READWRITE | (writer ? SQLITE_OPEN_CREATE : 0)) !=
-            SQLITE_OK)
-            return Opened::failed;
+        if (const int result =
+                db.open(file.path, SQLITE_OPEN_READWRITE | (writer ? SQLITE_OPEN_CREATE : 0));
+            result != SQLITE_OK)
+            return not_opened(result);
         const Watched watched(db, job, kWriterWaitsMs);
         // The first read: it also takes back what a cut transaction had written.
         const bool empty = db.pragma("PRAGMA page_count") == 0;
@@ -1028,8 +1415,8 @@ Opened open_checked(SourceStore::File &file, std::uint64_t source_fp, Role role,
         if (tuned && empty)
         {
             Transaction creation(db, job);
-            (void)(db.error == SQLITE_OK && db.run(kSchema) &&
-                   db.run("PRAGMA application_id=0x50545653") && db.run("PRAGMA user_version=1") &&
+            (void)(db.error == SQLITE_OK && db.run(kSchema) && db.run(kKept) &&
+                   db.run("PRAGMA application_id=0x50545653") && db.run("PRAGMA user_version=2") &&
                    set_meta(db, "source_fp", static_cast<std::int64_t>(source_fp)) &&
                    set_meta(db, "clean", 1) && creation.commit());
         }
@@ -1045,8 +1432,8 @@ Opened open_checked(SourceStore::File &file, std::uint64_t source_fp, Role role,
                 connection->close();
                 if (!writer) // no list yet when it is ours: its first save was cut
                     return source && !ours ? Opened::other_source : Opened::none;
-                if (!replace(header))
-                    return Opened::failed;
+                if (const auto replaced = replace(header); replaced != Opened::ok)
+                    return replaced;
                 continue;
             }
             const auto flag = db.error == SQLITE_OK ? meta(db, "clean") : std::nullopt;
@@ -1055,7 +1442,7 @@ Opened open_checked(SourceStore::File &file, std::uint64_t source_fp, Role role,
             else if (db.error == SQLITE_OK && (flag != 1 || doubted(file.path)))
             {
                 (void)job.checkpoint("store/check");
-                check(db);
+                ptv::check(db);
                 if (db.error == SQLITE_OK)
                 {
                     set_clean(db, file, role);
@@ -1070,9 +1457,13 @@ Opened open_checked(SourceStore::File &file, std::uint64_t source_fp, Role role,
             forget_doubt(file.path);
             if (std::exchange(db.drive_failed, false))
                 doubt(file, SQLITE_IOERR);
-            const std::lock_guard lock(file.mutex);
-            file.source_fp = source_fp;
-            file.checked.store(true);
+            {
+                const std::lock_guard lock(file.mutex);
+                file.source_fp = source_fp;
+                file.checked.store(true);
+            }
+            if (writer)
+                drop_covered(file);
             *opened = std::move(connection);
             return Opened::ok;
         }
@@ -1082,23 +1473,28 @@ Opened open_checked(SourceStore::File &file, std::uint64_t source_fp, Role role,
             return Opened::cancelled;
         if (error == SQLITE_BUSY)
             return Opened::busy;
-        if (!is_damage(error) || !header.known)
-            return Opened::failed;
+        if (!is_damage(error))
+            return not_opened(db.detail);
+        if (!header.known)
+            return header.drive_failed ? Opened::unreadable : Opened::failed;
         // A newer build's tables may mean nothing to this one: that is no damage. Nor is an error
         // of a file not known to be a store.
         if (header.ours() ? header.layout() != kLayout : error == SQLITE_ERROR)
         {
             if (!writer)
                 return Opened::none;
-            if (!replace(header))
-                return Opened::failed;
+            if (const auto replaced = replace(header); replaced != Opened::ok)
+                return replaced;
             continue;
         }
         if (!writer)
             return Opened::damaged;
         diag::event("source store: damaged, set aside");
-        if (!replace_file(file, set_aside))
+        if (!replace_file(file,
+                          [](const std::string &path) { return set_aside(path, bad_of(path)); }))
             return Opened::failed;
+        if (const int again = settle_asides(file); unsettled(again))
+            return not_opened(again);
     }
     return Opened::failed;
 }
@@ -1140,6 +1536,14 @@ struct Unpack
         return text;
     }
 };
+std::size_t text_bytes(const ChannelRow &row) // without its alternates'
+{
+    std::size_t bytes = 0;
+    for (const auto *text : {&row.id, &row.name, &row.fold, &row.logo, &row.url, &row.tvg_id,
+                             &row.tvg_name, &row.extra})
+        bytes += text->size();
+    return bytes;
+}
 ChannelRow channel_row(const Query &query)
 {
     ChannelRow row;
@@ -1262,6 +1666,8 @@ class SourceStore::Snapshot
             {
                 if (result == SQLITE_CANTOPEN) // else it may well be there
                     state_ = Read::none;
+                else if (result == SQLITE_NOMEM)
+                    state_ = Read::memory;
                 return;
             }
             sqlite3_exec(db.db, "PRAGMA query_only=1;PRAGMA mmap_size=0", nullptr, nullptr,
@@ -1308,6 +1714,8 @@ class SourceStore::Snapshot
             return Read::busy;
         case SQLITE_INTERRUPT:
             return Read::cancelled;
+        case SQLITE_NOMEM:
+            return Read::memory;
         default:
             return Read::failed;
         }
@@ -1328,22 +1736,28 @@ class SourceStore::Snapshot
         return !cancelled();
     }
     // Read::none when there is no such list; the snapshot goes on. `keyed`: its rows hold keys,
-    // which must be of this version.
-    ListInfo find(std::string_view name, bool keyed = false)
+    // which must be of this version. `whole`: with the texts of its note.
+    ListInfo find(std::string_view name, bool keyed = false, bool whole = false)
     {
         ListInfo info;
         if (ok())
         {
             Query query(db, s_list, name);
             if (query.row() && static_cast<std::uint64_t>(query.number(2)) == store_.source_fp_ &&
-                query.number(3) == 1)
+                query.number(3) == 1 && query.number(5) != static_cast<int>(Origin::rejected))
             {
                 info.state =
                     keyed && query.number(6) != std::int64_t{kKeysVersion} ? Read::stale : Read::ok;
                 info.gen = query.number(0);
                 info.saved = static_cast<std::uint64_t>(query.number(1));
                 info.rows = query.number(4);
-                info.legacy_saved = static_cast<std::uint64_t>(query.number(5));
+                info.note.origin = static_cast<Origin>(query.number(5));
+                info.note.behind = query.number(7) != 0;
+                if (whole)
+                {
+                    info.note.known = query.text(8);
+                    info.note.extra = query.text(9);
+                }
                 return info;
             }
         }
@@ -1417,6 +1831,28 @@ class SourceStore::Snapshot
         while (query.row())
             row->alts.push_back({std::string(query.text(0)), std::string(query.text(1))});
     }
+    // The same for rows that follow each other, until they hold `most` bytes: how many rows have
+    // all of theirs, one at least.
+    std::size_t add_alts(std::int64_t gen, std::span<ChannelRow> rows, std::size_t most)
+    {
+        Query query(db, s_alts_of, gen, rows.front().pos, rows.back().pos);
+        bool more = query.row();
+        std::size_t bytes = 0;
+        for (std::size_t at = 0; at < rows.size(); ++at)
+        {
+            auto &row = rows[at];
+            if (bytes >= most)
+                return at;
+            bytes += text_bytes(row);
+            for (; more && query.number(0) <= row.pos; more = query.row())
+                if (query.number(0) == row.pos)
+                {
+                    row.alts.push_back({std::string(query.text(1)), std::string(query.text(2))});
+                    bytes += row.alts.back().url.size() + row.alts.back().group.size();
+                }
+        }
+        return rows.size();
+    }
     Connection &db;
 
   private:
@@ -1443,6 +1879,12 @@ SourceStore::~SourceStore()
         settle(true);
     }
     connection_->close(); // before the next writer may open the file
+    if (!jobs::on_ui_thread())
+    {
+        const jobs::DiskScope disk(jobs::Disk::bulk, "SourceStore::~SourceStore");
+        (void)settle_asides(*file_);
+        drop_covered(*file_);
+    }
     file_->unclaim();
 }
 
@@ -1469,6 +1911,7 @@ std::unique_ptr<SourceStore> SourceStore::open(const std::string &path, std::uin
         told = open_checked(*file, source_fp, role, job, &connection);
         if (told != Opened::ok)
         {
+            (void)settle_asides(*file); // what it had moved is back
             file->unclaim();
             return nullptr;
         }
@@ -1521,17 +1964,76 @@ bool SourceStore::remove(const std::string &path, jobs::Job &job)
         file->claim(File::Holder::writer, watch) != Opened::ok)
         return false;
     forget_refusal(file->path);
-    const bool ok =
-        replace_file(*file,
-                     [](const std::string &path)
-                     {
-                         bool gone = true; // each is tried, whatever became of others
-                         for (const auto &name : {path, path + ".bad", scratch_of(path)})
-                             gone = delete_file(name) && gone;
-                         return gone;
-                     });
+    const bool ok = replace_file(
+        *file,
+        [](const std::string &path)
+        {
+            bool gone = true; // each is tried, whatever became of others
+            // The asides first: without its file one would be back.
+            for (const auto &name : {aside_of(path, 0), aside_of(path, 1), aside_of(path, 2), path,
+                                     bad_of(path), unreadable_of(path), taken_of(path, 0),
+                                     taken_of(path, 1), taken_of(path, 2), scratch_of(path)})
+                gone = delete_file(name) && gone;
+            return gone;
+        });
     file->unclaim();
     return ok;
+}
+
+bool SourceStore::set_aside_unreadable(const std::string &path, jobs::Job &job)
+{
+    const jobs::DiskScope disk(jobs::Disk::bulk, "SourceStore::set_aside_unreadable");
+    const auto file = file_of(path);
+    const iptv::StoreWatch watch{&job.store(), 0};
+    if (jobs::on_ui_thread() || file->path.empty() ||
+        file->claim(File::Holder::writer, watch) != Opened::ok)
+        return false;
+    // Its word is not taken for it: the whole file is read once more.
+    bool failed = false;
+    if (exists(file->path))
+    {
+        Connection db;
+        if (const int result = db.open(file->path, SQLITE_OPEN_READWRITE); result != SQLITE_OK)
+            failed = read_failed(result);
+        else
+        {
+            const Watched watched(db, job, kWriterWaitsMs);
+            failed = Header(db.db).drive_failed;
+            if (!failed)
+                ptv::check(db);
+            failed = failed || (db.error != SQLITE_OK && read_failed(db.detail));
+        }
+    }
+    const bool ok = failed && replace_file(*file,
+                                           [](const std::string &path)
+                                           {
+                                               const auto name = unreadable_of(path);
+                                               return (!exists(name) || keep_taken(path, name)) &&
+                                                      set_aside(path, name);
+                                           });
+    if (ok)
+    {
+        diag::log("source store: unreadable again, set aside");
+        forget_refusal(file->path);
+        forget_doubt(file->path);
+    }
+    file->unclaim();
+    return ok;
+}
+bool SourceStore::has_bad(const std::string &path)
+{
+    const jobs::DiskScope disk(jobs::Disk::bulk, "SourceStore::has_bad");
+    const auto file = plain(path);
+    return exists(bad_of(file)) || exists(unreadable_of(file));
+}
+bool SourceStore::drop_bad()
+{
+    const jobs::DiskScope disk(jobs::Disk::bulk, "SourceStore::drop_bad");
+    if (role_ != Role::writer || jobs::on_ui_thread())
+        return false;
+    const auto unreadable = unreadable_of(file_->path);
+    const bool kept = !exists(unreadable) || keep_taken(file_->path, unreadable);
+    return delete_file(bad_of(file_->path)) && kept;
 }
 
 void SourceStore::rest() const
@@ -1550,7 +2052,9 @@ std::span<const char *const> SourceStore::statements()
 
 ListInfo SourceStore::info(jobs::Job &job, Kind list) const
 {
-    return Snapshot(*this, job, "SourceStore::info").list(list);
+    auto info = Snapshot(*this, job, "SourceStore::info").find(list_name(list), true, true);
+    info.outdated = (file_->outdated.load() & mask(list)) != 0;
+    return info;
 }
 
 Rows<CategoryRow> SourceStore::categories(jobs::Job &job, Kind list) const
@@ -2016,6 +2520,79 @@ Page<ChannelRow> SourceStore::by_copy_key(jobs::Job &job, std::uint64_t key, con
     }
     page.state = read.state();
     return page;
+}
+
+Rows<ChannelRow> SourceStore::channels_by_id(jobs::Job &job,
+                                             std::span<const std::string_view> ids) const
+{
+    Rows<ChannelRow> result;
+    Snapshot read(*this, job, "SourceStore::channels_by_id");
+    if (const auto info = read.list(list_name(Kind::live)); read.ok())
+        for (const auto id : ids)
+        {
+            if (read.cancelled())
+                break;
+            Query query(read.db, s_channels_by, info.gen, i_id, hash_of(id), 0, 0, -1);
+            while (query.row())
+                if (query.text(0) == id)
+                {
+                    result.rows.push_back(channel_row(query));
+                    read.add_alts(info.gen, &result.rows.back());
+                    break;
+                }
+        }
+    result.state = read.state();
+    if (result.state != Read::ok)
+        result.rows.clear();
+    return result;
+}
+
+Read SourceStore::check(jobs::Job &job) const
+{
+    Snapshot read(*this, job, "SourceStore::check");
+    if (read.ok())
+        ptv::check(read.db);
+    return read.state();
+}
+
+Read SourceStore::ChannelScan::next(jobs::Job &job, std::vector<ChannelRow> *out, unsigned limit)
+{
+    limit = std::clamp(limit, 1u, kMost);
+    Snapshot read(store_, job, "SourceStore::ChannelScan");
+    const auto info = read.list(list_name(Kind::live));
+    if (!read.ok())
+        return read.state();
+    if (gen_ != 0 && gen_ != info.gen)
+        return Read::changed;
+    const auto before = out->size();
+    auto pos = pos_;
+    std::size_t bytes = 0;
+    {
+        Query query(read.db, s_channels, info.gen, pos, limit);
+        while (bytes < kMostBytes && query.row())
+        {
+            auto row = channel_row(query);
+            if (row.pos < pos)
+                read.db.note(kMisplaced);
+            pos = row.pos + 1;
+            bytes += text_bytes(row);
+            out->push_back(std::move(row));
+        }
+    }
+    if (out->size() != before)
+    {
+        const auto with = read.add_alts(info.gen, std::span(*out).subspan(before), kMostBytes);
+        out->resize(before + with);
+        pos = out->back().pos + 1;
+    }
+    if (!read.ok()) // the same batch again next time
+    {
+        out->resize(before);
+        return read.state();
+    }
+    gen_ = info.gen;
+    pos_ = pos;
+    return Read::ok;
 }
 
 Rows<Details> SourceStore::details(jobs::Job &job, std::string_view id) const
@@ -2536,24 +3113,29 @@ struct SourceStore::Writer::Sorting
 };
 
 std::unique_ptr<SourceStore::Writer> SourceStore::write(Kind list, std::uint64_t saved,
-                                                        jobs::Job &job, std::uint64_t legacy_saved,
-                                                        Fault *why)
+                                                        jobs::Job &job, ListNote note, Fault *why)
 {
     const jobs::DiskScope disk(jobs::Disk::bulk, "SourceStore::write");
     if (why)
         *why = Fault::failed;
+    if (note.known.size() > ListNote::kMostKnown || note.extra.size() > ListNote::kMostExtra)
+    {
+        if (why)
+            *why = Fault::note_too_long;
+        return nullptr;
+    }
     if (writing_ || !may_write())
         return nullptr;
-    std::unique_ptr<Writer> writer(new Writer(*this, list, saved, legacy_saved, job));
+    std::unique_ptr<Writer> writer(new Writer(*this, list, saved, std::move(note), job));
     const bool begun = writer->begin();
     if (why)
         *why = writer->fault();
     return begun ? std::move(writer) : nullptr;
 }
 
-SourceStore::Writer::Writer(SourceStore &store, Kind kind, std::uint64_t saved,
-                            std::uint64_t legacy_saved, jobs::Job &job)
-    : store_(store), kind_(kind), saved_(saved), legacy_saved_(legacy_saved), job_(job)
+SourceStore::Writer::Writer(SourceStore &store, Kind kind, std::uint64_t saved, ListNote note,
+                            jobs::Job &job)
+    : store_(store), kind_(kind), saved_(saved), note_(std::move(note)), job_(job)
 {
     store_.writing_ = true;
 }
@@ -2708,6 +3290,7 @@ bool SourceStore::Writer::stage(std::span<const ChannelIn> rows)
             put_number(out, row.number);
             for (const auto field : {row.logo, row.url, row.tvg_id, row.tvg_name, row.extra})
                 put_text(out, field);
+            put_number(out, row.first_seen);
             put_number(out, static_cast<std::int64_t>(row.alts.size()));
             for (const auto &alt : row.alts)
             {
@@ -2928,8 +3511,10 @@ bool SourceStore::Writer::place_channels()
             add.bind(in.number());
         for (int text = 0; text < 4; ++text) // logo, url, tvg_id, tvg_name
             add.bind(in.text());
-        auto first_seen = static_cast<std::int64_t>(saved_);
-        if (old_gen_ != 0)
+        const auto extra = in.text();
+        const auto given = in.number();
+        auto first_seen = given ? given : static_cast<std::int64_t>(saved_);
+        if (given == 0 && old_gen_ != 0)
         {
             Query seen(db, s_channels_by, old_gen_, i_id, hash_of(id), 0, 0, -1);
             while (seen.row())
@@ -2940,7 +3525,7 @@ bool SourceStore::Writer::place_channels()
                 }
         }
         add.bind(first_seen);
-        add.bind_blob(in.text());
+        add.bind_blob(extra);
         if (words.empty())
             add.bind(nullptr);
         else
@@ -3028,17 +3613,42 @@ bool SourceStore::Writer::flip()
     auto &db = *store_.connection_;
     const Watched watched(db, job_, kWriterWaitsMs);
     bool ok = !watched.watch.cancelled() && db.run("PRAGMA synchronous=FULL");
+    const auto &path = store_.file_->path;
+    const auto asides = any_aside(path) ? asides_at(path) : Asides{};
+    Held now;
     if (ok)
     {
         Transaction change(db, job_);
+        // Later than any there is, in files of other layouts too.
+        std::int64_t turn = read_kept(db, &now) ? now.last() : 0;
+        turn = highest_turn(path, turn);
+        bool told = true;
+        for (const auto &held : asides)
+        {
+            turn = std::max(turn, held.last());
+            told = told && held.told();
+        }
+        turn += told ? 1 : kUnseenStep;
+        now.state = Held::State::lists;
+        now.turns[static_cast<std::size_t>(kind_)] = turn;
         // All it wrote is there if nobody else wrote: a second writer's prune would delete it.
         const bool alone = db.pragma(kOthersWrites) == version_;
         if (!alone)
             diag::event("source store: another writer in the file, save abandoned");
-        ok = alone &&
-             Query(db, s_flip, list_name(kind_), gen_, saved_, store_.source_fp_, rank_,
-                   legacy_saved_, kKeysVersion)
-                 .done() &&
+        const auto add_list = [&]
+        {
+            Query add(db, s_flip, list_name(kind_), gen_, saved_, store_.source_fp_, rank_,
+                      note_.origin, kKeysVersion, note_.behind);
+            add.bind_blob(note_.known);
+            add.bind_blob(note_.extra);
+            return add.done();
+        };
+        const auto mark_turn = [&] // a statement is used once in an expression
+        {
+            const auto doubt = doubt_row(static_cast<std::size_t>(kind_));
+            return told ? Query(db, s_unkeep, doubt).done() : Query(db, s_keep, doubt, turn).done();
+        };
+        ok = alone && mark_turn() && add_list() && Query(db, s_keep, kind_, turn).done() &&
              set_meta(db, std::string("pages:") + list_name(kind_), used_pages(db) - pages_) &&
              set_meta(db, "clean", !doubted(store_.file_->path)) && change.commit();
     }
@@ -3048,6 +3658,15 @@ bool SourceStore::Writer::flip()
         return false;
     }
     store_.unmarked_ = false; // it marked the file too
+    store_.file_->outdated.fetch_and(~mask(kind_));
+    // One that can't tell what it has goes with the live list; the rest is downloaded again.
+    for (int number = 0; number < kAsides; ++number)
+        if (const auto &held = asides[static_cast<std::size_t>(number)];
+            held.state != Held::State::absent &&
+            (held.covered_by(now, mask(kind_)) ||
+             (kind_ == Kind::live &&
+              (held.state == Held::State::untold || held.state == Held::State::damaged))))
+            (void)delete_file(aside_of(path, number)); // else by the next writer
     end();
     return true;
 }
@@ -3103,7 +3722,8 @@ bool SourceStore::prune_rows(jobs::Job &job)
     std::int64_t gens[3] = {}, most_pages = 0;
     for (const auto kind : {Kind::live, Kind::movies, Kind::series})
     {
-        if (Query list(db, s_list, list_name(kind)); list.row())
+        if (Query list(db, s_list, list_name(kind));
+            list.row() && list.number(5) != static_cast<int>(Origin::rejected))
             gens[static_cast<unsigned>(kind)] = list.number(0);
         most_pages =
             std::max(most_pages, meta(db, std::string("pages:") + list_name(kind)).value_or(0));
@@ -3221,6 +3841,23 @@ bool SourceStore::prune_rows(jobs::Job &job)
     return db.error == SQLITE_OK;
 }
 
+bool SourceStore::mark(jobs::Job &job, Kind list, std::int64_t gen, Origin origin)
+{
+    const jobs::DiskScope disk(jobs::Disk::bulk, "SourceStore::mark");
+    return !writing_ && may_write() && settled(set_origin(job, list, gen, origin));
+}
+bool SourceStore::set_origin(jobs::Job &job, Kind list, std::int64_t gen, Origin origin)
+{
+    auto &db = *connection_;
+    const Watched watched(db, job, kWriterWaitsMs);
+    if (watched.watch.cancelled() || !db.run("PRAGMA synchronous=FULL"))
+        return false;
+    Transaction change(db, job);
+    return Query(db, s_set_origin, list_name(list), gen, source_fp_, origin).done() &&
+           sqlite3_changes(db.db) == 1 &&
+           (origin != Origin::rejected || Query(db, s_unkeep, list).done()) && change.commit();
+}
+
 bool SourceStore::save_details(jobs::Job &job, std::span<const Details> rows)
 {
     const jobs::DiskScope disk(jobs::Disk::bulk, "SourceStore::save_details");
@@ -3265,7 +3902,9 @@ bool SourceStore::add_episodes(jobs::Job &job, std::string_view series, std::uin
                    row.still, row.ext, row.plot)
                  .done())
             return false;
-    return Query(db, s_flip, name, gen, saved, source_fp_, rows.size(), 0, kKeysVersion).done() &&
+    return Query(db, s_flip, name, gen, saved, source_fp_, rows.size(), Origin::native,
+                 kKeysVersion, 0, nullptr, nullptr)
+               .done() &&
            change.commit();
 }
 } // namespace ptv
