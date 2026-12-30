@@ -47,6 +47,8 @@ while IFS= read -r script; do
     bash -n "$script"
 done < <(find tools -maxdepth 1 -type f -name '*.sh' -print)
 bash tools/validate-assets.sh
+# opengl-ui/* is skipped above; its include layers are checked here.
+python3 opengl-ui/tools/check-layers.py
 
 python3 - <<'PY'
 from pathlib import Path

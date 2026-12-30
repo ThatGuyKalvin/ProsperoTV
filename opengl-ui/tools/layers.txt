@@ -1,0 +1,187 @@
+# ProsperoTV - The interface's layers, checked by check-layers.py (make lint).
+# Copyright (C) 2026 ThatGuyKalvin
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# A module is a file's name without its extension (model.hpp + model.cpp).
+# Lines: "scan <dir> [prefix]", "pair <dir> <dir>", "include-path <dir>", "layers ...",
+# "<module or glob> <layer>" (exact names before globs), "<layer> -> <layer>...",
+# "allow <file> -> <file or symbol> x<count>  # reason",
+# "cycle-allowed <module>...  # reason", "forbid <symbol> <layer>...".
+# Includes inside one layer are always allowed. The allow list is exact: when
+# an include goes, lower its count or drop the line. See opengl-ui/README.md.
+
+scan opengl-ui/src/tv
+scan include
+scan src
+scan opengl-ui/ps5/src ps5/
+scan opengl-ui/host host/
+pair include src  # include/x.h and src/x.cpp are one module
+include-path opengl-ui/src
+include-path include
+include-path src
+include-path opengl-ui/ps5/src
+include-path opengl-ui/host
+
+layers entry ui presenter i18n model net store domain infra common shared_io
+
+# --- Modules ---------------------------------------------------------------
+
+ps5/*               entry   # the console's main loop and platform ports
+host/*              entry   # the desktop stand-ins and snapshot tools
+
+app                 ui
+browse_screen       ui
+search_sheet        ui
+sources_screen      ui
+guide_sheet         ui
+home_screen         ui
+library_sheet       ui
+vod_screen          ui
+update_sheet        ui
+share_sheet         ui
+multiview           ui
+player_sheet        ui
+playback_osd        ui
+subtitle_surface    ui
+draw                ui
+theme               ui
+kit                 ui
+shared              ui      # the screens' hub header
+soft_raster         ui
+font_shape          ui
+qr                  ui      # the pairing panel's QR code
+settings            ui      # interface choices (audit 1.4: "UI settings")
+language_codes      ui      # track menus' language names
+remote_input        ui      # phone buttons as menu input
+tv_remote_input     ui      # HDMI remote as menu input
+images              ui      # ImageCache uploads textures
+preview             ui      # LivePreview draws into a texture
+
+i18n                i18n
+translations        i18n
+translations_rtl    i18n
+translations_share  i18n
+
+model*              model   # model.hpp and every model_*.cpp
+vod                 model   # whole file: VodLibrary state with its fetch and save
+source_check        model   # whole file: SourceCheck job with its CheckStore
+
+portal              net
+local_tv            net
+source_hosts        net     # HostRoutes
+share_tls           net     # the share sheet's TLS server
+
+library             store
+library_history     store
+backup              store
+profiles            store
+share_bundle        store
+vod_details         store   # VOD metadata beside each on-demand list
+usb_playlist        store
+recording           store   # ProgrammeJobs and the Recorder
+
+catalog_index       domain
+channel_text        domain
+category_path       domain
+parental            domain
+sleep_timer         domain
+stream_sniff        domain
+source_identity     domain
+guide               domain  # whole file: programmes, with their SQLite file for now
+
+platform            infra
+workers             infra   # jobs, CacheGate, Disposer
+diag                infra
+crash_report        infra
+
+iptv_store          shared_io   # SQLite
+iptv_user_state     shared_io
+iptv_source_state   shared_io
+iptv_http           shared_io   # HTTP
+iptv_network_users  shared_io
+iptv_xtream         shared_io
+iptv_hls            shared_io
+iptv_hls_auto       shared_io
+iptv_origin         shared_io
+sqlite_compat       shared_io
+iptv_*              common      # catalog, player, media, input, IME, remote
+main                common      # the legacy app's entry point
+bitmap_font_engine  common      # the legacy app's font engine
+
+# --- Allowed edges -----------------------------------------------------------
+# The v1 rules, plus three that go beyond them: entry may include anything (it
+# wires the app together); ui -> common and model -> common, because the
+# player, input, IME and catalog headers are the shared code's only interface
+# and there is no app-side copy to go through. The shared code is split in
+# two: shared_io (SQLite and HTTP) is reached only from model (by allowance),
+# store, net and infra. presenter is empty until it gets its first files.
+
+entry      -> ui presenter i18n model net store domain infra common shared_io
+ui         -> presenter model domain infra i18n common
+presenter  -> model domain i18n
+model      -> domain store net infra common
+store      -> domain infra common shared_io
+net        -> domain infra common shared_io
+domain     -> infra common
+infra      -> common shared_io
+common     -> shared_io
+shared_io  -> common
+
+# --- Today's exceptions ----------------------------------------------------
+
+allow app.hpp -> backup.hpp x1  # USB backup dialog reads usb_drives() (audit 1.4)
+allow share_sheet.hpp -> backup.hpp x1  # share sheet builds the bundle itself (audit 1.4)
+allow share_sheet.hpp -> share_tls.hpp x1  # share sheet owns the TLS server thread (audit 1.4)
+allow sources_screen.cpp -> usb_playlist.hpp x1  # USB scan while building rows (audit 1.4)
+
+allow model.cpp -> i18n.hpp x1  # status text; codes in 2d
+allow model_check.cpp -> i18n.hpp x1  # status text; codes in 2d
+allow model_guide.cpp -> i18n.hpp x1  # status text; codes in 2d
+allow model_home.cpp -> i18n.hpp x1  # status text; codes in 2d
+allow model_library.cpp -> i18n.hpp x1  # status text; codes in 2d
+allow model_parental.cpp -> i18n.hpp x1  # status text; codes in 2d
+allow model_recording.cpp -> i18n.hpp x1  # status text; codes in 2d
+allow model_search.cpp -> i18n.hpp x1  # status text; codes in 2d
+allow vod.cpp -> i18n.hpp x1  # VOD status text; codes in 2d
+allow model_library.cpp -> settings.hpp x1  # interface settings in Model (audit 1.4)
+allow source_check.cpp -> preview.hpp x1  # 2c: preview_decode.hpp breaks model-preview-source_check
+
+allow model.cpp -> iptv_origin.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow model.cpp -> iptv_store.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow model.hpp -> iptv_http.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow model.hpp -> iptv_source_state.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow model.hpp -> iptv_user_state.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow model.hpp -> iptv_xtream.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow model_library.cpp -> iptv_origin.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow model_library.cpp -> iptv_xtream.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow model_recording.cpp -> iptv_store.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow model_search.cpp -> iptv_store.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow vod.cpp -> iptv_source_state.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow vod.cpp -> iptv_store.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow vod.hpp -> iptv_http.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow vod.hpp -> iptv_store.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow vod.hpp -> iptv_xtream.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+
+allow recording.cpp -> portal.hpp x1  # Recorder resolves portal links itself
+allow vod_details.cpp -> vod.hpp x1  # defines VodLibrary's metadata members
+allow local_tv.hpp -> library.hpp x1  # SavedSource lives in library.hpp
+allow source_hosts.hpp -> library.hpp x1  # SavedSource lives in library.hpp
+allow share_tls.cpp -> share_bundle.hpp x1  # serves the bundle it was given
+allow source_identity.hpp -> library.hpp x1  # 2c: source_record.hpp breaks library-source_identity
+
+allow guide.hpp -> iptv_store.h x1  # Guide saves itself (audit 1.4)
+allow source_identity.cpp -> iptv_source_state.h x1  # identity reads saved source state (audit 1.4)
+allow source_identity.cpp -> iptv_xtream.h x1  # identity parses Xtream addresses (audit 1.4)
+
+# --- Cycles ----------------------------------------------------------------
+
+cycle-allowed iptv_ime iptv_input iptv_remote  # kept: controller input polls the phone remote (2c)
+cycle-allowed iptv_http iptv_network_users  # header-only user count beside iptv_http (1a)
+cycle-allowed backup library share_bundle source_identity usb_playlist  # 2c breaks the library knot
+cycle-allowed model preview source_check  # 2c moves PlayRequest and the preview decoder out
+cycle-allowed ps5/elevation/elevation ps5/elevation/protocol  # the storage helper, out of scope
+
+# --- Forbidden symbols -----------------------------------------------------
+
+forbid tr( store net domain  # text is a presenter's job; tr( in model once 2d removes it
+forbid iptv_ime_ store net domain  # the keyboard belongs to the interface

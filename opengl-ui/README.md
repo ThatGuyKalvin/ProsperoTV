@@ -115,6 +115,34 @@ tools/                the builds, the font bake, the sample playlist
 
 Screens, words and messages follow the [UX guidelines](../docs/UX_GUIDELINES.md).
 
+## Layers
+
+`make lint` runs `tools/check-layers.py`, which reads the includes of
+`src/tv/`, `ps5/src/`, `host/` and the shared `src/` and `include/`. Each
+module (a file's name without its extension) has a layer in
+`tools/layers.txt`, and an include from one layer to another must be one of
+the edges listed there. Includes that are not files in the repository, such as
+the kit's and the system's headers, are ignored. The check fails on:
+
+- an include between layers that no edge or `allow` line covers;
+- an `allow <file> -> <target> x<count>` line whose count is higher than the
+  tree needs ("lower the count"), so the list only shrinks;
+- a cycle between modules that is not listed as `cycle-allowed` with exactly
+  its members;
+- a forbidden symbol, such as `tr(` or `iptv_ime_` in `store`, `net` or
+  `domain`; an allowance for one names the symbol as its target;
+- a module with no layer.
+
+`layers.txt` itself is refused when a layer is unknown, a module, cycle or
+allowance is listed twice, an include could be two scanned files, or two
+roots give one module name (except a header and a source in a `pair`, such as
+`include/x.h` with `src/x.cpp`).
+
+To update `tools/layers.txt`: give a new file's module a layer; when an
+include goes, lower its count or delete its line; add an `allow` line only
+with a `# reason`. `tools/check-layers.py --graph` prints every include with
+its layers.
+
 ## How the console build is put together
 
 `ps5/assemble.sh` writes a build tree outside both repositories:
