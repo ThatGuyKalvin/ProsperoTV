@@ -155,19 +155,15 @@ const Step kWalk[] = {
     press(Action::jump_next, 0.3f),
     press(Action::jump_next, 0.9f, "06-live-tv-scrolled"),
     hold(Action::jump_prev, 1.2f), // back to the top: Back keeps the place (3f)
-    // ---- the letters: Right from the last column, then up and down ----
+    // ---- the letter jump: Right from the last column, a letter, Cross ----
     move(Direction::right, 0.2f),
     move(Direction::right, 0.2f),
     move(Direction::right, 0.2f),
     move(Direction::right, 0.3f),
     move(Direction::right, 0.7f, "28-letters"),
     move(Direction::down, 0.2f),
-    move(Direction::down, 0.2f),
-    move(Direction::down, 0.2f),
-    move(Direction::down, 0.2f),
-    move(Direction::down, 0.2f),
-    move(Direction::down, 0.9f, "29-letter-chosen"),
-    move(Direction::left, 0.7f, "30-letter-channels"),
+    move(Direction::right, 0.9f, "29-letter-chosen"),
+    press(Action::confirm, 0.7f, "30-letter-channels"),
     // ---- R2 held: the pages keep turning ----
     hold(Action::jump_next, 2.4f, "31-pages-held"),
     hold(Action::jump_prev, 2.8f),
@@ -349,7 +345,7 @@ const Step kWalk[] = {
     move(Direction::right),
     move(Direction::right),
     move(Direction::right, 0.4f, "58a-vod-movies-alphabet"),
-    move(Direction::up, 0.4f, "58b-vod-movies-letter-jump"),
+    move(Direction::left, 0.4f, "58b-vod-movies-letter-jump"),
     press(Action::back),
     press(Action::touch, 0.3f, "56-vod-categories"),
     move(Direction::right),
@@ -360,8 +356,8 @@ const Step kWalk[] = {
     press(Action::back),
     move(Direction::right),
     press(Action::confirm, 1.2f, "59-vod-shows"),
+    // One show starts with one letter, so the edge refuses: no jump to close.
     move(Direction::right, 0.4f, "59a-vod-shows-alphabet"),
-    press(Action::back),
     press(Action::confirm, 1.2f, "60-vod-seasons"),
     move(Direction::down),
     press(Action::confirm),

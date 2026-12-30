@@ -60,7 +60,7 @@ struct Options
     live::ServerOptions server;
     std::string fonts, playlist, logo, data;
     int width = 1280, height = 720;
-    bool reset = false, empty = false, preview = true, intro = false;
+    bool reset = false, empty = false, preview = true, intro = false, large = false;
 };
 
 // ---- pictures --------------------------------------------------------------
@@ -823,6 +823,8 @@ bool read_options(int argc, char **argv, Options *options)
             options->preview = false;
         else if (name == "--intro")
             options->intro = true;
+        else if (name == "--large")
+            options->large = true;
         else if (i + 1 >= argc)
             ok = false;
         else if (name == "--port")
@@ -904,7 +906,8 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "no surfaceless EGL OpenGL 4.5 context (Mesa's EGL and llvmpipe)\n");
         return 1;
     }
-    if (!live::prepare_demo(options.data + "/demo", options.playlist, options.logo) ||
+    if (!live::prepare_demo(options.data + "/demo", options.playlist, options.logo,
+                            options.large) ||
         (fresh && !options.empty && !live::add_demo_sources(options.data)) ||
         !ptv::recover_settings(options.data, error))
     {

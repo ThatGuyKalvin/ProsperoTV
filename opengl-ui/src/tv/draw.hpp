@@ -6,6 +6,7 @@
 
 #include "iptv_catalog.h"
 #include "tv/images.hpp"
+#include "tv/widgets/marquee.hpp"
 #include "tv/widgets/ui_context.hpp"
 #include "ui/glyphs.hpp"
 
@@ -82,9 +83,10 @@ ui::HintLayout fit_hints(const ui::Fonts &fonts, const ui::Hint *hints, int coun
 float draw_hint_row(gfx::DrawList &list, const ui::Fonts &fonts, const ui::Hint *hints, int count,
                     float x, float width, const ui::HintLayout &layout, bool right_align = false);
 
-// One channel of a grid. focus is 0..1.
+// One channel of a grid. focus is 0..1. `marquee`: the focused tile's, its long name scrolls.
 void draw_channel_tile(ui::Canvas &canvas, const Shared &shared, const Rect &cell,
-                       const iptv::ChannelView &channel, float focus);
+                       const iptv::ChannelView &channel, float focus,
+                       const widgets::Marquee *marquee = nullptr);
 // The shape of a tile that has nothing to show yet.
 void draw_tile_placeholder(ui::Canvas &canvas, const Shared &shared, const Rect &cell);
 

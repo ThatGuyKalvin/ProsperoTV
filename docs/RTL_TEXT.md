@@ -15,7 +15,7 @@ Arabic/Hebrew subset with OpenType tables. HarfBuzz shapes glyph IDs; FriBidi
 orders runs from paragraph content, independently of the interface language.
 Provider names remain unchanged in the catalog and search. Existing CJK faces
 remain separate. Font loading validates sizes and glyph IDs; shaping caps each
-operation at 16 KiB / 4096 codepoints. Per-face caches hold at most 64 entries,
+operation at 16 KiB / 4096 codepoints. Per-face caches hold at most 512 entries,
 64 KiB of text and 32768 positioned glyphs, protected by a mutex. Buffers are
 local to each shaping operation. Joined Arabic ignores heading letter spacing.
 

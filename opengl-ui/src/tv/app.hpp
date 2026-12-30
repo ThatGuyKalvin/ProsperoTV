@@ -255,6 +255,12 @@ class App
         kTabCount,
     };
 
+    // A letter jump is open over Live TV, Favorites or a list of movies or series.
+    bool letters_open() const
+    {
+        return (browsing() && browse_.on_letters()) ||
+               (tabs_.active() == kVod && vod_.on_letters());
+    }
     bool browsing() const
     {
         return tabs_.active() == kLive || tabs_.active() == kFavorites;

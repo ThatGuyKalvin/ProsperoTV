@@ -2,15 +2,28 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "gfx/font.hpp"
+#include "tv/font_shape.hpp"
 #include <hb.h>
 #include <hb-ot.h>
 #include <fribidi.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
+namespace
+{
+std::atomic<std::uint64_t> shaped_count{0};
+} // namespace
+namespace ptv::shaping
+{
+std::uint64_t texts_shaped()
+{
+    return shaped_count.load(std::memory_order_relaxed);
+}
+} // namespace ptv::shaping
 namespace hui::gfx
 {
 namespace
@@ -103,6 +116,7 @@ class FontShaper
                 return entry.shaped;
             }
         auto shaped = uncached(text, tracking);
+        shaped_count.fetch_add(1, std::memory_order_relaxed);
         // Keep the 200 category chips and visible tile text together; 64 entries
         // evicted the category row on every frame. Byte and glyph caps still apply.
         while (!cache_.empty() && (cache_.size() >= 512 || bytes_ + text.size() > 65536 ||

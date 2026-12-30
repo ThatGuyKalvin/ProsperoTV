@@ -346,7 +346,8 @@ float draw_hint_row(gfx::DrawList &list, const ui::Fonts &fonts, const ui::Hint 
 }
 
 void draw_channel_tile(ui::Canvas &canvas, const Shared &shared, const Rect &cell,
-                       const iptv::ChannelView &channel, float focus)
+                       const iptv::ChannelView &channel, float focus,
+                       const widgets::Marquee *marquee)
 {
     gfx::DrawList &list = canvas.list;
     const ui::Fonts &fonts = canvas.fonts;
@@ -373,8 +374,8 @@ void draw_channel_tile(ui::Canvas &canvas, const Shared &shared, const Rect &cel
     const float room = cell.w - 40.0f;
     const std::string name = shown_name(fonts, channel);
     const ui::FontRef &name_face = face_for(fonts, fonts.semibold, name);
-    ui::text(list, name_face, name_face.font->fit(name, 23.0f, room), x, cell.y + 150.0f, 23.0f,
-             theme.text);
+    widgets::draw_long_text(list, name_face, name, x, cell.y + 150.0f, 23.0f, room, theme.text,
+                            marquee, 0.0f, false);
 
     const std::string size = resolution_label(channel);
     const float size_width = size.empty() ? 0.0f : fonts.mono.measure(size, 17.0f) + 14.0f;

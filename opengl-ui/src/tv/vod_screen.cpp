@@ -8,7 +8,6 @@
 #include "tv/locale_format.hpp"
 #include "tv/title_text.hpp"
 #include "tv/widgets/focus.hpp"
-#include <chrono>
 #include <algorithm>
 #include <map>
 #include <set>
@@ -22,70 +21,294 @@ namespace
 constexpr int kRows = 7;
 constexpr float kLetterX = 1274.0f;
 constexpr float kLetterTop = 294.0f;
-constexpr float kLetterPitch = 22.0f;
+constexpr float kLetterPitch = 24.0f;
+constexpr float kLetterText = 24.0f; // secondary text's least size
+// The posters: five across, two rows in view, and the room their ring needs.
+constexpr float kPosterW = 208.0f, kPosterH = 260.0f, kCaption = 48.0f;
+constexpr float kPosterGap = 24.0f, kGridTop = 282.0f, kRingRoom = 12.0f;
+// A series' episodes, one per row.
+constexpr float kEpisodeH = 75.0f, kEpisodePitch = 85.0f, kListTop = 288.0f;
 // The first is the default: the provider's newest additions, or a show's episodes in order.
 constexpr const char *kSorts[] = {"Recently added", "Title A-Z", "Title Z-A", "Newest year",
                                   "Highest rating"};
 constexpr int kSortCount = static_cast<int>(std::size(kSorts));
 } // namespace
+VodScreen::VodScreen(Shared &shared) : shared_(shared)
+{
+    ui::GridStyle &style = grid_.style();
+    style.theme = shared.theme;
+    style.cell_height = kPosterH + kCaption;
+    style.gap_x = kPosterGap;
+    style.gap_y = kPosterGap;
+    style.padding = kRingRoom;
+    style.card.focus_scale = 1.0f;
+    style.card.lift = 0.0f;
+    style.card.ring = false; // the one ring is drawn with the poster (draw_poster)
+    style.card.glow = false;
+    style.scroll_thumb = true; // where in a long letter
+    style.entrance_step = 0.0f;
+    style.exits.up = true;
+    style.exits.right = false; // the letter jump is opened before the grid sees Right
+    grid_.set_shape(5, 2);
+    grid_.set_bounds({kMargin - kRingRoom, kGridTop - kRingRoom,
+                      5 * kPosterW + 4 * kPosterGap + 2 * kRingRoom,
+                      2 * (kPosterH + kCaption) + kPosterGap + 2 * kRingRoom});
+    grid_.cell = [this](ui::Canvas &canvas, const Rect &cell, std::size_t index,
+                        const widgets::RowView *view, float focus)
+    {
+        if (index >= rows_.size())
+            return;
+        const Row &row = rows_[index];
+        const bool ringed = shared_.screen_focused && !filters_open_ && !details_open_ &&
+                            !letters_.is_open() && focus > 0.5f;
+        if (view == nullptr)
+        {
+            canvas.list.rounded_rect({cell.x, cell.y, kPosterW, kPosterH}, 12, tone::skeleton_base);
+            return;
+        }
+        draw_poster(canvas, row, {cell.x, cell.y, kPosterW, kPosterH},
+                    ringed ? shared_.focus_pop.value() : 0.0f);
+        const auto &font = face_for(canvas.fonts, canvas.fonts.semibold, row.text);
+        const bool here = static_cast<int>(index) == shared_.model.view.vod_focus;
+        ui::paragraph(canvas.list, font, readable(font, row.text), cell.x, cell.y + 288, 21,
+                      kPosterW, 25, here ? shared_.theme.text : shared_.theme.text_muted, 2);
+    };
+    list_.style.bounds = {kMargin, kListTop, 1110,
+                          kRows * kEpisodePitch - (kEpisodePitch - kEpisodeH)};
+    list_.style.row_h = kEpisodeH;
+    list_.style.gap = kEpisodePitch - kEpisodeH;
+    list_.style.fill = shared.theme.surface;
+    list_.style.text = shared.theme.text_muted;
+    list_.style.text_focused = shared.theme.text;
+    list_.style.exit_left = list_.style.exit_right = false; // edges refuse
+    list_.window.set_shape(1, kRows);
+    list_.text = [this](gfx::DrawList &list, const Rect &r, const widgets::RowView &view,
+                        std::size_t index, const widgets::Marquee *marquee)
+    {
+        const auto &font = face_for(shared_.fonts, shared_.fonts.semibold, view.text);
+        const std::string text = readable(font, view.text);
+        const float width = r.w - 70.0f;
+        const bool two = marquee && marquee->still() && font.measure(text, 25) > width;
+        const bool here = static_cast<int>(index) == shared_.model.view.vod_focus;
+        widgets::draw_long_text(list, font, text, r.x + 24, two ? r.y + 32 : r.y + 46, 25, width,
+                                here ? shared_.theme.text : shared_.theme.text_muted, marquee, 28);
+    };
+}
+bool VodScreen::Rows::row(std::size_t index, widgets::RowView *out)
+{
+    if (index >= screen.rows_.size())
+        return false;
+    const Row &row = screen.rows_[index];
+    out->key = std::to_string(static_cast<int>(row.kind)) + ":" + std::to_string(row.item) + ":" +
+               row.category;
+    out->text = row.text;
+    out->art = screen.art_of(row);
+    return true;
+}
+std::string VodScreen::art_of(const Row &row) const
+{
+    if (!shows_a_title(row))
+        return {};
+    const auto item = shared_.model.vod().catalog()[row.item];
+    const auto &details = shared_.model.vod().details(item.id);
+    auto image = details.poster.empty() ? std::string(item.tvg_logo) : details.poster;
+    return image.empty() ? shared_.model.view.vod_series_cover : image;
+}
+void VodScreen::follow_focus(bool snap, int offset)
+{
+    const auto focus = static_cast<std::size_t>(std::max(shared_.model.view.vod_focus, 0));
+    if (columns() == 1)
+    {
+        list_.window.set_count(rows_.size());
+        if (list_.window.focus() != focus || snap)
+            snap ? list_.window.place(focus, offset >= 0 ? offset : kRows - 1)
+                 : list_.window.set_focus(focus);
+    }
+    else if (columns() > 2)
+    {
+        grid_.fetch(source_);
+        if (static_cast<std::size_t>(grid_.focus()) != focus || snap)
+            snap ? grid_.place(focus, offset >= 0 ? offset : 1) : grid_.set_focus(focus, true);
+    }
+}
+int VodScreen::view_offset() const
+{
+    if (columns() == 1)
+        return static_cast<int>(list_.window.focus() - list_.window.top());
+    return columns() > 2 ? grid_.view_offset() : 0;
+}
+std::string VodScreen::memory_row() const
+{
+    const auto &view = shared_.model.view;
+    if (view.vod_kind < 0)
+        return "overview";
+    return std::to_string(shared_.model.selected_source_id()) + "/" +
+           std::to_string(view.vod_kind) + "/" + view.vod_series + "/" + view.vod_category + "/" +
+           (view.vod_all ? "all" : "") + "/" + view.vod_genre + "/" + view.vod_year + "/" +
+           std::to_string(view.vod_sort) + "?" + view.vod_query;
+}
+std::string VodScreen::identity(const Row &row) const
+{
+    switch (row.kind)
+    {
+    case Kind::item:
+        return "i:" + std::string(shared_.model.vod().catalog()[row.item].id);
+    case Kind::resume:
+        return "r:" + std::string(shared_.model.vod().catalog()[row.item].id);
+    case Kind::category:
+        return "c:" + row.category;
+    default:
+        return "k:" + std::to_string(static_cast<int>(row.kind));
+    }
+}
+int VodScreen::find_identity(std::string_view id) const
+{
+    if (id.size() < 2)
+        return -1;
+    const std::string_view rest = id.substr(2);
+    const auto &catalog = shared_.model.vod().catalog();
+    for (std::size_t i = 0; i < rows_.size(); ++i)
+    {
+        const Row &row = rows_[i];
+        const bool same = id[0] == 'i'   ? row.kind == Kind::item && catalog[row.item].id == rest
+                          : id[0] == 'r' ? row.kind == Kind::resume && catalog[row.item].id == rest
+                          : id[0] == 'c' ? row.kind == Kind::category && row.category == rest
+                                         : identity(row) == id;
+        if (same)
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+void VodScreen::remember_focus()
+{
+    const int focus = shared_.model.view.vod_focus;
+    const Row *row = focused();
+    // Rows read from a list the library has since replaced name nothing until sync().
+    if (row == nullptr || revision_ != shared_.model.vod().revision())
+        return;
+    FocusSpot spot;
+    spot.row = memory_row();
+    spot.item = identity(*row);
+    spot.index = focus;
+    spot.offset = view_offset();
+    synced_item_ = spot.item; // the viewer's moves are the place a list change keeps
+    if (spot.row == remembered_.row && spot.item == remembered_.item &&
+        spot.index == remembered_.index && spot.offset == remembered_.offset)
+        return;
+    if (focus > 0)
+        spot.before = identity(rows_[static_cast<std::size_t>(focus - 1)]);
+    if (static_cast<std::size_t>(focus + 1) < rows_.size())
+        spot.after = identity(rows_[static_cast<std::size_t>(focus + 1)]);
+    remembered_ = spot;
+    shared_.session.focus.remember("vod", std::move(spot));
+}
 int VodScreen::columns() const
 {
     return shared_.model.view.vod_kind < 0                                      ? 2
            : shared_.model.view.vod_kind == static_cast<int>(VodKind::episodes) ? 1
                                                                                 : 5;
 }
-int VodScreen::page_size() const
+bool VodScreen::title_order() const
 {
-    return columns() == 1 ? kRows : columns() * 2;
+    const auto &view = shared_.model.view;
+    return (view.vod_kind == static_cast<int>(VodKind::movies) ||
+            view.vod_kind == static_cast<int>(VodKind::series)) &&
+           (view.vod_sort == 1 || (view.vod_sort == 0 && undated_));
 }
 bool VodScreen::has_letters() const
 {
-    const auto kind = shared_.model.view.vod_kind;
-    return (kind == static_cast<int>(VodKind::movies) ||
-            kind == static_cast<int>(VodKind::series)) &&
-           !rows_.empty() &&
+    // Only a list in title order has its letters together; another sort keeps its order.
+    return title_order() && !rows_.empty() &&
            std::any_of(letter_starts_.begin(), letter_starts_.end(),
                        [](int start) { return start >= 0; });
+}
+std::array<bool, kLetterCount> VodScreen::leads() const
+{
+    return letter_leads_;
+}
+bool VodScreen::letters_worth_opening() const
+{
+    const auto &view = shared_.model.view;
+    return (view.vod_kind == static_cast<int>(VodKind::movies) ||
+            view.vod_kind == static_cast<int>(VodKind::series)) &&
+           !rows_.empty() && widgets::LetterJump::worth_opening(letter_leads_);
 }
 int VodScreen::current_letter() const
 {
     const auto *row = focused();
     if (row && !row->key.empty() && letter_starts_[letter_of_key(row->key)] >= 0)
         return letter_of_key(row->key);
-    for (int letter = 0; letter < kLetterCount; ++letter)
-        if (letter_starts_[letter] >= 0)
-            return letter;
-    return 0;
+    return -1;
+}
+bool VodScreen::hash_last() const
+{
+    const int hash = letter_starts_[0];
+    if (hash < 0)
+        return false;
+    for (int letter = 1; letter < kLetterCount; ++letter)
+        if (letter_starts_[letter] >= 0 && letter_starts_[letter] < hash)
+            return true;
+    return false;
 }
 void VodScreen::enter_letters()
 {
+    // A layer over the list: in title order its sort and scroll stay as they are. Another sort
+    // turns to title order while it is open, on the same title, where it was on screen.
     auto &view = shared_.model.view;
-    const auto row = *focused();
-    // A letter must lead to a continuous group, even after newest-first browsing.
-    if (view.vod_sort != 1)
+    if (!title_order())
     {
+        const Row *row = focused();
+        letters_item_ = row != nullptr ? identity(*row) : std::string();
+        letters_offset_ = view_offset();
+        letters_sort_ = view.vod_sort;
         view.vod_sort = 1;
         sync();
-        const auto kept = std::find_if(rows_.begin(), rows_.end(),
-                                       [&](const Row &candidate)
-                                       {
-                                           return candidate.kind == row.kind &&
-                                                  candidate.item == row.item &&
-                                                  candidate.category == row.category;
-                                       });
-        if (kept != rows_.end())
-            view.vod_focus = static_cast<int>(kept - rows_.begin());
+        if (const int at = find_identity(letters_item_); at >= 0)
+        {
+            view.vod_focus = at;
+            follow_focus(true, letters_offset_);
+        }
+        remember_focus();
     }
-    if (focused()->key.empty() ||
-        (focused()->kind == Kind::category && shared_.model.category_hidden(focused()->category)))
-        view.vod_focus = letter_starts_[current_letter()];
-    top_ = view.vod_focus / columns() * columns();
-    page_dir_ = 0;
-    letters_focused_ = true;
+    letters_.open(current_letter(), leads());
+}
+void VodScreen::restore_order()
+{
+    if (letters_sort_ < 0)
+        return;
+    auto &view = shared_.model.view;
+    view.vod_sort = letters_sort_;
+    letters_sort_ = -1;
+    sync();
+    if (const int at = find_identity(letters_item_); at >= 0)
+    {
+        view.vod_focus = at;
+        follow_focus(true, letters_offset_);
+    }
+    remember_focus();
+}
+void VodScreen::jump_to(int letter)
+{
+    letters_sort_ = -1; // a jump keeps the title order
+    if (letter < 0 || letter >= kLetterCount || letter_starts_[letter] < 0)
+        return;
+    shared_.model.view.vod_focus = letter_starts_[letter];
+    // The letter's first row at the top of the view.
+    const auto at = static_cast<std::size_t>(letter_starts_[letter]);
+    if (columns() == 1)
+        list_.window.place(at, 0);
+    else if (columns() > 2)
+        grid_.place(at, 0);
+    remember_focus(); // a list change in the same frame keeps the jump
 }
 void VodScreen::enter()
 {
-    letters_focused_ = false;
+    letters_.close();
+    if (letters_sort_ >= 0)
+    {
+        shared_.model.view.vod_sort = letters_sort_;
+        letters_sort_ = -1;
+    }
     const auto &view = shared_.model.view;
     if (view.vod_kind >= 0)
         shared_.model.vod().select(static_cast<VodKind>(view.vod_kind), view.vod_series);
@@ -239,10 +462,13 @@ void VodScreen::sync()
                                         catalog[right.item].source_line;
                              return key(left) < key(right);
                          });
+        undated_ = !episodes && std::none_of(items.begin(), items.end(), [&](const Row &item)
+                                             { return vod.added(item.item) != 0; });
         rows_.insert(rows_.end(), std::make_move_iterator(items.begin()),
                      std::make_move_iterator(items.end()));
     }
     letter_starts_.fill(-1);
+    letter_leads_.fill(false);
     if (view.vod_kind == static_cast<int>(VodKind::movies) ||
         view.vod_kind == static_cast<int>(VodKind::series))
     {
@@ -253,7 +479,7 @@ void VodScreen::sync()
                 named.name = row.text;
                 row.key = sort_key(named);
             }
-        if (view.vod_sort == 1)
+        if (title_order())
             std::stable_sort(rows_.begin(), rows_.end(),
                              [](const Row &left, const Row &right)
                              {
@@ -265,13 +491,70 @@ void VodScreen::sync()
             if (!rows_[i].key.empty() &&
                 (rows_[i].kind != Kind::category || !model.category_hidden(rows_[i].category)))
             {
-                auto &start = letter_starts_[letter_of_key(rows_[i].key)];
-                if (start < 0)
-                    start = i;
+                const int letter = letter_of_key(rows_[i].key);
+                letter_leads_[static_cast<std::size_t>(letter)] = true;
+                if (title_order() && letter_starts_[letter] < 0)
+                    letter_starts_[letter] = i;
             }
     }
-    if (!has_letters())
-        letters_focused_ = false;
+    if (letters_.is_open() && !has_letters())
+    {
+        letters_.close();
+        if (letters_sort_ >= 0)
+        {
+            // The list emptied under the letter jump: its own sort again.
+            view.vod_sort = letters_sort_;
+            letters_sort_ = -1;
+            sync();
+            return;
+        }
+    }
+    // ---- where the focus goes ----
+    // Another list (a level, a filter, a search begun or cleared) opens at its own place, or
+    // its remembered neighbour; a new search at its first result. The same list keeps its
+    // focused row where it went, and its scroll unless that row moved.
+    const std::string row = memory_row();
+    const bool new_row = row != synced_row_;
+    const int before = view.vod_focus;
+    int offset = -1;
+    const auto position = [this](std::string_view id) { return find_identity(id); };
+    const int count = static_cast<int>(rows_.size());
+    if (new_row)
+    {
+        const bool new_search =
+            !synced_row_.empty() && !view.vod_query.empty() && view.vod_query != synced_query_;
+        const FocusSpot *spot = new_search ? nullptr : shared_.session.focus.find("vod", row);
+        if (spot != nullptr && count > 0)
+        {
+            view.vod_focus = FocusMemory::seek(*spot, count, position);
+            offset = spot->offset;
+        }
+        else if (new_search)
+            view.vod_focus = 0;
+        else if (!synced_item_.empty() && count > 0)
+        {
+            // A list without a place of its own (another sort, a filter): the same title.
+            FocusSpot same;
+            same.item = synced_item_;
+            same.index = view.vod_focus;
+            view.vod_focus = FocusMemory::seek(same, count, position);
+        }
+    }
+    else if (!synced_item_.empty() && count > 0)
+    {
+        const bool same = view.vod_focus >= 0 && view.vod_focus < count &&
+                          identity(rows_[static_cast<std::size_t>(view.vod_focus)]) == synced_item_;
+        // Continue arriving above the first row takes the top: the viewer was at the top.
+        const bool continue_on_top = before == 0 && rows_.front().kind == Kind::resume;
+        if (!same && !continue_on_top)
+        {
+            FocusSpot spot = remembered_.row == row ? remembered_ : FocusSpot{};
+            spot.item = synced_item_;
+            spot.index = view.vod_focus;
+            view.vod_focus = FocusMemory::seek(spot, count, position);
+            offset = view_offset();
+        }
+    }
     if (details_open_)
     {
         const auto found = std::find_if(
@@ -283,18 +566,35 @@ void VodScreen::sync()
             view.vod_focus = static_cast<int>(found - rows_.begin());
     }
     view.vod_focus = std::clamp(view.vod_focus, 0, std::max(0, static_cast<int>(rows_.size()) - 1));
-    top_ = std::max(0, (view.vod_focus / columns() - (columns() == 1 ? kRows - 1 : 1)) * columns());
+    grid_.invalidate();
+    list_.window.invalidate();
+    // A glide under way and the scroll stay, unless the list or the focused row changed.
+    follow_focus(new_row || view.vod_focus != before || offset >= 0, offset);
+    synced_row_ = row;
+    synced_query_ = view.vod_query;
+    synced_item_ = focused() != nullptr ? identity(*focused()) : std::string();
     revision_ = vod.revision();
     model_revision_ = model.revision();
     counts_revision_ = model.search_revision();
 }
-void VodScreen::update()
+void VodScreen::update(float dt)
 {
     shared_.model.set_vod_overview(shared_.model.view.vod_kind < 0);
     if (revision_ != shared_.model.vod().revision() ||
         model_revision_ != shared_.model.revision() ||
         counts_revision_ != shared_.model.search_revision())
         sync();
+    const bool reduced = shared_.settings.reduced_motion;
+    follow_focus(false);
+    if (columns() == 1)
+        list_.update(dt, reduced, source_);
+    else if (columns() > 2)
+    {
+        grid_.set_active(shared_.screen_focused && !letters_.is_open());
+        grid_.update(dt, reduced);
+        grid_.fetch(source_);
+    }
+    remember_focus();
 }
 void VodScreen::refresh()
 {
@@ -326,13 +626,18 @@ bool VodScreen::back()
         filters_open_ = false;
         return true;
     }
-    if (letters_focused_)
+    if (letters_.back())
     {
-        letters_focused_ = false;
+        restore_order();
         return true;
     }
     if (!view.vod_query.empty())
+    {
+        // sync() takes the list back to its place before the search.
         view.vod_query.clear();
+        sync();
+        return true;
+    }
     else if (view.vod_all)
         view.vod_all = false;
     else if (!view.vod_category.empty())
@@ -358,6 +663,12 @@ bool VodScreen::back()
 }
 void VodScreen::handle(const InputFrame &input, ui::Feedback &feedback)
 {
+    handle_input(input, feedback);
+    // A list change later in the frame keeps what the viewer did, not the place before.
+    remember_focus();
+}
+void VodScreen::handle_input(const InputFrame &input, ui::Feedback &feedback)
+{
     auto &model = shared_.model;
     auto &view = model.view;
     if (filters_open_)
@@ -380,35 +691,20 @@ void VodScreen::handle(const InputFrame &input, ui::Feedback &feedback)
             return;
         details_open_ = false;
     }
-    if (input.is_pressed(Action::r3) && view.vod_kind >= 0)
+    // The letter jump is a layer: it has the controller while it is open.
+    if (letters_.is_open())
     {
-        letters_focused_ = false;
-        filters_open_ = true;
-        filter_focus_ = 0;
+        const int letter = letters_.handle(input, feedback);
+        if (letter >= 0)
+            jump_to(letter);
+        else if (!letters_.is_open())
+            restore_order();
         return;
     }
-    if (letters_focused_)
+    if (input.is_pressed(Action::r3) && view.vod_kind >= 0)
     {
-        if (input.nav == Direction::left || input.is_pressed(Action::confirm))
-        {
-            letters_focused_ = false;
-            feedback.play(audio::Cue::focus);
-        }
-        else if (input.nav == Direction::up || input.nav == Direction::down)
-        {
-            const int step = input.nav == Direction::down ? 1 : -1;
-            int letter = current_letter() + step;
-            while (letter >= 0 && letter < kLetterCount && letter_starts_[letter] < 0)
-                letter += step;
-            if (letter >= 0 && letter < kLetterCount)
-            {
-                view.vod_focus = letter_starts_[letter];
-                top_ = view.vod_focus / columns() * columns();
-                feedback.play(audio::Cue::focus);
-            }
-            else if (!input.nav_repeat)
-                feedback.play(audio::Cue::error);
-        }
+        filters_open_ = true;
+        filter_focus_ = 0;
         return;
     }
     if (input.is_pressed(Action::west) && focused() && focused()->kind == Kind::item)
@@ -456,63 +752,59 @@ void VodScreen::handle(const InputFrame &input, ui::Feedback &feedback)
         return;
     }
     const auto old = view.vod_focus;
-    if (input.nav == Direction::right && !input.nav_repeat && has_letters() &&
+    if (input.nav == Direction::right && !input.nav_repeat && letters_worth_opening() &&
         (view.vod_focus % columns() == columns() - 1 ||
          view.vod_focus + 1 == static_cast<int>(rows_.size())))
     {
         enter_letters();
-        feedback.play(audio::Cue::focus);
+        feedback.play(audio::Cue::open, 1.03f);
         return;
     }
-    if (input.nav == Direction::up)
-        view.vod_focus -= columns();
-    if (input.nav == Direction::down)
-        view.vod_focus += columns();
-    if (input.nav == Direction::left && view.vod_focus % columns() > 0)
-        --view.vod_focus;
-    if (input.nav == Direction::right && view.vod_focus % columns() + 1 < columns())
-        ++view.vod_focus;
-    // L2 and R2 turn a page; held, they keep turning: after 0.4 s every
-    // 0.12 s, after 1.6 s every 0.07 s, then two, four and eight pages a turn
-    // (a provider's "all movies" is tens of thousands of rows).
+    follow_focus(false);
+    bool sounded = false; // the grid plays its own cues, as Live TV's does
+    if (columns() == 1)
     {
-        const double now =
-            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
-                .count();
-        const int pressed = input.is_pressed(Action::jump_next)   ? 1
-                            : input.is_pressed(Action::jump_prev) ? -1
-                                                                  : 0;
-        const int held = input.is_held(Action::jump_next)   ? 1
-                         : input.is_held(Action::jump_prev) ? -1
-                                                            : 0;
-        int pages = 0;
-        if (pressed != 0)
+        // Up at the top is the app's (the tab bar); the list never wraps.
+        const widgets::ListEvent event = list_.handle(input);
+        if (event == widgets::ListEvent::refused && !input.nav_repeat)
+            feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
+        if (event == widgets::ListEvent::ended)
         {
-            page_dir_ = pressed;
-            page_started_ = now;
-            page_due_ = 0.40;
-            pages = pressed;
+            feedback.play(audio::Cue::error, 0.8f, 0.0f, 0.3f); // a short bump
+            feedback.rumble(0.1f, 0.05f);
         }
-        else if (held == 0 || held != page_dir_)
-            page_dir_ = 0;
-        else if (now - page_started_ >= page_due_)
+        if (list_.paged() != 0)
         {
-            const double hold = now - page_started_;
-            page_due_ += hold >= 1.6 ? 0.07 : 0.12;
-            pages = held * (hold >= 7.0 ? 8 : hold >= 5.0 ? 4 : hold >= 3.0 ? 2 : 1);
+            feedback.play(audio::Cue::tab, list_.paged() > 0 ? 0.96f : 1.04f, 0.0f,
+                          list_.page_held() ? 0.5f : 1.0f);
+            sounded = true;
         }
-        view.vod_focus += pages * page_size();
+        view.vod_focus = static_cast<int>(list_.window.focus());
+    }
+    else if (columns() > 2)
+    {
+        // Moves and L2/R2 pages; no edge wraps.
+        grid_.handle(input, feedback);
+        view.vod_focus = grid_.focus();
+        sounded = true;
+    }
+    else
+    {
+        // The two cards of the overview: a short menu, as before.
+        if (input.nav == Direction::up)
+            view.vod_focus -= columns();
+        if (input.nav == Direction::down)
+            view.vod_focus += columns();
+        if (input.nav == Direction::left && view.vod_focus % columns() > 0)
+            --view.vod_focus;
+        if (input.nav == Direction::right && view.vod_focus % columns() + 1 < columns())
+            ++view.vod_focus;
     }
     view.vod_focus = std::clamp(view.vod_focus, 0, std::max(0, static_cast<int>(rows_.size()) - 1));
-    if (old != view.vod_focus)
+    if (old != view.vod_focus && !sounded)
         feedback.play(audio::Cue::focus);
-    if (view.vod_focus < top_)
-        top_ = view.vod_focus / columns() * columns();
-    if (view.vod_focus >= top_ + page_size())
-        top_ = (view.vod_focus / columns() - (columns() == 1 ? kRows - 1 : 1)) * columns();
     if (!input.is_pressed(Action::confirm) || !focused() || !model.vod().available())
         return;
-    letters_focused_ = false;
     const auto row = *focused();
     if (row.count == 0)
         return;
@@ -567,25 +859,59 @@ void VodScreen::handle(const InputFrame &input, ui::Feedback &feedback)
 }
 std::vector<ArtWant> VodScreen::image_urls() const
 {
+    // The focused title first, then the window: what is in view and the page ahead.
     std::vector<ArtWant> urls;
-    const auto add = [&](const Row &row)
+    const auto add = [&](std::string image)
     {
-        if (!shows_a_title(row))
-            return;
-        const auto item = shared_.model.vod().catalog()[row.item];
-        const auto &details = shared_.model.vod().details(item.id);
-        auto image = details.poster.empty() ? std::string(item.tvg_logo) : details.poster;
-        if (image.empty())
-            image = shared_.model.view.vod_series_cover;
         if (!image.empty() && std::none_of(urls.begin(), urls.end(),
                                            [&](const ArtWant &want) { return want.url == image; }))
             urls.emplace_back(std::move(image), ArtRole::poster);
     };
     if (const auto *row = focused())
-        add(*row);
-    for (int i = top_; i < int(rows_.size()) && i < top_ + page_size(); ++i)
-        add(rows_[i]);
+        add(art_of(*row));
+    if (columns() > 2)
+        for (std::string &url : grid_.art())
+            add(std::move(url));
+    else if (columns() == 1)
+        for (std::string &url : list_.window.art())
+            add(std::move(url));
     return urls;
+}
+void VodScreen::draw_poster(ui::Canvas &canvas, const Row &row, const Rect &box, float ring) const
+{
+    const auto &model = shared_.model;
+    const auto &fonts = canvas.fonts;
+    auto &draw = canvas.list;
+    const auto &theme = shared_.theme;
+    const auto colors = art_colors(row.text);
+    if (ring > 0.0f)
+        draw_focus(draw, box, 12, FocusKind::large, ring);
+    draw.bordered_rect(box, 12, theme.surface, 1.0f, theme.outline);
+    const std::string url = art_of(row);
+    const ImageTexture image = url.empty() ? ImageTexture{} : shared_.images.find(url);
+    if (image.id)
+    {
+        const float scale = std::min((box.w - 8) / image.width, (box.h - 8) / image.height);
+        const float w = image.width * scale, h = image.height * scale;
+        draw.image(image.id, {box.cx() - w / 2, box.cy() - h / 2, w, h}, {0, 0, 1, 1}, kWhite);
+    }
+    else
+    {
+        draw.rounded_rect({box.x + 8, box.y + 8, box.w - 16, box.h - 16}, 8,
+                          colors.bottom.with_alpha(0.45f));
+        draw.rounded_rect({box.x + 23, box.y + 26, box.w - 46, box.h - 52}, 5,
+                          tone::panel_lit.with_alpha(0.8f));
+        iptv::Channel named;
+        named.name = row.text;
+        const auto initials = monogram(named);
+        const auto &font = face_for(fonts, fonts.display, initials);
+        ui::text(draw, font, readable(font, initials), box.cx(), box.cy() + 16, 52, tone::accent,
+                 gfx::Align::center);
+        ui::text(draw, fonts.regular,
+                 shows_a_title(row) ? tr("Artwork unavailable") : tr("Collection"), box.cx(),
+                 box.y + box.h - 34, 16, theme.text_muted, gfx::Align::center);
+    }
+    (void)model;
 }
 void VodScreen::draw(ui::Canvas &canvas) const
 {
@@ -596,7 +922,7 @@ void VodScreen::draw(ui::Canvas &canvas) const
     const auto &theme = shared_.theme;
     // The one ring: on the list's item unless a panel or the letters have the focus.
     const bool ringed =
-        shared_.screen_focused && !filters_open_ && !details_open_ && !letters_focused_;
+        shared_.screen_focused && !filters_open_ && !details_open_ && !letters_.is_open();
     const auto white = theme.text;
     const auto muted = theme.text_muted;
     const auto accent = tone::accent;
@@ -624,45 +950,6 @@ void VodScreen::draw(ui::Canvas &canvas) const
     ui::text(draw, location_face,
              location_face.font->fit(readable(location_face, location), 21, 1160), kMargin, 252, 21,
              muted);
-    const auto poster = [&](const Row &row, Rect box, bool selected)
-    {
-        const auto colors = art_colors(row.text);
-        if (selected && ringed)
-            draw_focus(draw, box, 12, FocusKind::large, shared_.focus_pop.value());
-        draw.bordered_rect(box, 12, panel, 1.0f, theme.outline);
-        ImageTexture image;
-        if (shows_a_title(row))
-        {
-            const auto item = model.vod().catalog()[row.item];
-            const auto &detail = model.vod().details(item.id);
-            const auto url =
-                detail.poster.empty() ? item.tvg_logo : std::string_view(detail.poster);
-            image =
-                shared_.images.find(url.empty() ? std::string_view(view.vod_series_cover) : url);
-        }
-        if (image.id)
-        {
-            const float scale = std::min((box.w - 8) / image.width, (box.h - 8) / image.height);
-            const float w = image.width * scale, h = image.height * scale;
-            draw.image(image.id, {box.cx() - w / 2, box.cy() - h / 2, w, h}, {0, 0, 1, 1}, kWhite);
-        }
-        else
-        {
-            draw.rounded_rect({box.x + 8, box.y + 8, box.w - 16, box.h - 16}, 8,
-                              colors.bottom.with_alpha(0.45f));
-            draw.rounded_rect({box.x + 23, box.y + 26, box.w - 46, box.h - 52}, 5,
-                              tone::panel_lit.with_alpha(0.8f));
-            iptv::Channel named;
-            named.name = row.text;
-            const auto initials = monogram(named);
-            const auto &font = face_for(fonts, fonts.display, initials);
-            ui::text(draw, font, readable(font, initials), box.cx(), box.cy() + 16, 52, accent,
-                     gfx::Align::center);
-            ui::text(draw, fonts.regular,
-                     shows_a_title(row) ? tr("Artwork unavailable") : tr("Collection"), box.cx(),
-                     box.y + box.h - 34, 16, muted, gfx::Align::center);
-        }
-    };
     if (view.vod_kind < 0)
     {
         ui::text(draw, fonts.regular, tr("Choose what to watch."), kMargin, 300, 25, muted);
@@ -690,17 +977,7 @@ void VodScreen::draw(ui::Canvas &canvas) const
     }
     else if (columns() > 1)
     {
-        for (int i = top_; i < int(rows_.size()) && i < top_ + page_size(); ++i)
-        {
-            const auto &row = rows_[i];
-            const int slot = i - top_;
-            const float x = kMargin + (slot % columns()) * 232.0f;
-            const float y = 282 + (slot / columns()) * 332.0f;
-            poster(row, {x, y, 208, 260}, i == view.vod_focus && !letters_focused_);
-            const auto &font = face_for(fonts, fonts.semibold, row.text);
-            ui::paragraph(draw, font, readable(font, row.text), x, y + 288, 21, 208, 25,
-                          i == view.vod_focus ? white : muted, 2);
-        }
+        grid_.draw(canvas);
         draw.rounded_rect({1320, 282, 504, 610}, 18, panel);
         if (const auto *row = focused())
         {
@@ -737,29 +1014,12 @@ void VodScreen::draw(ui::Canvas &canvas) const
                      row->kind == Kind::item && view.vod_kind == 0 ? tr("Watch movie") : tr("Open"),
                      1352, 848, 24, white);
         }
-        ui::text(draw, fonts.mono,
-                 rows_.empty() ? "0 / 0"
-                               : locale::isolate(locale::number(view.vod_focus + 1) + " / " +
-                                                 locale::number(rows_.size())),
-                 1232, 951, 19, muted, gfx::Align::right);
     }
     else
     {
-        for (int i = top_; i < int(rows_.size()) && i < top_ + kRows; ++i)
-        {
-            const auto &row = rows_[i];
-            const float y = 288 + (i - top_) * 85.0f;
-            const bool selected = i == view.vod_focus;
-            if (selected && ringed)
-                draw_focus(draw, {kMargin, y, 1110, 75}, 12, FocusKind::stacked,
-                           shared_.focus_pop.value());
-            draw.rounded_rect({kMargin, y, 1110, 75}, 12, selected ? lit : panel);
-            const auto &font = face_for(fonts, fonts.semibold, row.text);
-            ui::text(draw, font, font.font->fit(readable(font, row.text), 25, 1040), kMargin + 24,
-                     y + 46, 25, selected ? white : muted);
-        }
+        list_.draw(draw, fonts, ringed, shared_.focus_pop.value());
         if (const auto *row = focused(); row && shows_a_title(*row))
-            poster(*row, {1350, 300, 350, 470}, false); // a preview: the focus is on the row
+            draw_poster(canvas, *row, {1350, 300, 350, 470}, 0.0f); // the focus is on the row
     }
     if (rows_.empty())
         ui::text(draw, fonts.regular,
@@ -771,6 +1031,13 @@ void VodScreen::draw(ui::Canvas &canvas) const
              muted);
     if (has_letters())
         draw_letters(canvas);
+    if (letters_.is_open())
+    {
+        draw.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::black.with_alpha(0.5f));
+        letters_.draw(draw, fonts, tr("Jump to a letter"),
+                      shared_.screen_focused ? shared_.focus_pop.value() : 0.0f,
+                      letters_sort_ >= 0 ? tr("Sorted by title") : std::string_view{});
+    }
     if (details_open_)
         draw_details(canvas);
     if (filters_open_)
@@ -781,33 +1048,28 @@ void VodScreen::draw_letters(ui::Canvas &canvas) const
     auto &draw = canvas.list;
     const auto accent = tone::accent;
     const auto muted = shared_.theme.text_muted;
-    ui::text(draw, canvas.fonts.semibold, "A–Z", kLetterX, 268, 14, muted, gfx::Align::center);
-    const int selected = current_letter();
+    const int selected = current_letter(); // none on "Browse all"
+    const bool last = hash_last();
     for (int letter = 0; letter < kLetterCount; ++letter)
     {
-        const float y = kLetterTop + letter * kLetterPitch;
+        const int slot = !last ? letter : letter == 0 ? kLetterCount - 1 : letter - 1;
+        const float y = kLetterTop + static_cast<float>(slot) * kLetterPitch;
         const bool available = letter_starts_[letter] >= 0;
+        // Where the list is; the letter jump (Right from the last column) does the jumping.
         const bool active = available && letter == selected;
-        if (active && letters_focused_ && shared_.screen_focused)
-            draw_focus(draw, {kLetterX - 17, y - 12, 34, 25}, 8, FocusKind::small,
-                       shared_.focus_pop.value());
         if (active)
-            draw.rounded_rect({kLetterX - 15, y - 10, 30, 21}, 7,
-                              letters_focused_ ? accent : kWhite.with_alpha(0.16f));
+            draw.rounded_rect({kLetterX - 17, y - 11, 34, 22}, 7, kWhite.with_alpha(0.16f));
         const char label[]{letter_char(letter), '\0'};
-        ui::text(draw, canvas.fonts.semibold, label, kLetterX, baseline_for(y, 17), 17,
-                 active && letters_focused_ ? tone::ink
-                 : active                   ? accent
-                                            : muted.with_alpha(available ? 0.9f : 0.25f),
+        ui::text(draw, canvas.fonts.semibold, label, kLetterX, baseline_for(y, kLetterText),
+                 kLetterText, active ? accent : muted.with_alpha(available ? 0.9f : 0.25f),
                  gfx::Align::center);
     }
 }
 int VodScreen::hints(ui::Hint *out, int capacity) const
 {
-    if (letters_focused_)
+    if (letters_.is_open())
     {
-        const ui::Hint hints[] = {{ui::Button::dpad, tr("Choose letter")},
-                                  {ui::Button::cross, tr("Back to titles")},
+        const ui::Hint hints[] = {{ui::Button::cross, tr("Choose")},
                                   {ui::Button::circle, tr("Back")}};
         const int count = std::min(capacity, static_cast<int>(std::size(hints)));
         std::copy_n(hints, count, out);
