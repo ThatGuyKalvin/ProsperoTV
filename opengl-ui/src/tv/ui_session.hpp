@@ -6,12 +6,13 @@
 
 #include "tv/art_service.hpp"
 #include "tv/focus_memory.hpp"
+#include "tv/messages.hpp"
 
 namespace ptv
 {
 
 // Made once beside the Model and given to every App by reference. It never
-// points into an App; messages move in later.
+// points into an App.
 class UiSession
 {
   public:
@@ -38,6 +39,8 @@ class UiSession
     FocusMemory focus;
     // Each App resumes it and suspends it as it goes (App::~App).
     ArtService art;
+    // Acknowledgements, corner timers, the toast and dialogs not yet answered.
+    MessageState messages;
 
   private:
     bool attached_ = false;

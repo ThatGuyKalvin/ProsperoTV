@@ -96,10 +96,23 @@ struct Notice
     Level level = Level::ready;
     NoticeCode code = NoticeCode::text;
     std::vector<std::string> args; // put into the code's wording
-    std::string title;             // NoticeCode::text: said as they are
+    std::string title;             // worded as it is taken
     std::string body;
-    float seconds = 0.0f; // how long it stays; 0: as long as notices usually do
     std::vector<StatusLine<ModelStatus>> lines{}; // put into the code's wording
+    bool own = false;          // the viewer asked for what it reports (Refresh)
+    std::string channel;       // a reminder's channel, to watch
+    std::int64_t source = 0;   // the saved source it is about (the one in use when raised)
+    std::int64_t ends_unix = 0; // a programme's end: past it, what it offers is gone
+    std::int64_t job = 0;       // the recording it is about
+};
+
+// What the status corner reads: any refresh running, failures so far, the last one offline.
+struct SourcesHealthView
+{
+    bool refreshing = false;
+    std::uint32_t finished = 0; // refreshes ended since the Model opened its folder
+    bool failed = false;        // how the last one ended
+    bool offline = false;       // the last refresh found no network
 };
 
 // The last channel that would not open.
@@ -268,6 +281,8 @@ class Model final : private jobs::Policy
     // The same, and the keyboard is up; says why not.
     bool source_form_allowed();
     bool playback_allowed() const;
+    // Why the viewing limits hold playback now (an English key), or null.
+    const char *viewing_reason() const;
     bool viewing_tick(bool active);
     // Installed even without OSD fonts; 2 asks the native player to stop.
     int viewing_control()
@@ -408,6 +423,8 @@ class Model final : private jobs::Policy
     }
     void edit_saved_source(std::int64_t id);
     bool edit_source_http(std::int64_t id);
+    // Its user agent or referrer is longer than the keyboard holds: edited from the phone.
+    bool http_needs_phone(std::int64_t id) const;
     bool set_source_user_agent(std::int64_t id, const std::string &user_agent);
     bool remove_source(std::int64_t id);
     bool set_schedule(std::int64_t id, RefreshSchedule schedule);
@@ -848,8 +865,27 @@ class Model final : private jobs::Policy
     // Opens the form of a source (the address, or the three account fields).
     // A download asks too (asked false): then a draft is left waiting.
     void edit_source(iptv::SourceKind source, bool asked = true);
-    // Downloads the source in use again.
-    void refresh();
+    // Downloads the source in use again; `asked`: the viewer pressed Refresh.
+    void refresh(bool asked = false);
+    // What a source's own row says after its last refresh, until it is refreshed again.
+    struct SourceRowState
+    {
+        enum class Kind : std::uint8_t
+        {
+            none,
+            sign_in,   // the account was refused
+            refresh,   // the list did not come
+            not_saved, // it came, but storage refused the copy
+        };
+        Kind kind = Kind::none;
+        std::uint64_t list_unix = 0; // the list still shown, when it was saved (0: none)
+    };
+    SourceRowState source_row_state(std::int64_t id) const
+    {
+        return id == row_state_source_ ? row_state_ : SourceRowState{};
+    }
+    // A channel the parental controls hold back, rather than one that is gone.
+    bool channel_locked(std::string_view channel_id) const;
     // When the catalog on screen was saved (seconds since 1970; 0: unknown).
     std::uint64_t saved_unix() const
     {
@@ -878,8 +914,10 @@ class Model final : private jobs::Policy
     std::string catalog_error() const;
     // worded in status_text.cpp; moves to the presenter in L3
     std::vector<Notice> take_notices();
-    // Something the app itself has to say (a newer version exists).
-    void announce(Level level, std::string title, std::string body, float seconds);
+    SourcesHealthView sources_health() const
+    {
+        return {refreshing(), refresh_finished_, refresh_failed_, refresh_offline_};
+    }
 
     ViewState view;
     SleepTimer sleep_timer;
@@ -929,7 +967,7 @@ class Model final : private jobs::Policy
         confirm,
         unlock
     };
-    void ask_pin();
+    void ask_pin(std::optional<NoticeCode> problem = std::nullopt);
     void answer_pin(const std::string &text);
     void clear_pin();
     void parental_changed();
@@ -957,10 +995,9 @@ class Model final : private jobs::Policy
     void rebuild_visible();
     void set_status(ModelStatus label, Level level);
     void set_source_text(StatusLine<ModelStatus> title, StatusLine<ModelStatus> detail);
-    void notify(Level level, std::string title, std::string body = {});
+    // Every notice is a code: NoticeRoutes (presenter) picks how it is shown.
     void notify(Level level, NoticeCode code, std::vector<std::string> args = {},
                 std::vector<StatusLine<ModelStatus>> lines = {});
-    void announce(Level level, NoticeCode code, std::vector<std::string> args, float seconds);
     void warn_account_expiry();
     void apply_source_http(PlayRequest &request) const;
     // ---- the source forms (FormFlow) ----
@@ -1462,6 +1499,13 @@ class Model final : private jobs::Policy
     bool catalog_failed_ = false;
     StatusLine<ModelStatus> catalog_error_;
     std::vector<Notice> notices_;
+    std::uint32_t refresh_finished_ = 0;
+    bool refresh_failed_ = false; // the last refresh's outcome
+    bool refresh_offline_ = false;
+    bool refresh_asked_ = false;   // the running refresh is the viewer's
+    bool refresh_requeue_ = false; // the viewer's refresh, stopped by playback: asked again on open
+    std::int64_t row_state_source_ = 0;
+    SourceRowState row_state_;
 };
 
 } // namespace ptv

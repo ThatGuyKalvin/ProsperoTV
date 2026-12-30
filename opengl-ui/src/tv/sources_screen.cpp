@@ -8,8 +8,10 @@
 #include "tv/locale_format.hpp"
 #include "tv/persisted_text.hpp"
 #include "tv/source_text.hpp"
+#include "tv/status_text.hpp"
 #include "tv/stream_sniff.hpp"
 #include "tv/platform.hpp"
+#include "tv/widgets/field_message.hpp"
 #include "tv/widgets/focus.hpp"
 
 #include <algorithm>
@@ -48,6 +50,38 @@ bool needs_setup(const SavedSource *source)
 bool removable_source(const SavedSource *source)
 {
     return source != nullptr && source->id > 1 && source->kind != 0 && !source->url.empty();
+}
+
+// What a refused press says while an update runs: the in-place notice's sentence.
+std::string busy_reason(NoticeCode code)
+{
+    Notice notice;
+    notice.level = Level::warning;
+    notice.code = code;
+    return notice_text(notice).body;
+}
+
+// A refresh's outcome on its source's row: no codes, the list still shown and its date.
+std::string row_state_text(const Model::SourceRowState &state)
+{
+    using Kind = Model::SourceRowState::Kind;
+    const auto now = static_cast<std::int64_t>(platform::unix_time());
+    const std::string date =
+        state.list_unix ? locale::day_month(static_cast<std::int64_t>(state.list_unix), now) : "";
+    switch (state.kind)
+    {
+    case Kind::sign_in:
+        return date.empty() ? std::string(tr("Couldn't sign in"))
+                            : locale::fill(tr("Couldn't sign in \xc2\xb7 List from %s"), {date});
+    case Kind::refresh:
+        return date.empty() ? std::string(tr("Couldn't refresh"))
+                            : locale::fill(tr("Couldn't refresh \xc2\xb7 List from %s"), {date});
+    case Kind::not_saved:
+        return tr("List not saved \xc2\xb7 The console's storage refused it");
+    case Kind::none:
+        break;
+    }
+    return {};
 }
 
 // "5 min ago" from a time in seconds since 1970.
@@ -155,6 +189,7 @@ void SourcesScreen::sync()
 {
     const int focus = list_.focus();
     const auto &model = shared_.model;
+    const bool busy = model.refreshing();
     std::vector<ui::ListItem> rows;
     ids_.clear();
     for (const auto &source : model.saved_sources())
@@ -217,6 +252,18 @@ void SourcesScreen::sync()
             else if (!active.empty() && active != first)
                 status.insert(status.begin() + 1, tr("Using a backup address"));
         }
+        // What its last refresh came to, and its notes, come first; an update running says so
+        // instead, and the row takes no Cross until it ends.
+        for (const auto &note : shared_.messages.sources_notes(source.id))
+            status.insert(status.begin(), note);
+        if (const auto state = model.source_row_state(source.id);
+            state.kind != Model::SourceRowState::Kind::none)
+            status.insert(status.begin(), row_state_text(state));
+        if (busy)
+        {
+            status = {tr("Updating\xe2\x80\xa6")};
+            row.disabled = true;
+        }
         // Room beside the badge and dot; the least important facts, last, are dropped first.
         const auto &font = shared_.fonts.regular;
         float room = kList.w - 2 * list_.style.padding - list_.style.focus_shift - 24;
@@ -278,6 +325,11 @@ void SourcesScreen::sync()
         if (ids_[at] <= -1 && ids_[at] >= -5 &&
             model.form().draft(kinds[-ids_[at] - 1], 0) != nullptr)
             rows[at].value = tr("Draft");
+        if (busy && ids_[at] <= -1 && ids_[at] >= -5)
+        {
+            rows[at].subtitle = tr("Updating\xe2\x80\xa6");
+            rows[at].disabled = true;
+        }
     }
     ui::ListItem usb;
     usb.title = tr("Find playlists on USB");
@@ -296,6 +348,8 @@ void SourcesScreen::sync()
     list_.set_items(std::move(rows));
     list_.set_focus(std::clamp(focus, 0, static_cast<int>(ids_.size()) - 1), true);
     seen_revision_ = model.revision();
+    seen_busy_ = busy;
+    seen_notes_ = shared_.messages.notes_serial();
     seen_hosts_ = host_signature();
 }
 
@@ -335,6 +389,40 @@ std::vector<SourcesScreen::Act> SourcesScreen::menu_rows() const
     if (removable_source(source))
         rows.push_back(Act::remove);
     return rows;
+}
+
+bool SourcesScreen::busy_act(Act act) const
+{
+    if (!shared_.model.refreshing())
+        return false;
+    return act == Act::edit || act == Act::guide || act == Act::http || act == Act::remove;
+}
+
+std::string SourcesScreen::refusal_reason() const
+{
+    if (!shared_.model.refreshing())
+        return {};
+    if (in_menu())
+    {
+        const auto rows = menu_rows();
+        const auto at = static_cast<std::size_t>(std::max(action_, 0));
+        if (at >= rows.size() || !busy_act(rows[at]))
+            return {};
+        return busy_reason(rows[at] == Act::remove ? NoticeCode::update_running_choose
+                                                   : NoticeCode::update_running_edit);
+    }
+    const auto focus = static_cast<std::size_t>(std::max(list_.focus(), 0));
+    if (focus >= list_.items().size() || !list_.items()[focus].disabled)
+        return {};
+    return busy_reason(ids_[focus] < 0 ? NoticeCode::update_running_edit
+                                       : NoticeCode::update_running_choose);
+}
+
+bool SourcesScreen::try_again(std::int64_t id) const
+{
+    const auto &model = shared_.model;
+    return id == model.selected_source_id() && !model.refreshing() &&
+           model.source_row_state(id).kind != Model::SourceRowState::Kind::none;
 }
 
 void SourcesScreen::open_menu(std::int64_t id)
@@ -412,6 +500,12 @@ void SourcesScreen::handle_menu(const InputFrame &input, ui::Feedback &feedback)
     }
     if (input.is_pressed(Action::confirm))
     {
+        // Refused while an update runs; the panel says why.
+        if (busy_act(rows[static_cast<std::size_t>(action_)]))
+        {
+            feedback.play(audio::Cue::error);
+            return;
+        }
         if (!on_remove)
             feedback.play(audio::Cue::select);
         run(rows[static_cast<std::size_t>(action_)], menu_source_, feedback);
@@ -450,8 +544,8 @@ void SourcesScreen::handle(const InputFrame &input, ui::Feedback &feedback)
             const bool ok = model.set_guide_timing(timing_source_, timing.first, timing.second);
             feedback.play(ok ? audio::Cue::select : audio::Cue::error);
             if (!ok)
-                model.announce(Level::warning, tr("Guide timing could not be saved"),
-                               tr("Wait for downloads to finish and unlock parental controls."), 4);
+                shared_.messages.block(tr("Guide timing could not be saved"),
+                     tr("Wait for downloads to finish and unlock parental controls."));
             sync_timing();
         }
         else
@@ -507,6 +601,8 @@ void SourcesScreen::handle(const InputFrame &input, ui::Feedback &feedback)
         }
         else if (id < 0)
             model.add_source(static_cast<iptv::SourceKind>(-id));
+        else if (try_again(id))
+            model.refresh(true);
         else
             model.use_saved_source(id);
     }
@@ -535,7 +631,9 @@ void SourcesScreen::run(Act act, std::int64_t id, ui::Feedback &feedback)
             const auto next =
                 static_cast<RefreshSchedule>((static_cast<int>(source->schedule) + 1) % 3);
             if (!model.set_schedule(id, next))
-                model.announce(Level::error, tr("The schedule could not be saved"), "", 3);
+                shared_.messages.block(
+                    tr("The schedule could not be saved"),
+                    tr("Wait for downloads to finish and unlock parental controls."));
             sync();
         }
         return;
@@ -577,13 +675,18 @@ void SourcesScreen::run(Act act, std::int64_t id, ui::Feedback &feedback)
             ui::ListItem row;
             row.title = titles[i];
             row.subtitle = i > 1 ? kUserAgents[i] : i == 1 ? tr("Leave empty for the default") : "";
-            row.disabled = i == 0 && !model.keyboard_ready();
+            // Too long for the keyboard: the row says where it is edited, and takes no Cross.
+            const bool phone = i == 0 && model.http_needs_phone(id);
+            if (phone)
+                row.subtitle = tr("Edit long HTTP settings from the paired phone");
+            row.disabled = i == 0 && (!model.keyboard_ready() || phone);
             if (i && source->user_agent == kUserAgents[i])
                 row.badge = tr("In use");
             choices.push_back(std::move(row));
         }
         user_agents_.set_items(std::move(choices));
-        user_agents_.set_focus(model.keyboard_ready() ? 0 : 1, true);
+        user_agents_.set_focus(model.keyboard_ready() && !model.http_needs_phone(id) ? 0 : 1,
+                               true);
         user_agents_.enter();
         return;
     }
@@ -609,9 +712,11 @@ void SourcesScreen::remove(std::int64_t id, ui::Feedback &feedback)
     if (!removed && updating)
         return;
     feedback.play(removed ? audio::Cue::select : audio::Cue::error);
-    model.announce(removed ? Level::ready : Level::error,
-                   tr(removed ? "Source removed" : "The source could not be removed"),
-                   std::move(name), 4.0f);
+    if (removed)
+        shared_.messages.confirm(ToastCode::source_removed, std::move(name));
+    else
+        shared_.messages.block(tr("The source could not be removed"),
+                               tr("The console's storage refused the change."));
     if (!removed)
         return;
     close_menu();
@@ -766,6 +871,9 @@ void SourcesScreen::sync_host_buttons()
 void SourcesScreen::handle_addresses(const InputFrame &input, ui::Feedback &feedback)
 {
     auto &model = shared_.model;
+    // An address's message goes once the viewer moves on or acts again.
+    if (input.pressed != 0 || input.nav != Direction::none)
+        shared_.messages.set_field(FieldId::source_host, std::nullopt);
     if (host_menu_)
     {
         handle_host_menu(input, feedback);
@@ -932,7 +1040,11 @@ void SourcesScreen::draw_addresses(ui::Canvas &canvas) const
     std::string status = host_status(*host, static_cast<std::int64_t>(platform::unix_time()));
     if (host->url == model.active_source_host(hosts_source_))
         status = std::string(tr("In use")) + " \xc2\xb7 " + status;
-    ui::paragraph(draw, fonts.regular, status, left, 365, 24, width, 32, theme.text_muted, 3);
+    const float below =
+        ui::paragraph(draw, fonts.regular, status, left, 365, 24, width, 32, theme.text_muted, 3);
+    if (const auto message = shared_.messages.field(FieldId::source_host))
+        widgets::draw_problem(draw, fonts, left, below - 10.0f, width, message->text,
+                              widgets::ProblemSurface::s1);
     const auto rows = host_rows();
     const float top = kPanel.y + kPanel.h - 20.0f - static_cast<float>(rows.size()) * kMenuRow;
     ui::text(draw, fonts.semibold, tr("Address settings"), left, top - 14.0f, 20,
@@ -986,10 +1098,10 @@ void SourcesScreen::update(float dt)
     {
         find_scan_ = 0;
         sync();
-        model.announce(Level::ready,
-                       usb_files_.empty() ? tr("No USB playlists found")
-                                          : tr("Choose a playlist below"),
-                       tr("Use the root of a USB drive, with .m3u or .m3u8 files."), 4);
+        // Found: the list shows them. None: the viewer asked and must know.
+        if (usb_files_.empty())
+            shared_.messages.block(tr("No USB playlists found"),
+                                    tr("Use the root of a USB drive, with .m3u or .m3u8 files."));
     }
     // A form saved: its source's row has the focus, the menu it came from closed.
     if (const auto saved = model.take_form_saved(); saved && in_addresses())
@@ -1004,7 +1116,8 @@ void SourcesScreen::update(float dt)
         if (const auto row = std::ranges::find(ids_, saved); row != ids_.end())
             list_.set_focus(static_cast<int>(row - ids_.begin()), true);
     }
-    if (seen_revision_ != model.revision())
+    if (seen_revision_ != model.revision() || seen_busy_ != model.refreshing() ||
+        seen_notes_ != shared_.messages.notes_serial())
     {
         sync();
         if (in_addresses())
@@ -1083,7 +1196,15 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     }
     ui::text(draw, fonts.semibold, tr("WHERE THE CHANNELS COME FROM"), kMargin, 162, 18,
              tone::accent_text, gfx::Align::left, 4);
-    ui::text(draw, fonts.display, tr("Sources"), kMargin - 3, 224, 60, theme.text);
+    const float title_width =
+        ui::text(draw, fonts.display, tr("Sources"), kMargin - 3, 224, 60, theme.text);
+    // What went wrong beyond one source (its settings could not be read): beside the title.
+    if (const auto notes = shared_.messages.sources_notes(); !notes.empty())
+    {
+        const float x = kMargin + title_width + 36.0f;
+        widgets::draw_problem(draw, fonts, x, 182.0f, kList.x + kList.w - x, notes.back(),
+                              widgets::ProblemSurface::s1);
+    }
     list_.draw(canvas);
     const auto focused = list_.row_rect(list_.focus());
     draw.push_clip(kList);
@@ -1127,6 +1248,9 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
             tr("Keep several playlists and accounts. Each keeps its own saved channels and "
                "refresh schedule."),
             left, 375, 26, width, 38, theme.text_muted, 6);
+        if (const auto why = refusal_reason(); !why.empty())
+            widgets::draw_problem(draw, fonts, left, 560.0f, width, why,
+                                  widgets::ProblemSurface::s1, 2);
         return;
     }
     const std::string address =
@@ -1160,7 +1284,11 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
                  left, 433, 20, theme.text_muted);
     // Larger text keeps one line of detail so the menu below never overlaps it.
     const int detail_lines = shared_.settings.larger_text || menu_rows().size() > 6 ? 1 : 2;
-    if (id == model.selected_source_id())
+    // A press refused while an update runs: why, in the details' place.
+    if (const auto why = refusal_reason(); !why.empty())
+        widgets::draw_problem(draw, fonts, left, 430.0f, width, why, widgets::ProblemSurface::s1,
+                              2);
+    else if (id == model.selected_source_id())
     {
         const auto &counts = model.counts();
         std::string line = locale::count("%s channel", "%s channels", counts.channels);
@@ -1195,12 +1323,17 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     }
     ui::text(draw, fonts.semibold, tr("Source settings"), heading, top - 14.0f, 20,
              in_menu() ? theme.text : theme.text_muted);
+    // Refused while an update runs: said on the verb (why: refusal_reason, above).
+    std::vector<widgets::Button> states;
+    for (const auto act : rows)
+        states.push_back({"", !busy_act(act), false});
+    const std::string updating = tr("Updating\xe2\x80\xa6");
     std::vector<std::pair<std::string, std::string>> labels;
     for (const auto act : rows)
         switch (act)
         {
         case Act::edit:
-            labels.emplace_back(tr("Edit"), "");
+            labels.emplace_back(tr("Edit"), busy_act(act) ? updating : "");
             break;
         case Act::addresses:
             labels.emplace_back(tr("Server addresses"), "");
@@ -1212,16 +1345,16 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
             labels.emplace_back(tr("Guide timing"), "");
             break;
         case Act::guide:
-            labels.emplace_back(tr("XMLTV guide"), "");
+            labels.emplace_back(tr("XMLTV guide"), busy_act(act) ? updating : "");
             break;
         case Act::http:
-            labels.emplace_back(tr("HTTP settings"), "");
+            labels.emplace_back(tr("HTTP settings"), busy_act(act) ? updating : "");
             break;
         case Act::remove:
-            labels.emplace_back(tr("Remove source"), "");
+            labels.emplace_back(tr("Remove source"), busy_act(act) ? updating : "");
             break;
         }
-    draw_menu(canvas, shared_, left, width, top, labels, in_menu() ? action_ : -1);
+    draw_menu(canvas, shared_, left, width, top, labels, in_menu() ? action_ : -1, &states);
 }
 
 int SourcesScreen::hints(ui::Hint *out, int capacity) const
@@ -1271,6 +1404,8 @@ int SourcesScreen::hints(ui::Hint *out, int capacity) const
                                                                    : "Check active source")});
     else if (id < 0)
         add({ui::Button::cross, tr("Add")});
+    else if (try_again(id))
+        add({ui::Button::cross, tr("Try again")});
     else if (id != shared_.model.selected_source_id())
         add({ui::Button::cross, needs_setup(source) ? tr("Set up") : tr("Use source")});
     if (id > 1 && source != nullptr)

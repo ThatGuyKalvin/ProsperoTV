@@ -5,6 +5,7 @@
 #pragma once
 
 #include "tv/shared.hpp"
+#include "tv/widgets/field_message.hpp"
 
 #include <string>
 #include <vector>
@@ -64,6 +65,7 @@ class FormSheet
     std::vector<Row> rows_;
     int focus_ = 0;
     std::string title_, error_;
+    widgets::FieldView field_; // the refused step, with its message
 };
 
 } // namespace ptv

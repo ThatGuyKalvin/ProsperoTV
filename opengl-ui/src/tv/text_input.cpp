@@ -50,16 +50,23 @@ bool TextInput::start(const TextRequest &request, bool from_model, Reply reply)
     if (!ready_ || open_.id != 0 || iptv_ime_busy() || request.id == 0)
         return false;
     // The console opens nothing past its limits, and cuts a long title or placeholder.
-    // A refusal names the field: "label: reason".
+    // A refusal names the field: "label: reason", or with no label "title — reason", or the
+    // reason alone when that does not fit.
     std::string said = tr(request.title_key);
     if (request.problem)
     {
         Notice notice;
         notice.level = Level::error;
         notice.code = *request.problem;
-        said = notice_text(notice).title;
+        const std::string reason = notice_text(notice).title;
         if (request.label_key && *request.label_key)
-            said = tr(request.label_key) + std::string(": ") + said;
+            said = tr(request.label_key) + std::string(": ") + reason;
+        else
+        {
+            said += " \xe2\x80\x94 " + reason;
+            if (utf16_head(said, IPTV_IME_TITLE_CHARACTERS).size() != said.size())
+                said = reason;
+        }
     }
     const std::string title(utf16_head(said, IPTV_IME_TITLE_CHARACTERS));
     const std::string placeholder(

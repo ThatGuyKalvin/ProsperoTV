@@ -105,7 +105,7 @@ void Model::pump_check_flushes()
             if (!ok && current && check_active_)
             {
                 if (batch.opening)
-                    announce(Level::error, NoticeCode::check_not_saved, {}, 4);
+                    notify(Level::error, NoticeCode::check_not_saved, {});
                 cancel_source_check(ModelStatus::check_not_saved);
             }
             else if (!ok && current && check_message_ != ModelStatus::check_not_saved)
@@ -180,7 +180,7 @@ void Model::toggle_source_check()
     if (!has_catalog() || refreshing() || pin_prompt() || home_waiting_ || recording() ||
         check_blocked_ || sleep_timer.sleeping())
     {
-        announce(Level::warning, NoticeCode::check_unavailable, {}, 4);
+        notify(Level::warning, NoticeCode::check_unavailable, {});
         return;
     }
     stop_probe();

@@ -13,6 +13,13 @@ class GuideSheet
     {
     }
     void open(std::string_view channel, ui::Feedback &feedback, std::int64_t time = 0);
+    // Straight to Scheduled programs (a recording dialog's Choose).
+    void open_jobs(ui::Feedback &feedback)
+    {
+        open({}, feedback);
+        jobs_ = true;
+        action_row_ = 0;
+    }
     bool is_open() const
     {
         return open_;

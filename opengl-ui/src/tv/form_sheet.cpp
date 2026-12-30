@@ -92,6 +92,13 @@ void FormSheet::rebuild()
         if (const auto &refused = form.refused(); !refused.empty() && at != TextField::http_header)
             error_ += " \xc2\xb7 " + shown(at, refused);
     }
+    // The refusal is the step's field message (3i1), set by the App from the form; the field
+    // holds what was refused as the sheet shows it.
+    const auto message = shared_.messages.field(FieldId::form_step);
+    const TextField at = FormFlow::field(form.kind(), form.step());
+    const auto &refused = form.refused();
+    field_ = {"", refused.empty() || at == TextField::http_header ? std::string() : shown(at, refused),
+              message};
 }
 
 void FormSheet::sync(bool keyboard, ui::Feedback &feedback)
@@ -164,14 +171,21 @@ void FormSheet::draw(ui::Canvas &canvas) const
     const float x = left; // a right-to-left language mirrors the whole screen
     // As tall as what it holds, centred.
     const float rows = static_cast<float>(rows_.size()) * kRowHeight;
-    const float height = kPad + 56 + (rows_.empty() ? 0 : 24 + rows) + (error_.empty() ? 0 : 48) +
-                         40 + kButtonHeight + kPad;
+    const float field = !field_.message ? 0 : widgets::field_height(field_) - widgets::kFieldLabel;
+    const float height =
+        kPad + 56 + field + (rows_.empty() ? 0 : 24 + rows) + 40 + kButtonHeight + kPad;
     const Rect panel{kPanel.x, (kHeight - height) / 2, kPanel.w, height};
     draw_glass(canvas, theme, panel, 24);
     float y = panel.y + kPad + 30;
     ui::text(list, fonts.semibold, fonts.semibold.font->fit(title_, 34, width), x, y, 34,
              theme.text);
     y += 26;
+    // Refused: the step's field under its title, with the reason.
+    if (field_.message)
+    {
+        widgets::draw_field(list, fonts, x, y - widgets::kFieldLabel + 8, width, field_);
+        y += field;
+    }
     if (!rows_.empty())
     {
         y += 24;
@@ -186,12 +200,6 @@ void FormSheet::draw(ui::Canvas &canvas) const
                      y + 56, 25, theme.text);
             y += kRowHeight;
         }
-    }
-    if (!error_.empty())
-    {
-        y += 40;
-        ui::text(list, fonts.semibold, fonts.semibold.font->fit(error_, 24, width), x, y, 24,
-                 theme.danger);
     }
     // Type, the main way on, looks like one only with the focus.
     const float top = panel.y + panel.h - kPad - kButtonHeight;

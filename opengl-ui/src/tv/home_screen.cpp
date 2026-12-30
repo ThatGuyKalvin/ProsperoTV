@@ -105,7 +105,9 @@ void HomeScreen::handle(const InputFrame &input, ui::Feedback &feedback)
         const bool ok = shared_.model.play_home(item.id, item.on_demand);
         feedback.play(ok ? audio::Cue::select : audio::Cue::error);
         if (!ok)
-            shared_.toasts.push(ui::StatusKind::warning, tr("Channel unavailable or locked"));
+            shared_.messages.unplayable(item.on_demand ? !shared_.model.parental().unlocked()
+                                                       : shared_.model.channel_locked(item.id),
+                                        shared_.model.viewing_reason());
     }
 }
 std::vector<ArtWant> HomeScreen::image_urls() const

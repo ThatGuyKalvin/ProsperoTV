@@ -1,4 +1,4 @@
-// ProsperoTV - What every screen shares: the logic, the theme, settings, toasts.
+// ProsperoTV - What every screen shares: the logic, the theme, settings, messages.
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -9,11 +9,11 @@
 #include "tv/settings.hpp"
 #include "tv/theme.hpp"
 #include "tv/art_service.hpp"
+#include "tv/messages.hpp"
 #include "tv/preview.hpp"
 #include "tv/ui_session.hpp"
 #include "tv/widgets/focus.hpp"
 #include "tv/widgets/ui_context.hpp"
-#include "ui/components/toast.hpp"
 
 namespace ptv
 {
@@ -23,7 +23,8 @@ struct Shared : UiContext
 {
     Shared(Model &the_model, UiSession &the_session, const ui::Fonts &the_fonts,
            const Settings &the_settings)
-        : UiContext(the_fonts, dusk()), model(the_model), session(the_session), art(the_session.art)
+        : UiContext(the_fonts, dusk()), model(the_model), session(the_session), art(the_session.art),
+          messages(the_session.messages)
     {
         set_settings(the_settings);
     }
@@ -46,7 +47,8 @@ struct Shared : UiContext
     bool sheet_focused = true;
     // The app-drawn rings fade in as the focus arrives (widgets/focus.hpp).
     FocusPop focus_pop;
-    ui::ToastStack toasts;
+    // The one way a screen says something: a toast, a dialog, a field's message.
+    Messages messages;
     LivePreview preview;
 };
 

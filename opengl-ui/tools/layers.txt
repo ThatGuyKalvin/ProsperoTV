@@ -69,6 +69,8 @@ persisted_text      presenter   # texts saved in English, worded
 source_text         presenter   # a source's settings, worded
 title_text          presenter   # the app's words in channel and episode records
 focus_memory        presenter   # keyed by item ids from Model
+messages            presenter   # the corner, toasts, field messages, dialogs (state in UiSession)
+notice_routes       presenter   # each NoticeCode's pattern
 
 i18n                i18n
 i18n_keys           i18n    # where a tr(variable)'s keys come from, for the tests

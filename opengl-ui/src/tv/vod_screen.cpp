@@ -600,7 +600,7 @@ void VodScreen::refresh()
 {
     if (shared_.model.active_source() == iptv::SourceKind::Custom)
     {
-        shared_.model.refresh();
+        shared_.model.refresh(true);
         return;
     }
     const auto &view = shared_.model.view;
@@ -731,7 +731,8 @@ void VodScreen::handle_input(const InputFrame &input, ui::Feedback &feedback)
     {
         const auto category = focused()->category;
         if (!model.parental().enabled())
-            model.announce(Level::warning, tr("Set a parent PIN in Settings first"), "", 3);
+            shared_.messages.block(tr("Set a parent PIN in Settings first"),
+                                   tr("Locking a category needs a parent PIN."));
         else if (!model.set_category_rule(category, (model.category_rule(category, false) + 1) % 3))
             feedback.play(audio::Cue::error);
         sync();

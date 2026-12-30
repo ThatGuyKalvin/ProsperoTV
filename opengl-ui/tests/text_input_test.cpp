@@ -276,11 +276,12 @@ TEST_F(TextInputTest, DifferentPinsAreSaidNotToMatch)
     test::typing_frame(keys, model);
     host::set_keyboard_text("836296");
     test::typing_frame(keys, model);
+    test::typing_frame(keys, model);
     EXPECT_FALSE(model.parental().enabled());
-    EXPECT_FALSE(model.pin_prompt());
-    const auto notices = model.take_notices();
-    ASSERT_EQ(notices.size(), 1u);
-    EXPECT_EQ(notices[0].code, ptv::NoticeCode::pin_mismatch);
+    // Asked again from the start, the reason said where the PIN is typed: no notice.
+    EXPECT_TRUE(model.pin_prompt());
+    EXPECT_EQ(host::keyboard_title(), "New parent PIN \xe2\x80\x94 The PINs don't match");
+    EXPECT_TRUE(model.take_notices().empty());
     model.close();
 }
 

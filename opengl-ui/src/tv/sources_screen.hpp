@@ -35,6 +35,11 @@ class SourcesScreen
     {
         return timing_source_ != 0;
     }
+    // Tests: the rows as drawn.
+    const std::vector<ui::ListItem> &rows() const
+    {
+        return list_.items();
+    }
     bool in_menu() const
     {
         return menu_source_ != 0;
@@ -82,6 +87,10 @@ class SourcesScreen
     void sync_timing();
     // The focused source's menu rows, in order.
     std::vector<Act> menu_rows() const;
+    // Refused while an update runs (said on the verb); Cross on a failed source tries again.
+    bool busy_act(Act act) const;
+    bool try_again(std::int64_t id) const;
+    std::string refusal_reason() const; // empty unless the focus is refused by an update
     void open_menu(std::int64_t id);
     void close_menu();
     void handle_menu(const InputFrame &input, ui::Feedback &feedback);
@@ -122,6 +131,8 @@ class SourcesScreen
     std::int64_t menu_source_ = 0;
     int action_ = 0;
     unsigned seen_revision_ = 0;
+    bool seen_busy_ = false;
+    std::uint32_t seen_notes_ = 0;
     std::vector<std::int64_t> ids_;
     std::vector<std::string> usb_files_;
     std::uint64_t find_scan_ = 0; // "Find playlists on USB": the scan that answers it
