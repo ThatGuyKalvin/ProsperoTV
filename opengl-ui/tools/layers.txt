@@ -81,6 +81,7 @@ backup              store
 profiles            store
 share_bundle        store
 vod_details         store   # VOD metadata beside each on-demand list
+source_store        store   # one source's lists, read by the page
 usb_playlist        store
 recording           store   # ProgrammeJobs and the Recorder
 
