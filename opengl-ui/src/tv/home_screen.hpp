@@ -21,6 +21,11 @@ class HomeScreen
     std::vector<std::string> image_urls() const;
 
   private:
+    // The column and each column's item, in the session's FocusMemory.
+    void remember();
+    // A memory key, by source: each source's Home keeps its own places.
+    std::string memory_row(const std::string &part) const;
+
     Shared &shared_;
     std::array<std::vector<Model::HomeItem>, 3> rows_;
     std::array<int, 3> focus_{}, top_{};

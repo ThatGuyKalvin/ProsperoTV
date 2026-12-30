@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <array>
+
 #include "tv/shared.hpp"
+#include "tv/widgets/button.hpp"
 #include "ui/components/list.hpp"
 #include "ui/glyphs.hpp"
 
@@ -35,6 +38,11 @@ class SourcesScreen
     bool in_menu() const
     {
         return menu_source_ != 0;
+    }
+    // The focused address's rows as the panel shows them (for tests).
+    const widgets::ButtonGroup &host_buttons() const
+    {
+        return host_buttons_;
     }
     bool in_addresses() const
     {
@@ -87,6 +95,10 @@ class SourcesScreen
     // The focused address, or null on the rows after them.
     const SourceHost *focused_host() const;
     std::vector<HostAct> host_rows() const;
+    // The rows' enabled and busy states, then the disable rule (widgets::ButtonGroup).
+    void sync_host_buttons();
+    // What sync_host_buttons reads: the focused address, the list's length, and the check.
+    std::array<unsigned, 6> host_buttons_key() const;
     void handle_addresses(const InputFrame &input, ui::Feedback &feedback);
     void handle_host_menu(const InputFrame &input, ui::Feedback &feedback);
     void run_host(HostAct act, ui::Feedback &feedback);
@@ -113,7 +125,9 @@ class SourcesScreen
     std::string suggestion_;
     // The focused address's menu: open, its focused row, Remove waiting for a second Cross.
     bool host_menu_ = false;
-    int host_action_ = 0;
+    // Move up and Move down stay at the ends, disabled: the focus never slips to a neighbour.
+    widgets::ButtonGroup host_buttons_;
+    std::array<unsigned, 6> host_buttons_seen_{};
     bool confirm_remove_ = false;
     float host_clock_ = 0.0f;
     std::string seen_hosts_;

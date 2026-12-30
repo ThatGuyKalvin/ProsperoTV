@@ -1505,6 +1505,8 @@ int main()
             }
             owned_model =
                 std::make_unique<ptv::Model>(tv::storage::config_dir(), tv::storage::cache_dir());
+            // The restored library has its own items: the old focus must not name them.
+            ui_session.reset();
             owned_model->view.tab = 5; // Return to Settings after reloading the saved state.
             owned_model->sleep_timer = sleep_timer;
             owned_model->resume_last(false);

@@ -96,10 +96,16 @@ double delta_e(Color c1, Color c2)
                      RT * (dC / SC) * (dH / SH));
 }
 
-// The lightest the sky gets: both clouds at their 30% peak over its top colour, leaning to
-// any channel's ground (amount .15) or, to be safe, to any hue at the prototype's .5.
+// The brightest pixel of a real render: the kit's aurora shader (llvmpipe, 960x540) over 2,400
+// s of drift at rest and leaning to each channel ground, 5,400 frames.
+const Color kMeasuredSky{0x90 / 255.f, 0x35 / 255.f, 0x1a / 255.f, 1};
+
+// The lightest the sky gets: the shader's mix (clouds up to 62% and 45% over its top colour)
+// at the reach its noise was measured to get to, leaning to any channel's ground (amount
+// .15) or, to be safe, to any hue at the prototype's .5.
 Color worst_sky()
 {
+    constexpr float kReach = 0.8f;
     std::vector<std::pair<std::pair<Color, Color>, float>> leans = {{{tone::ember, tone::wine}, 0}};
     for (const auto &g : tone::channel_grounds)
         leans.push_back({{g.accent, g.top}, 0.15f});
@@ -112,7 +118,8 @@ Color worst_sky()
         const Color c1 =
             ptv::gfx::mix(tone::cloud_red, ptv::gfx::mix(lean, tone::night, 0.5f), amount);
         const Color c2 = ptv::gfx::mix(tone::cloud_orange, ptv::gfx::mix(dark, lean, 0.2f), amount);
-        const Color sky = ptv::gfx::mix(ptv::gfx::mix(tone::sky_top, c1, 0.3f), c2, 0.3f);
+        const Color sky =
+            ptv::gfx::mix(ptv::gfx::mix(tone::sky_top, c1, 0.62f * kReach), c2, 0.45f * kReach);
         if (luminance(sky) > luminance(worst))
             worst = sky;
     }
@@ -154,11 +161,20 @@ std::vector<Surface> surfaces()
 
 } // namespace
 
-TEST(Theme, WorstSkyIsTheOneThePrototypeChecked)
+TEST(Theme, WorstSkyIsAtLeastTheBrightestRenderedPixel)
 {
-    // contrast.js: #663811. A lighter sky means the sums below are no longer the prototype's.
-    EXPECT_NEAR(luminance(worst_sky()),
-                luminance(Color{0x66 / 255.f, 0x38 / 255.f, 0x11 / 255.f, 1}), 0.002);
+    EXPECT_GE(luminance(worst_sky()), luminance(kMeasuredSky));
+    // The prototype's #663811 (both clouds at 30%) was darker than the real sky.
+    EXPECT_GT(luminance(kMeasuredSky),
+              luminance(Color{0x66 / 255.f, 0x38 / 255.f, 0x11 / 255.f, 1}));
+}
+
+TEST(Theme, SmallAccentTextMeetsContrast)
+{
+    const Color sky = worst_sky();
+    EXPECT_GE(ratio(tone::accent_text, sky), 4.5) << "on the sky";
+    for (const auto &surface : surfaces())
+        EXPECT_GE(ratio(tone::accent_text, surface.color), 4.5) << surface.name;
 }
 
 TEST(Theme, TextPairsMeetContrast)

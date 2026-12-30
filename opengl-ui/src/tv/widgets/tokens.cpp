@@ -23,14 +23,16 @@ const Color panel_lit = hex(0x3e1812);
 const Color cream = hex(0xfff3ea);
 const Color ink = hex(0x210b07);
 const Color accent = hex(0xff9445);
+// The accent a third of the way to white: 4.5:1 on the measured sky (theme_test.cpp).
+const Color accent_text = hex(0xffb681);
 const Color ember = hex(0xff4f36);
 const Color wine = hex(0x7d2412);
 const Color good = hex(0x6fe3ae);
-const Color bad = hex(0xff7a7a);
+const Color bad = hex(0xff7e7e); // 3% lighter than the prototype: AA on s2 over the measured sky
 const Color wait = hex(0xf6c35f);
 const Color black = hex(0x000000);
 
-const Color muted = cream.with_alpha(0.62f);
+const Color muted = cream.with_alpha(0.73f); // .62 in the prototype: AA on the measured sky
 const Color disabled_text = cream.with_alpha(0.4f);
 
 const Color s1 = hex(0x2b100d, 0.66f);
@@ -58,10 +60,11 @@ const Color sky_bottom = hex(0x100504);
 const Color cloud_red = hex(0xb8261b);
 const Color cloud_orange = hex(0xc4521a);
 
-// The prototype's four, then hsl(h, 55%, l) at 46/52, 110/60, 174/68 and 60/84: at a single
-// lightness no four hues clear ΔE2000 20 from accent, bad and each other (theme_test.cpp).
-const std::array<Color, 8> source_dots = {hex(0x6fc3ff), hex(0xe8e6f0), hex(0xa98bff),
-                                          hex(0xf25abf), hex(0xc8a941), hex(0x74d161),
+// The prototype's four (the third and fourth lightened to 3:1 on the measured sky), then
+// hsl(h, 55%, l) at 46/52, 110/60, 174/68 and 60/84: at a single lightness no four hues clear
+// ΔE2000 20 from accent, bad and each other (theme_test.cpp).
+const std::array<Color, 8> source_dots = {hex(0x6fc3ff), hex(0xe8e6f0), hex(0xc4b0ff),
+                                          hex(0xf475ca), hex(0xc8a941), hex(0x74d161),
                                           hex(0x81dad1), hex(0xededc0)};
 
 Color source_dot(std::size_t position)

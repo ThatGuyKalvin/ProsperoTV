@@ -154,7 +154,7 @@ const Step kWalk[] = {
     press(Action::jump_next, 0.3f),
     press(Action::jump_next, 0.3f),
     press(Action::jump_next, 0.9f, "06-live-tv-scrolled"),
-    press(Action::back, 0.8f),
+    hold(Action::jump_prev, 1.2f), // back to the top: Back keeps the place (3f)
     // ---- the letters: Right from the last column, then up and down ----
     move(Direction::right, 0.2f),
     move(Direction::right, 0.2f),
@@ -170,7 +170,7 @@ const Step kWalk[] = {
     move(Direction::left, 0.7f, "30-letter-channels"),
     // ---- R2 held: the pages keep turning ----
     hold(Action::jump_next, 2.4f, "31-pages-held"),
-    press(Action::back, 0.8f),
+    hold(Action::jump_prev, 2.8f),
     // ---- the lists of Live TV ----
     move(Direction::up, 0.5f, "07-lists-focused"),
     move(Direction::right, 0.3f),
@@ -276,7 +276,12 @@ const Step kWalk[] = {
     // ---- About ----
     press(Action::page_next, 1.1f, "32-about"),
     // ---- the states that are hard to reach on purpose ----
-    press(Action::back, 0.9f),
+    // Back to Live TV by the shoulders: Back on the tab bar does nothing (3f).
+    press(Action::page_prev),
+    press(Action::page_prev),
+    press(Action::page_prev),
+    press(Action::page_prev),
+    press(Action::page_prev, 0.9f),
     change(
         []()
         {
@@ -325,6 +330,8 @@ const Step kWalk[] = {
     press(Action::back),
     press(Action::back),
     press(Action::back),
+    // Back keeps a chosen category (3f): the whole list again for the guide.
+    change([]() { g_model->clear_filters(); }, 0.4f),
     press(Action::r3, 0.6f, "50-programme-guide"),
     move(Direction::left, 0.6f, "51-catch-up-guide"),
     press(Action::back),

@@ -17,6 +17,19 @@ class GuideSheet
     {
         return open_;
     }
+    // Programme actions (or Scheduled programmes) open, and the focused row (for tests).
+    bool in_actions() const
+    {
+        return actions_;
+    }
+    bool in_jobs() const
+    {
+        return jobs_;
+    }
+    unsigned action_row() const
+    {
+        return action_row_;
+    }
     void dismiss()
     {
         open_ = false;

@@ -5,6 +5,7 @@
 #include "tv/i18n.hpp"
 #include "tv/locale_format.hpp"
 #include "tv/persisted_text.hpp"
+#include "tv/widgets/focus.hpp"
 #include "iptv_ime.h"
 #include <utility>
 
@@ -76,7 +77,7 @@ StorageRequest ShareSheet::take_request()
 {
     return std::exchange(request_, {});
 }
-void ShareSheet::handle(const InputFrame &input)
+void ShareSheet::handle(const InputFrame &input, ui::Feedback &feedback)
 {
     if (!open_)
         return;
@@ -135,8 +136,18 @@ void ShareSheet::handle(const InputFrame &input)
         }
         return;
     }
-    if (page_ == Page::choose && input.nav != Direction::none)
-        choice_ ^= 1;
+    // Up and Down between the two choices, with the cues the focus pop follows.
+    if (page_ == Page::choose && (input.nav == Direction::up || input.nav == Direction::down))
+    {
+        const unsigned next = input.nav == Direction::up ? 0u : 1u;
+        if (next != choice_)
+        {
+            choice_ = next;
+            feedback.play(audio::Cue::focus);
+        }
+        else if (!input.nav_repeat)
+            feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
+    }
     if (!input.is_pressed(Action::confirm))
         return;
     if (page_ == Page::choose)
@@ -202,10 +213,15 @@ void ShareSheet::draw(ui::Canvas &canvas) const
         line(tr("Sources include account passwords and HTTP credentials."));
         line(tr("Only share with a console you trust on your home network."));
         y += 30;
-        line(choice_ == 0 ? "> " + std::string(tr("Send sources, favorites and folders"))
-                          : tr("Send sources, favorites and folders"));
-        line(choice_ == 1 ? "> " + std::string(tr("Receive from another console"))
-                          : tr("Receive from another console"));
+        // The one ring marks the choice; nothing above the sheet takes the focus.
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            if (choice_ == i)
+                draw_focus(list, {262, y - 32, 1396, 44}, 10, FocusKind::stacked,
+                           shared_.focus_pop.value());
+            line(tr(i == 0 ? "Send sources, favorites and folders"
+                           : "Receive from another console"));
+        }
     }
     else if (page_ == Page::send_preview || page_ == Page::receive_preview)
     {

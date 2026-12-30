@@ -11,6 +11,7 @@
 #include "tv/images.hpp"
 #include "tv/preview.hpp"
 #include "tv/ui_session.hpp"
+#include "tv/widgets/focus.hpp"
 #include "tv/widgets/ui_context.hpp"
 #include "ui/components/toast.hpp"
 
@@ -38,6 +39,12 @@ struct Shared : UiContext
     Model &model;
     UiSession &session;
     Settings settings;
+    // False while the tab bar, search or a layer has the focus: the screen shows no ring.
+    bool screen_focused = true;
+    // False while a layer drawn above the library and guide sheets has the focus.
+    bool sheet_focused = true;
+    // The app-drawn rings fade in as the focus arrives (widgets/focus.hpp).
+    FocusPop focus_pop;
     ui::ToastStack toasts;
     ImageCache images;
     LivePreview preview;
