@@ -748,7 +748,8 @@ TEST_F(GuideTest, OverrideAndMatchingInvalidateOldGuideAndSurviveOfflineRestart)
         first = model.channel(0).id;
         ASSERT_EQ(model.guide().programmes(first).size(), 3u);
         const hui::ui::Fonts fonts{};
-        ptv::Shared shared(model, fonts, {});
+        ptv::UiSession ui_session;
+        ptv::Shared shared(model, ui_session, fonts, {});
         ptv::SourcesScreen sources(shared);
         hui::ui::Feedback feedback;
         run_source_menu(sources, feedback, 3); // XMLTV guide
@@ -887,7 +888,8 @@ TEST_F(GuideTest, ControllerTimingUpdatesGuideHomeSearchAndSurvivesOfflineRestar
         id = model.channel(0).id;
         original = model.guide().programmes(id)[0].start;
         const hui::ui::Fonts fonts{};
-        ptv::Shared shared(model, fonts, {});
+        ptv::UiSession ui_session;
+        ptv::Shared shared(model, ui_session, fonts, {});
         ptv::SourcesScreen screen(shared);
         hui::ui::Feedback feedback;
         run_source_menu(screen, feedback, 2); // Guide timing

@@ -441,8 +441,8 @@ class Preview
         (void)model_->open();
         ptv::set_interface_language(static_cast<unsigned>(settings_.interface_language));
         auto &renderer = screen_.renderer();
-        app_ = std::make_unique<ptv::App>(*model_, screen_.fonts(), renderer.glass_texture(),
-                                          settings_, "live preview");
+        app_ = std::make_unique<ptv::App>(*model_, session_, screen_.fonts(),
+                                          renderer.glass_texture(), settings_, "live preview");
         app_->set_usb_root(options_.data + "/usb");
         app_->configure_images(
             [this, &renderer](const ptv::ImagePixels &pixels)
@@ -766,6 +766,7 @@ class Preview
     live::Screen &screen_;
     Encoder encoder_;
     std::unique_ptr<ptv::Model> model_;
+    ptv::UiSession session_; // outlives each app_, as on the console
     ptv::Settings settings_;
     std::unique_ptr<ptv::App> app_;
     std::unique_ptr<live::Player> player_;

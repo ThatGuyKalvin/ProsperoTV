@@ -93,7 +93,8 @@ TEST_F(UsbPlaylistTest, ControllerImportsMixedPlaylistAndRefreshRetainsCacheWith
         const auto previous = model.saved_sources().size();
         hui::ui::Fonts fonts;
         ptv::Settings settings;
-        ptv::Shared shared(model, fonts, settings);
+        ptv::UiSession ui_session;
+        ptv::Shared shared(model, ui_session, fonts, settings);
         ptv::SourcesScreen screen(shared);
         ASSERT_TRUE(settle(model)); // the drives are scanned on their own thread
         screen.update(0.0f);

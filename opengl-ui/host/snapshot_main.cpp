@@ -537,6 +537,7 @@ int main(int argc, char **argv)
             R"({"episodes":{"1":[{"id":200,"title":"The world beneath our feet","episode_num":1,"container_extension":"mp4"},{"id":201,"title":"Ocean currents","episode_num":2,"container_extension":"mp4"},{"id":202,"title":"Following the seasons","episode_num":3,"container_extension":"mp4"}],"2":[{"id":210,"title":"A new chapter","episode_num":1,"container_extension":"mp4"}]}})");
     }
     ptv::Model model(data_dir);
+    ptv::UiSession session;
     g_model = &model;
     model.open();
     auto appearance = ptv::load_settings(data_dir);
@@ -547,7 +548,7 @@ int main(int argc, char **argv)
         appearance.theme = std::clamp(std::atoi(theme), 0, 2);
     appearance.larger_text = std::getenv("TV_LARGER_TEXT") != nullptr;
     appearance.high_contrast = std::getenv("TV_HIGH_CONTRAST") != nullptr;
-    ptv::App app(model, fonts, renderer.glass_texture(), appearance, "host build");
+    ptv::App app(model, session, fonts, renderer.glass_texture(), appearance, "host build");
     app.configure_images(
         [&renderer](const ptv::ImagePixels &pixels) {
             return renderer.batch().create_texture(pixels.width, pixels.height, pixels.rgba.data());
