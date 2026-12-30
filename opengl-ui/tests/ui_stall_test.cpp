@@ -8,6 +8,8 @@
 #include "tv/diag.hpp"
 #include "tv/images.hpp"
 #include "tv/model.hpp"
+#include "tv/portal.hpp"
+#include "tv/preview.hpp"
 #include "tv/search_sheet.hpp"
 #include "tv/vod.hpp"
 #include "tv/workers.hpp"
@@ -421,6 +423,107 @@ TEST_F(UiStall, ClosingTheModelDoesNotWaitForTheWorker)
     ASSERT_TRUE(model.open());
     EXPECT_TRUE(model.refetching_on_demand()); // the list it cut is due again
     ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    model.close();
+}
+
+// 1h: a preview is a job with a decoder; clearing it lets the job go.
+TEST_F(UiStall, ClosingThePreviewDoesNotWaitForItsDecoder)
+{
+    small_lists();
+    host::set_preview(true);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::LivePreview preview;
+    preview.configure([](std::uint32_t, const ptv::ImagePixels &) { return 1u; },
+                      [](std::uint32_t) {}, false, {}, &model.jobs());
+    host::hold_worker("ptv-preview", host::HoldAt::start);
+    ptv::PlayRequest request;
+    request.channel_id = "one";
+    request.urls = {"https://stream.invalid/1.ts"};
+    preview.update(request, 1.2f);
+    ASSERT_TRUE(preview.running());
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { preview.clear(); }));
+    EXPECT_FALSE(preview.running());
+    EXPECT_EQ(model.jobs().alive_with(&ptv::jobs::ClassInfo::decoder), 1u);
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model, [&] { return model.job_stats().alive == 0; }));
+    EXPECT_EQ(host::preview_stops(), host::preview_starts());
+    host::set_preview(false);
+    model.close();
+}
+
+// A frame made ready just before its preview was let go is never uploaded.
+TEST_F(UiStall, AFrameFromAPreviewLetGoIsNotShown)
+{
+    small_lists();
+    host::set_preview(true);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ptv::LivePreview preview;
+    unsigned uploads = 0;
+    preview.configure(
+        [&](std::uint32_t, const ptv::ImagePixels &)
+        {
+            ++uploads;
+            return 1u;
+        },
+        [](std::uint32_t) {}, false, {}, &model.jobs());
+    const auto frame = host::hold({"ptv-preview", "frame"});
+    ptv::PlayRequest request;
+    request.channel_id = "one";
+    request.urls = {"https://stream.invalid/1.ts"};
+    preview.update(request, 1.2f);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(frame); }));
+    auto other = request;
+    other.channel_id = "two";
+    preview.update(other, 0.0f); // the first one's frame is ready, and no longer wanted
+    preview.update(other, 0.0f);
+    EXPECT_EQ(uploads, 0u);
+    host::release(frame);
+    ASSERT_TRUE(poll_until(model,
+                           [&]
+                           {
+                               preview.update(other, 0.0f);
+                               return model.job_stats().alive == 0;
+                           }));
+    EXPECT_EQ(uploads, 0u);
+    EXPECT_EQ(preview.find("one").id, 0u);
+    preview.clear();
+    host::set_preview(false);
+    model.close();
+}
+
+TEST_F(UiStall, ClearingImagesDoesNotWaitForADownload)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const std::string url = "https://logos.invalid/held.png";
+    reply(url, "not a picture");
+    ptv::ImageCache cache;
+    unsigned uploads = 0;
+    cache.configure(
+        [&](const ptv::ImagePixels &)
+        {
+            ++uploads;
+            return 1u;
+        },
+        [](std::uint32_t) {}, &model.jobs());
+    host::hold_worker("ptv-image", host::HoldAt::start);
+    cache.update({url});
+    ASSERT_TRUE(hold(model));
+    EXPECT_TRUE(returns_while_held([&] { cache.clear(); }));
+    EXPECT_EQ(model.job_stats().stopping, 1u); // let go, still held
+    host::release_workers();
+    ASSERT_TRUE(poll_until(model,
+                           [&]
+                           {
+                               cache.update({url});
+                               return model.job_stats().alive == 0;
+                           }));
+    EXPECT_EQ(uploads, 0u);
+    EXPECT_EQ(cache.find(url).id, 0u);
     model.close();
 }
 
@@ -2761,6 +2864,376 @@ TEST_F(UiRetired, ASourceCheckLetGoIsWaitedForByThePlayerAndARecording)
     ASSERT_TRUE(poll_until(model, [&] { return !model.recording(); }));
     host::set_preview(false);
     model.close();
+}
+
+// 1h: a preview's decoder let go as the menu closed holds the player back. Past the budget, a
+// decoder that would not open is not blamed on the address while that one is still open.
+TEST_F(UiRetired, APreviewDecoderStillOpenEndsTheAttempt)
+{
+    using Retry = ptv::Model::DecoderRetry;
+    static std::mutex mutex;
+    static std::vector<std::string> lines;
+    lines.clear();
+    small_lists();
+    host::set_preview(true);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    ptv::LivePreview preview;
+    preview.configure([](std::uint32_t, const ptv::ImagePixels &) { return 1u; },
+                      [](std::uint32_t) {}, false, {}, &model.jobs());
+    const auto start = host::hold({"ptv-preview", "start"});
+    ptv::PlayRequest request;
+    request.channel_id = "one";
+    request.urls = {"https://stream.invalid/1.ts"};
+    preview.update(request, 1.2f);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(start); }));
+    preview.clear();
+    model.close();
+    EXPECT_EQ(model.retry_decoder_open(true), Retry::none); // before the player start
+    ptv::diag::set_log(
+        [](const char *line)
+        {
+            const std::lock_guard lock(mutex);
+            lines.emplace_back(line);
+        });
+    EXPECT_FALSE(model.settle_for_player(50));
+    (void)model.take_notices();
+    EXPECT_EQ(model.retry_decoder_open(false), Retry::none); // another failure: the next address
+    const auto from = Clock::now();
+    EXPECT_EQ(model.retry_decoder_open(true), Retry::stuck);
+    EXPECT_GE(Clock::now() - from, std::chrono::milliseconds(250)); // still open: all of it
+    EXPECT_EQ(model.retry_decoder_open(true), Retry::none);         // once
+    ptv::diag::set_log(nullptr);
+    const auto notices = model.take_notices();
+    ASSERT_EQ(notices.size(), 1u);
+    EXPECT_EQ(notices[0].code, ptv::NoticeCode::picture_closing);
+    {
+        const std::lock_guard lock(mutex);
+        EXPECT_EQ(lines.size(), 2u);
+        lines.resize(2); // an ASSERT here would leave the preview held, and the model waiting
+        EXPECT_TRUE(lines[0].starts_with("[stall] [jobs] player start: ")) << lines[0];
+        EXPECT_NE(lines[0].find("ptv-preview"), std::string::npos) << lines[0];
+        EXPECT_TRUE(lines[1].starts_with("[stall] [jobs] decoder retry: ")) << lines[1];
+        EXPECT_NE(lines[1].find("decoders alive 1 (ptv-preview): the attempt ends"),
+                  std::string::npos)
+            << lines[1];
+    }
+    EXPECT_TRUE(host::held(start));
+    host::release(start);
+    EXPECT_TRUE(model.settle_for_player(10000));
+    EXPECT_EQ(model.jobs().alive_with(&ptv::jobs::ClassInfo::decoder), 0u);
+    EXPECT_EQ(model.retry_decoder_open(true), Retry::none); // none was left
+    host::set_preview(false);
+}
+
+// The retry waits only as long as the decoder stays open, and tries the address again.
+TEST_F(UiRetired, TheDecoderRetryEndsOnceThePreviewHasLetGo)
+{
+    using Retry = ptv::Model::DecoderRetry;
+    small_lists();
+    host::set_preview(true);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    ptv::LivePreview preview;
+    preview.configure([](std::uint32_t, const ptv::ImagePixels &) { return 1u; },
+                      [](std::uint32_t) {}, false, {}, &model.jobs());
+    const auto start = host::hold({"ptv-preview", "start"});
+    ptv::PlayRequest request;
+    request.channel_id = "one";
+    request.urls = {"https://stream.invalid/1.ts"};
+    preview.update(request, 1.2f);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(start); }));
+    model.close();
+    EXPECT_FALSE(model.settle_for_player(20));
+    // Released from the retry's first settle, which cancels the preview's requests again.
+    host::on_next_cancel([start] { host::release(start); });
+    EXPECT_EQ(model.retry_decoder_open(true), Retry::again);
+    EXPECT_EQ(model.jobs().alive_with(&ptv::jobs::ClassInfo::decoder), 0u);
+    EXPECT_FALSE(host::held(start));
+    preview.clear();
+    host::set_preview(false);
+}
+
+// A decoder that ended before the address failed: the address failed on its own.
+TEST_F(UiRetired, NoDecoderRetryOnceTheLeftDecoderHasEnded)
+{
+    using Retry = ptv::Model::DecoderRetry;
+    small_lists();
+    host::set_preview(true);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    ptv::LivePreview preview;
+    preview.configure([](std::uint32_t, const ptv::ImagePixels &) { return 1u; },
+                      [](std::uint32_t) {}, false, {}, &model.jobs());
+    const auto start = host::hold({"ptv-preview", "start"});
+    ptv::PlayRequest request;
+    request.channel_id = "one";
+    request.urls = {"https://stream.invalid/1.ts"};
+    preview.update(request, 1.2f);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(start); }));
+    model.close();
+    EXPECT_FALSE(model.settle_for_player(20));
+    host::release(start);
+    ASSERT_TRUE(poll_until(
+        model, [&] { return model.jobs().alive_with(&ptv::jobs::ClassInfo::decoder) == 0; }));
+    (void)model.take_notices();
+    EXPECT_EQ(model.retry_decoder_open(true), Retry::none);
+    EXPECT_TRUE(model.take_notices().empty());
+    preview.clear();
+    host::set_preview(false);
+}
+
+// 1h, M1: a preview cleared stays tracked until it has ended; another one, a tile's included,
+// waits for its decoder, and neither gives up meanwhile.
+TEST_F(UiRetired, APreviewWaitsForTheDecoderOfOneLetGo)
+{
+    small_lists();
+    host::set_preview(true);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto upload = [](std::uint32_t, const ptv::ImagePixels &) { return 1u; };
+    ptv::LivePreview main, tile;
+    main.configure(upload, [](std::uint32_t) {}, false, {}, &model.jobs());
+    tile.configure(upload, [](std::uint32_t) {}, true, {}, &model.jobs());
+    const auto start = host::hold({"ptv-preview", "start"});
+    ptv::PlayRequest one;
+    one.channel_id = "one";
+    one.urls = {"https://stream.invalid/1.ts"};
+    auto two = one;
+    two.channel_id = "two";
+    main.update(one, 1.2f);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(start); }));
+    main.clear();
+    const auto decoders = [&]
+    {
+        const auto view = model.jobs().view();
+        return view.running(ptv::jobs::JobClass::preview) +
+               view.stopping(ptv::jobs::JobClass::preview);
+    };
+    for (int i = 0; i < 5; ++i)
+    {
+        model.poll();
+        tile.update(two, 0.0f);
+        main.update(std::nullopt, 0.0f);
+    }
+    EXPECT_FALSE(tile.running());
+    EXPECT_FALSE(tile.finished()); // waiting, not "could not open"
+    EXPECT_EQ(decoders(), 1u);
+    host::release(start);
+    ASSERT_TRUE(poll_until(model,
+                           [&]
+                           {
+                               tile.update(two, 0.0f);
+                               main.update(std::nullopt, 0.0f);
+                               EXPECT_LE(decoders(), 1u);
+                               EXPECT_LE(host::preview_starts(), host::preview_stops() + 1u);
+                               return tile.running();
+                           }));
+    EXPECT_EQ(decoders(), 1u);
+    tile.clear();
+    ASSERT_TRUE(poll_until(model, [&] { return model.job_stats().alive == 0; }));
+    EXPECT_EQ(host::preview_starts(), host::preview_stops());
+    host::set_preview(false);
+    model.close();
+}
+
+// 1h, N1: a preview not let in while the model is closed waits, and starts once it is open.
+TEST_F(UiRetired, APreviewRefusedWhileClosedStartsOnceOpen)
+{
+    small_lists();
+    host::set_preview(true);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    ptv::LivePreview preview;
+    preview.configure([](std::uint32_t, const ptv::ImagePixels &) { return 1u; },
+                      [](std::uint32_t) {}, false, {}, &model.jobs());
+    ptv::PlayRequest request;
+    request.channel_id = "one";
+    request.urls = {"https://stream.invalid/1.ts"};
+    model.close();
+    for (int i = 0; i < 5; ++i)
+        preview.update(request, 1.2f);
+    EXPECT_FALSE(preview.running());
+    EXPECT_FALSE(preview.finished()); // waiting, not "could not open"
+    EXPECT_EQ(threads_named("ptv-preview"), 0);
+    ASSERT_TRUE(model.open());
+    preview.update(request, 0.0f);
+    EXPECT_TRUE(preview.running());
+    preview.clear();
+    ASSERT_TRUE(poll_until(model, [&] { return model.job_stats().alive == 0; }));
+    host::set_preview(false);
+    model.close();
+}
+
+// 1h, S5: a source check waits for a preview's decoder, one let go included.
+TEST_F(UiRetired, ASourceCheckWaitsForAPreviewLetGo)
+{
+    small_lists();
+    host::set_preview(true);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    ptv::LivePreview preview;
+    preview.configure([](std::uint32_t, const ptv::ImagePixels &) { return 1u; },
+                      [](std::uint32_t) {}, false, {}, &model.jobs());
+    const auto start = host::hold({"ptv-preview", "start"});
+    ptv::PlayRequest request;
+    request.channel_id = "one";
+    request.urls = {"https://stream.invalid/1.ts"};
+    preview.update(request, 1.2f);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(start); }));
+    preview.clear(); // as the Sources screen does before its check
+    model.toggle_source_check();
+    ASSERT_TRUE(model.checking_source());
+    polls(model);
+    EXPECT_EQ(threads_named("ptv-check"), 0);
+    host::release(start);
+    ASSERT_TRUE(poll_until(model, [&] { return threads_named("ptv-check") == 1; }));
+    EXPECT_EQ(model.jobs().view().stopping(ptv::jobs::JobClass::preview), 0u);
+    model.cancel_source_check();
+    ASSERT_TRUE(poll_until(model, [&] { return model.job_stats().alive == 0; }));
+    host::set_preview(false);
+    model.close();
+}
+
+// 1h, S4: a preview or picture let go holds neither the network turn nor big results, so a
+// refresh does not wait for it.
+TEST_F(UiRetired, ARefreshDoesNotWaitForAPreviewOrPictureLetGo)
+{
+    small_lists();
+    host::set_preview(true);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    ptv::LivePreview preview;
+    preview.configure([](std::uint32_t, const ptv::ImagePixels &) { return 1u; },
+                      [](std::uint32_t) {}, false, {}, &model.jobs());
+    ptv::ImageCache cache;
+    cache.configure([](const ptv::ImagePixels &) { return 1u; }, [](std::uint32_t) {},
+                    &model.jobs());
+    const std::string url = "https://logos.invalid/held.png";
+    reply(url, "not a picture");
+    const auto previewing = host::hold({"ptv-preview", "start"});
+    const auto fetching = host::hold({"ptv-image", "start"});
+    ptv::PlayRequest request;
+    request.channel_id = "one";
+    request.urls = {"https://stream.invalid/1.ts"};
+    preview.update(request, 1.2f);
+    cache.update({url});
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(previewing) && host::held(fetching); }));
+    preview.clear();
+    cache.clear();
+    EXPECT_EQ(model.job_stats().stopping, 2u);
+    const auto catalog = host::hold({"iptv-catalog", "start"});
+    model.refresh();
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(catalog); }));
+    EXPECT_TRUE(host::held(previewing));
+    EXPECT_TRUE(host::held(fetching));
+    host::release(previewing);
+    host::release(fetching);
+    host::release(catalog);
+    ASSERT_TRUE(poll_until(model,
+                           [&]
+                           {
+                               cache.update({});
+                               return !model.refreshing() && model.job_stats().alive == 0;
+                           }));
+    host::set_preview(false);
+    model.close();
+}
+
+// 1h, O2/O3: a fetch let go as its picture scrolled away, cut by close(), or not let in is not
+// counted as tried: the picture is fetched again as soon as it can be.
+TEST_F(UiRetired, APictureNotFetchedIsFetchedAgainAtOnce)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const std::string url = "https://logos.invalid/held.png";
+    reply(url, "not a picture");
+    ptv::ImageCache cache;
+    cache.configure([](const ptv::ImagePixels &) { return 1u; }, [](std::uint32_t) {},
+                    &model.jobs());
+    const auto fetches = [] { return threads_named("ptv-image"); };
+    // Scrolled away, then back.
+    auto held = host::hold({"ptv-image", "start"});
+    cache.update({url});
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(held); }));
+    cache.update({});
+    cache.update({url});
+    EXPECT_EQ(fetches(), 1); // one fetch at a time: the next waits for the one let go
+    host::release(held);
+    held = host::hold({"ptv-image", "start"});
+    ASSERT_TRUE(poll_until(model,
+                           [&]
+                           {
+                               cache.update({url});
+                               return host::held(held);
+                           }));
+    EXPECT_EQ(fetches(), 2);
+    // Cut by close().
+    model.close();
+    host::release(held);
+    ASSERT_TRUE(poll_until(model,
+                           [&]
+                           {
+                               cache.update({url});
+                               return model.job_stats().alive == 0;
+                           }));
+    EXPECT_EQ(fetches(), 2); // closed: not let in
+    ASSERT_TRUE(model.open());
+    held = host::hold({"ptv-image", "start"});
+    ASSERT_TRUE(poll_until(model,
+                           [&]
+                           {
+                               cache.update({url});
+                               return host::held(held);
+                           }));
+    EXPECT_EQ(fetches(), 3);
+    host::release(held);
+    ASSERT_TRUE(poll_until(model,
+                           [&]
+                           {
+                               cache.update({url});
+                               return model.job_stats().alive == 0;
+                           }));
+    // Tried: not again for a while.
+    cache.update({url});
+    polls(model);
+    EXPECT_EQ(fetches(), 3);
+    model.close();
+}
+
+// 1h, S3: quitting reaches a portal link's request, let go or not, until it has ended.
+TEST_F(UiRetired, ShutdownCancelsAPortalLinksRequests)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    ptv::PortalResolveJob link(&model.jobs());
+    const auto held = host::hold({"ptv-portal-link", "start"});
+    ptv::PortalCredentials credentials;
+    credentials.url = "https://portal.invalid/c/";
+    credentials.mac = "00:1A:79:00:00:01";
+    ASSERT_TRUE(link.start(credentials, "live"));
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(held); }));
+    const auto before = host::cancels();
+    model.close(); // not let go by its owner: close() cancels its requests
+    EXPECT_GT(host::cancels(), before);
+    const auto closed = host::cancels();
+    model.poll();
+    EXPECT_GT(host::cancels(), closed); // sent again while it is alive
+    host::on_next_cancel([held] { host::release(held); });
+    model.shutdown();
+    EXPECT_EQ(model.job_stats().alive, 0u);
+    EXPECT_TRUE(link.done());
 }
 
 TEST_F(UiRetired, ShutdownInterruptsASaveThenWaits)

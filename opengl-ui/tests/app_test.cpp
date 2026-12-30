@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <memory>
 #include <random>
@@ -142,8 +143,28 @@ class AppTest : public ::testing::Test
     {
         feedback_.clear();
         app_->update(input, kDt, feedback_);
+        EXPECT_LE(decoders(), most_decoders_);
         app_->draw(frame_);
         cues_ += static_cast<int>(feedback_.cues.size());
+    }
+    // Polls the model until `done`, for at most 10 s.
+    bool poll_until(const std::function<bool()> &done)
+    {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < until)
+        {
+            model_->poll();
+            if (done())
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return false;
+    }
+    // Decoders open at once: no preview starts beside one still closing.
+    static unsigned decoders()
+    {
+        const auto starts = host::preview_starts(), stops = host::preview_stops();
+        return starts > stops ? starts - stops : 0u; // set_preview() starts both again
     }
     void idle(int frames = 20)
     {
@@ -253,6 +274,7 @@ class AppTest : public ::testing::Test
     std::string playlist_;
     std::unique_ptr<ptv::Model> model_;
     std::unique_ptr<ptv::App> app_;
+    unsigned most_decoders_ = 4; // what frame() allows open at once
     ptv::Frame frame_;
     hui::ui::Feedback feedback_;
     int cues_ = 0;
@@ -385,15 +407,107 @@ TEST_F(AppTest, MultiviewReleasesRemovedTilesAndSwitchesOneAudioOwner)
     EXPECT_EQ(host::preview_stops(), 2u);
     EXPECT_EQ(view.count(), 2u);
     EXPECT_TRUE(view.channel(2).empty());
-    view.stop();
-    EXPECT_EQ(host::preview_stops(), 4u);
+    // Four again, then two, then four: the new tiles wait for the decoders of the two let go.
+    const auto choose_lower = [&]
+    {
+        direction(Direction::up);
+        direction(Direction::left);
+        direction(Direction::down);
+        ASSERT_TRUE(view.choose(std::string(model_->channel(2).id)));
+        direction(Direction::right);
+        ASSERT_TRUE(view.choose(std::string(model_->channel(3).id)));
+    };
+    button(Action::north);
+    ASSERT_EQ(view.count(), 4u);
+    choose_lower();
+    settle();
+    EXPECT_EQ(host::preview_starts(), 6u);
+    const auto first = host::hold({"ptv-preview", "end"});
+    const auto second = host::hold({"ptv-preview", "end"});
+    button(Action::north);
+    ASSERT_EQ(view.count(), 2u);
+    ASSERT_TRUE(poll_until(
+        [&]
+        {
+            view.update(kDt);
+            return host::held(first) && host::held(second);
+        }));
+    button(Action::north);
+    choose_lower();
+    settle();
+    EXPECT_EQ(host::preview_starts(), 6u);
+    host::release(first);
+    host::release(second);
+    ASSERT_TRUE(poll_until(
+        [&]
+        {
+            view.update(kDt);
+            EXPECT_LE(decoders(), 4u);
+            return host::preview_starts() == 8u;
+        }));
+    view.stop(); // lets them go: each stops on its own thread
+    ASSERT_TRUE(poll_until([&] { return host::preview_stops() == 8u; }));
     EXPECT_EQ(released, created);
     EXPECT_EQ(view.audible_count(), 0u);
     host::set_preview(false);
 }
 
+// 1h: L3 lets the browse preview go; the multiview's first tile waits for its decoder, and Back
+// to browsing waits for the tile's.
+TEST_F(AppTest, MultiviewAndBrowsingWaitForTheDecoderTheyReplace)
+{
+    most_decoders_ = 1;
+    host::set_preview(true);
+    app_->configure_preview([](unsigned old, const ptv::ImagePixels &) { return old ? old : 91u; },
+                            [](unsigned) {});
+    ASSERT_TRUE(poll_until(
+        [&]
+        {
+            idle(1);
+            return host::preview_starts() == 1u;
+        }));
+    auto held = host::hold({"ptv-preview", "end"});
+    press(Action::l3);
+    ASSERT_TRUE(poll_until(
+        [&]
+        {
+            idle(1);
+            return host::held(held);
+        }));
+    idle(10);
+    EXPECT_EQ(host::preview_starts(), 1u);
+    host::release(held);
+    ASSERT_TRUE(poll_until(
+        [&]
+        {
+            idle(1);
+            return host::preview_starts() == 2u;
+        }));
+    held = host::hold({"ptv-preview", "end"});
+    press(Action::back);
+    ASSERT_TRUE(poll_until(
+        [&]
+        {
+            idle(1);
+            return host::held(held);
+        }));
+    idle(90); // past the browse preview's delay
+    EXPECT_EQ(host::preview_starts(), 2u);
+    host::release(held);
+    ASSERT_TRUE(poll_until(
+        [&]
+        {
+            idle(1);
+            return host::preview_starts() == 3u;
+        }));
+    app_->stop_preview();
+    ASSERT_TRUE(poll_until([&] { return host::preview_starts() == host::preview_stops(); }));
+    host::set_preview(false);
+}
+
 TEST_F(AppTest, MultiviewChannelPickerDoesNotStartForegroundPlayback)
 {
+    most_decoders_ = 1;
     host::set_preview(true);
     app_->configure_preview([](unsigned old, const ptv::ImagePixels &) { return old ? old : 91u; },
                             [](unsigned) {});
@@ -405,8 +519,8 @@ TEST_F(AppTest, MultiviewChannelPickerDoesNotStartForegroundPlayback)
     press(Action::confirm);
     ASSERT_TRUE(model_->take_play_request(&request));
     EXPECT_EQ(request.channel_id, model_->channel(0).id);
-    app_->stop_preview();
-    EXPECT_EQ(host::preview_starts(), host::preview_stops());
+    app_->stop_preview(); // lets it go: it stops on its own thread
+    ASSERT_TRUE(poll_until([&] { return host::preview_starts() == host::preview_stops(); }));
     host::set_preview(false);
 }
 
@@ -3103,7 +3217,7 @@ TEST_F(AppTest, PictureInPictureKeepsSelectedStreamAndReleasesOtherTiles)
     EXPECT_FALSE(list.empty());
     view.stop();
     EXPECT_FALSE(view.pinned());
-    EXPECT_EQ(host::preview_stops(), 2u);
+    ASSERT_TRUE(poll_until([&] { return host::preview_stops() == 2u; }));
     EXPECT_EQ(created, released);
     EXPECT_EQ(view.audible_count(), 0u);
     host::set_preview(false);
@@ -3111,6 +3225,7 @@ TEST_F(AppTest, PictureInPictureKeepsSelectedStreamAndReleasesOtherTiles)
 
 TEST_F(AppTest, PictureInPictureAllowsBrowsingAndGuideWithoutForegroundPlayback)
 {
+    most_decoders_ = 1;
     host::set_preview(true);
     app_->configure_preview([](unsigned old, const ptv::ImagePixels &) { return old ? old : 91u; },
                             [](unsigned) {});
@@ -3126,8 +3241,8 @@ TEST_F(AppTest, PictureInPictureAllowsBrowsingAndGuideWithoutForegroundPlayback)
     press(Action::l3);
     move(Direction::right);
     EXPECT_EQ(position(), 2);
-    app_->stop_preview();
-    EXPECT_EQ(host::preview_starts(), host::preview_stops());
+    app_->stop_preview(); // lets it go: it stops on its own thread
+    ASSERT_TRUE(poll_until([&] { return host::preview_starts() == host::preview_stops(); }));
     host::set_preview(false);
 }
 

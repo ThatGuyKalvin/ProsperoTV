@@ -8,12 +8,32 @@
 #include "iptv_xtream.h"
 #include "host_platform.hpp"
 #include <gtest/gtest.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 
 namespace
 {
+// Until `done`, for at most 10 s.
+bool poll_until(const std::function<bool()> &done)
+{
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < until)
+    {
+        if (done())
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+}
 ptv::SharedLibrary sample()
 {
     ptv::SharedLibrary out;
@@ -170,6 +190,57 @@ TEST(Sharing, WrongPinSendsNoPayloadAndCancelEndsPendingReceiver)
     EXPECT_TRUE(receiver.take_payload().empty());
     receiver.cancel();
     EXPECT_EQ(receiver.status().phase, ptv::SharePhase::cancelled);
+}
+// 1h: a share job run at once; dismissing the sheet lets it go.
+TEST(Sharing, DismissDoesNotWaitForTheTransfer)
+{
+    ptv::ShareTls receiver;
+    const auto held = host::hold({"ptv-share", "start"});
+    ASSERT_TRUE(receiver.receive(0));
+    ASSERT_TRUE(poll_until([&] { return host::held(held); }));
+    EXPECT_EQ(receiver.status().phase, ptv::SharePhase::starting);
+    std::atomic<bool> returned{false};
+    std::thread watchdog(
+        [&]
+        {
+            for (unsigned i = 0; i < 200 && !returned.load(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            host::release(held); // a cancel that waits is let go, so the test fails, not hangs
+        });
+    receiver.cancel();
+    EXPECT_TRUE(host::held(held)); // returned with the job still held
+    returned.store(true);
+    watchdog.join();
+    EXPECT_EQ(receiver.status().phase, ptv::SharePhase::cancelled);
+    EXPECT_TRUE(receiver.take_payload().empty());
+    // A new one listens at once, beside the one let go.
+    ASSERT_TRUE(receiver.receive(0));
+    ASSERT_TRUE(wait_for(receiver, ptv::SharePhase::listening));
+}
+// 1h, O4: a port still held, as by a listener let go a moment ago, is waited for.
+TEST(Sharing, AListenerWaitsForItsPortToBeFree)
+{
+    const int other = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(other, 0);
+    const int reuse = 1;
+    ASSERT_EQ(setsockopt(other, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)), 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    ASSERT_EQ(bind(other, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+    ASSERT_EQ(listen(other, 1), 0);
+    socklen_t size = sizeof(address);
+    ASSERT_EQ(getsockname(other, reinterpret_cast<sockaddr *>(&address), &size), 0);
+    const unsigned port = ntohs(address.sin_port);
+    ptv::ShareTls receiver;
+    const auto waiting = host::hold({"ptv-share", "bind.wait"});
+    ASSERT_TRUE(receiver.receive(port));
+    ASSERT_TRUE(poll_until([&] { return host::held(waiting); }));
+    EXPECT_EQ(receiver.status().phase, ptv::SharePhase::starting);
+    close(other);
+    host::release(waiting);
+    ASSERT_TRUE(wait_for(receiver, ptv::SharePhase::listening));
+    EXPECT_EQ(receiver.status().port, port);
+    receiver.cancel();
 }
 TEST(Sharing, ImportSkipsAnAccountWhoseAddressWasEditedHere)
 {

@@ -284,6 +284,7 @@ const char *DirectEndName(DirectEnd end)
 }
 
 char gLastPlaybackError[192]{};
+iptv_player_failure_t gLastFailure = IPTV_PLAYER_FAILURE_NONE;
 std::atomic<std::uint64_t> gSleepDeadlineUsec{0};
 iptv_player_controls_t gControls = nullptr;
 void *gControlsContext = nullptr;
@@ -2236,6 +2237,13 @@ class StreamRunner
     std::int64_t media_seek_target_ = -1;
 };
 
+// Its own decoder would not open before any picture: perhaps one still closing held it.
+void NoteDecoderOpenFailure(const StreamRunner &runner)
+{
+    if (!runner.HasPresentedVideo())
+        gLastFailure = IPTV_PLAYER_FAILURE_DECODER_OPEN;
+}
+
 #if IPTV_PROBE
 char *CurlProbeDuplicate(const char *source)
 {
@@ -3285,7 +3293,10 @@ int RunDirect(const char *url, StreamRunner *runner, std::uint8_t *read_buffer, 
             const std::string media_url = request.effective_url;
             iptv::http::CloseStream(&request);
             if (runner->IsWebm() && !runner->Start())
+            {
+                NoteDecoderOpenFailure(*runner);
                 return -1;
+            }
             return RunContainer(media_url.c_str(), runner, headers);
         }
         if (UrlLooksLikeWebm(request.effective_url) ||
@@ -3295,6 +3306,7 @@ int RunDirect(const char *url, StreamRunner *runner, std::uint8_t *read_buffer, 
             {
                 iptv::http::CloseStream(&request);
                 SetLastPlaybackError("The VP9 decoder could not start for this channel.");
+                NoteDecoderOpenFailure(*runner);
                 return -1;
             }
             const int webm = RunWebm(&request, runner, read_buffer, static_cast<std::size_t>(first),
@@ -3445,6 +3457,7 @@ static int RunPlayerOnce(const char *url, const char *channel_name, const char *
         gMediaSession = !live;
     }
     SetLastPlaybackError(nullptr);
+    gLastFailure = IPTV_PLAYER_FAILURE_NONE;
     const auto sleep_deadline = gSleepDeadlineUsec.load(std::memory_order_relaxed);
     if (sleep_deadline && playback_started_us >= sleep_deadline)
         return 1;
@@ -3508,6 +3521,7 @@ static int RunPlayerOnce(const char *url, const char *channel_name, const char *
         else if (!(live && UrlLooksLikeWebm(url) ? runner->StartWebm() : runner->Start()))
         {
             SetLastPlaybackError("The hardware decoder session could not be initialized.");
+            gLastFailure = IPTV_PLAYER_FAILURE_DECODER_OPEN;
             Notify("IPTV: decoder session initialization failed");
         }
         else
@@ -3580,6 +3594,8 @@ static int RunPlayerOnce(const char *url, const char *channel_name, const char *
                     SetLastPlaybackError("%s", telemetry->last_error);
                 if (!gLastPlaybackError[0])
                     SetLastPlaybackError("The channel could not be played.");
+                if (native_code == UINT32_C(0x811D0302))
+                    NoteDecoderOpenFailure(*runner);
                 NotifyLastPlaybackError();
             }
         }
@@ -3631,12 +3647,19 @@ static int RunPlayer(const char *url, const char *channel_name, const char *user
         {
             const auto elapsed = (MonotonicUsec() - began) / 1000;
             if (elapsed >= remaining)
+            {
+                gLastFailure = IPTV_PLAYER_FAILURE_NONE;
                 return 1;
+            }
             remaining -= static_cast<unsigned>(elapsed);
         }
         const int result =
             RunPlayerOnce(url, channel_name, user_agent, referrer, remaining, reconnect_live, live,
                           authorization, credential_origin, extra_headers);
+        if (result >= 0)
+            gLastFailure = IPTV_PLAYER_FAILURE_NONE;
+        else if (gLastFailure == IPTV_PLAYER_FAILURE_NONE)
+            gLastFailure = IPTV_PLAYER_FAILURE_OTHER;
         const auto target = gMediaSeekRequest.exchange(-1, std::memory_order_acq_rel);
         gMediaSeekReopen.store(false, std::memory_order_release);
         iptv_player_media_state_t media{};
@@ -3776,6 +3799,10 @@ int iptv_player_run_configured(const char *url, const char *channel_name, const 
 const char *iptv_player_last_error(void)
 {
     return gLastPlaybackError;
+}
+iptv_player_failure_t iptv_player_last_failure(void)
+{
+    return gLastFailure;
 }
 
 void iptv_player_set_sleep_deadline(uint64_t deadline_usec)

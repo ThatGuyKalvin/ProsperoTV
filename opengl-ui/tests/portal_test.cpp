@@ -9,11 +9,25 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <atomic>
 #include <chrono>
+#include <functional>
 #include <thread>
 
 namespace
 {
+// Until `done`, for at most 10 s.
+bool poll_until(const std::function<bool()> &done)
+{
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < until)
+    {
+        if (done())
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+}
 class PortalTest : public ::testing::Test
 {
   protected:
@@ -212,6 +226,37 @@ TEST_F(PortalTest, ResolvingOnAWorkerCompletesAndCanBeCancelled)
     EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
     EXPECT_TRUE(job.done());
     EXPECT_TRUE(job.url().empty());
+}
+
+// 1h: a portal_link job; cancel() lets it go.
+TEST_F(PortalTest, CancelReturnsWhileTheLinkIsHeld)
+{
+    response("type=itv&action=create_link&cmd=live&forced_storage=undefined&disable_ad=0",
+             R"({"js":{"cmd":"ffmpeg https://cdn.invalid/live.ts"}})");
+    ptv::PortalResolveJob job;
+    const auto held = host::hold({"ptv-portal-link", "start"});
+    ASSERT_TRUE(job.start(credentials, "live"));
+    ASSERT_TRUE(poll_until([&] { return host::held(held); }));
+    EXPECT_FALSE(job.done());
+    std::atomic<bool> returned{false};
+    std::thread watchdog(
+        [&]
+        {
+            for (unsigned i = 0; i < 200 && !returned.load(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            host::release(held); // a cancel that waits is let go, so the test fails, not hangs
+        });
+    job.cancel();
+    EXPECT_TRUE(host::held(held)); // returned with the job still held
+    returned.store(true);
+    watchdog.join();
+    EXPECT_TRUE(job.done());
+    EXPECT_FALSE(job.succeeded());
+    // The next one starts at once, beside the one let go.
+    ASSERT_TRUE(job.start(credentials, "live"));
+    ASSERT_TRUE(poll_until([&] { return job.done(); }));
+    ASSERT_TRUE(job.succeeded()) << job.error();
+    EXPECT_EQ(job.url(), "https://cdn.invalid/live.ts");
 }
 } // namespace
 

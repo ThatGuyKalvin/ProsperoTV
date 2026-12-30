@@ -31,6 +31,15 @@ extern "C"
                                       const char *authorization, const char *credential_origin,
                                       unsigned stop_after_ms, int reconnect_live, int live);
     const char *iptv_player_last_error(void);
+    /* Why the last run failed: decoder_open is its own decoder not opening before the first
+     * picture. */
+    typedef enum iptv_player_failure
+    {
+        IPTV_PLAYER_FAILURE_NONE = 0,
+        IPTV_PLAYER_FAILURE_DECODER_OPEN = 1,
+        IPTV_PLAYER_FAILURE_OTHER = 2,
+    } iptv_player_failure_t;
+    iptv_player_failure_t iptv_player_last_failure(void);
     /* Monotonic deadline shared across channel switches and URL retries; 0 disables it. */
     void iptv_player_set_sleep_deadline(uint64_t deadline_usec);
     /* Set only between sessions. Called on the player's control thread with

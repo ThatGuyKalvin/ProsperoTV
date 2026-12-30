@@ -5,10 +5,23 @@
 #include "host_preview.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
+#include <functional>
 #include <thread>
 
 namespace
 {
+// Until `done`, for at most 10 s.
+bool poll_until(const std::function<bool()> &done)
+{
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < until)
+    {
+        if (done())
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+}
 TEST(PreviewPixels, HlgUsesReferenceLuminanceAndRetainsTenBitSamples)
 {
     std::vector<std::uint16_t> samples(4 * 4 * 3 / 2, 512);
@@ -119,7 +132,7 @@ TEST(PreviewPixels, BoundsTheWorkForLargeAndPortraitPictures)
     EXPECT_EQ(pixels.height, 360);
 }
 
-TEST(LivePreview, WaitsForFocusDiscardsOldFramesAndJoinsBeforeClosing)
+TEST(LivePreview, WaitsForFocusDiscardsOldFramesAndStopsWhenCleared)
 {
     host::set_preview(true);
     ptv::LivePreview preview;
@@ -168,9 +181,15 @@ TEST(LivePreview, WaitsForFocusDiscardsOldFramesAndJoinsBeforeClosing)
         preview.update(first, 0.005f);
     }
     preview.update(first, 1.2f);
-    for (int i = 0; i < 100 && host::preview_starts() != 2; ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    preview.clear();
+    // The next one starts once the job let go has ended, which may come just after its stop.
+    ASSERT_TRUE(poll_until(
+        [&]
+        {
+            preview.update(first, 0.005f);
+            return host::preview_starts() == 2;
+        }));
+    preview.clear(); // lets it go: it stops on its own thread
+    ASSERT_TRUE(poll_until([] { return host::preview_stops() == 2; }));
     EXPECT_EQ(host::preview_starts(), 2u);
     EXPECT_EQ(host::preview_stops(), 2u);
     EXPECT_EQ(preview.find("first").id, 0u);

@@ -156,6 +156,7 @@ struct ClassInfo
     bool network_slot; // holds the app's one network turn from its start
     bool big_results;
     bool decoder;
+    bool requests; // HTTP requests without the network turn: cancels reach them too
     OnClose on_close;
 };
 const ClassInfo &info(JobClass job_class);
@@ -170,7 +171,7 @@ namespace point
 inline constexpr const char start[] = "start", end[] = "end", network_left[] = "network.left",
                             save_begin[] = "save.begin", file_wait[] = "file.wait",
                             read_open[] = "read.open", read_rows[] = "read.rows", parse[] = "parse",
-                            save_swap[] = "save.swap", batch[] = "batch";
+                            save_swap[] = "save.swap", batch[] = "batch", frame[] = "frame";
 }
 
 class Scheduler;
@@ -311,9 +312,13 @@ class View
     unsigned running(JobClass job_class) const;  // not let go
     unsigned stopping(JobClass job_class) const; // let go, not ended
     unsigned stopping() const;
+    // Let go, not ended, of the classes with `flag`.
+    unsigned stopping_with(bool ClassInfo::*flag) const;
     // Started jobs, let go or not, with a file that starts so.
     unsigned touching(std::string_view prefix) const;
     bool freeing() const;
+    // Freeing what was not disposed as small.
+    bool freeing_big() const;
 
   private:
     const Scheduler *scheduler_;
@@ -370,9 +375,13 @@ class Scheduler
         return closed_;
     }
     void hold_admission(bool on); // all but remove_files
-    // Freed on the free worker, which starts itself; any thread.
-    void dispose(std::shared_ptr<const void> item);
+    // Not closed, held or shut to this class.
+    bool admits(JobClass job_class) const;
+    // Freed on the free worker, which starts itself; any thread. small: a job of a small class
+    // or what it holds, which freeing_big() leaves out.
+    void dispose(std::shared_ptr<const void> item, bool small = false);
     bool freeing() const;
+    bool freeing_big() const;
     View view() const
     {
         return View(*this);

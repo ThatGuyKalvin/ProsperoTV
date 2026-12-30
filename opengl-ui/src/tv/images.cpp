@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <utility>
 #include <jpeglib.h>
 #include <png.h>
 
@@ -160,75 +161,117 @@ bool decode_image(std::span<const std::uint8_t> bytes, ImagePixels *image)
     return true;
 }
 
+struct ImageCache::Job final : jobs::Job
+{
+    Job(std::string url, std::uint64_t generation)
+        : jobs::Job(jobs::JobClass::image), url(std::move(url)), generation(generation)
+    {
+    }
+    const std::string url;
+    const std::uint64_t generation;
+    ImagePixels pixels; // read once ended
+    void run() override
+    {
+        std::vector<std::uint8_t> bytes;
+        if (platform::fetch_image(url.c_str(), &bytes, &request()) && !cancelled())
+            (void)decode_image(bytes, &pixels);
+    }
+    void release_results() override
+    {
+        pixels = {};
+    }
+};
+
+ImageCache::ImageCache() = default;
 ImageCache::~ImageCache()
 {
     clear();
+    if (job_)
+        jobs().dispose(std::exchange(job_, {}), true);
+    if (own_)
+    {
+        const jobs::AllowBlocking teardown("~ImageCache");
+        own_.reset();
+    }
 }
-void ImageCache::configure(Upload upload, Release release)
+jobs::Scheduler &ImageCache::jobs()
+{
+    if (jobs_)
+        return *jobs_;
+    if (!own_)
+        own_ = std::make_unique<jobs::Scheduler>(nullptr);
+    return *own_;
+}
+void ImageCache::configure(Upload upload, Release release, jobs::Scheduler *jobs)
 {
     clear();
     upload_ = std::move(upload);
     release_ = std::move(release);
+    if (jobs != nullptr)
+        jobs_ = jobs;
 }
+// The fetch is let go: it ends on its own thread, and nothing it made is uploaded. Until it has
+// ended it stays in job_, so the next fetch waits for it.
 void ImageCache::clear()
 {
-    stop_.store(true);
-    if (thread_ != nullptr)
+    ++generation_;
+    if (job_)
     {
-        const jobs::KnownStall known("ImageCache::clear");
-        platform::thread_join(thread_);
+        jobs().cancel(job_);
+        if (job_->ended())
+            jobs().dispose(std::exchange(job_, {}), true);
     }
-    thread_ = nullptr;
     for (const auto &[url, entry] : entries_)
         if (entry.texture.id != 0 && release_)
             release_(entry.texture.id);
     entries_.clear();
-    pending_ = {};
 }
 ImageTexture ImageCache::find(std::string_view url) const
 {
     const auto found = entries_.find(std::string(url));
     return found == entries_.end() ? ImageTexture{} : found->second.texture;
 }
-void *ImageCache::work(void *self)
-{
-    auto &cache = *static_cast<ImageCache *>(self);
-    std::vector<std::uint8_t> bytes;
-    const iptv::http::RequestControl control{
-        [](void *context) { return static_cast<ImageCache *>(context)->stop_.load(); }, &cache};
-    if (platform::fetch_image(cache.fetching_.c_str(), &bytes, &control) && !cache.stop_.load())
-        (void)decode_image(bytes, &cache.pending_);
-    cache.done_.store(true);
-    return nullptr;
-}
 void ImageCache::update(const std::vector<std::string> &urls)
 {
     if (!upload_ || !release_)
         return;
     const auto now = platform::unix_time();
-    if (thread_ != nullptr && done_.load())
+    if (job_ && job_->ended())
     {
+        auto job = std::exchange(job_, {});
+        if (job->generation == generation_)
         {
-            const jobs::KnownStall known("ImageCache join");
-            platform::thread_join(thread_);
+            auto &entry = entries_[job->url];
+            if (job->let_go())
+                entry.retry = 0; // cut by close(): not tried
+            else
+            {
+                if (!job->pixels.rgba.empty())
+                    entry.texture = {upload_(job->pixels), job->pixels.width, job->pixels.height};
+                entry.retry = now + 60;
+            }
         }
-        thread_ = nullptr;
-        auto &entry = entries_[fetching_];
-        if (!pending_.rgba.empty())
-            entry.texture = {upload_(pending_), pending_.width, pending_.height};
-        entry.retry = now + 60;
-        pending_ = {};
+        jobs().dispose(std::move(job), true);
     }
     ++tick_;
     for (const auto &url : urls)
         if (const auto found = entries_.find(url); found != entries_.end())
             found->second.used = tick_;
-    if (thread_ != nullptr)
+    if (job_)
     {
-        if (std::find(urls.begin(), urls.end(), fetching_) == urls.end())
-            stop_.store(true);
+        if (job_->generation == generation_ &&
+            std::find(urls.begin(), urls.end(), job_->url) == urls.end())
+        {
+            ++generation_;
+            jobs().cancel(job_);
+            // Not tried: back in view, it is fetched again once this one has ended.
+            if (const auto found = entries_.find(job_->url); found != entries_.end())
+                found->second.retry = 0;
+        }
         return;
     }
+    if (!jobs().admits(jobs::JobClass::image))
+        return; // closed or held (storage): tried again once open
     for (const auto &url : urls)
     {
         if (url.empty() || url.size() > iptv::http::kMaxUrlBytes ||
@@ -250,11 +293,19 @@ void ImageCache::update(const std::vector<std::string> &urls)
         }
         auto &entry = entries_[url];
         entry.used = tick_;
+        auto job = std::make_shared<Job>(url, generation_);
+        auto &scheduler = jobs();
+        scheduler.submit(job);
+        scheduler.admit_now(job);
+        if (!job->running() && !job->ended())
+            scheduler.cancel(job); // not let in: tried again on a later update
+        if (job->ended() && !job->ran())
+        {
+            scheduler.dispose(std::move(job), true);
+            return;
+        }
         entry.retry = now + 60;
-        fetching_ = url;
-        done_.store(false);
-        stop_.store(false);
-        thread_ = platform::thread_start(work, this, 1024u * 1024u, "ptv-image");
+        job_ = std::move(job);
         return;
     }
 }

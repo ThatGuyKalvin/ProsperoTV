@@ -400,6 +400,8 @@
     {"The guide download could not start.", {"تعذر بدء تنزيل الدليل.", "לא ניתן להתחיל בהורדת המדריך."}},
     {"This programme has not started", {"لم يبدأ هذا البرنامج", "תוכנית זו עדיין לא התחילה"}},
     {"Catch-up is not available for this programme", {"إعادة المشاهدة غير متاحة لهذا البرنامج", "צפייה חוזרת אינה זמינה לתוכנית זו"}},
+    {"Choose the channel again in a moment.", {"اختر القناة مجددًا بعد لحظة.", "בחר שוב בערוץ בעוד רגע."}},
+    {"The previous picture is still closing", {"لا تزال الصورة السابقة قيد الإغلاق", "התמונה הקודמת עדיין נסגרת"}},
     {"Sleep timer finished", {"انتهى مؤقت النوم", "טיימר השינה הסתיים"}},
     {"The keyboard is not available", {"لوحة المفاتيح غير متاحة", "המקלדת אינה זמינה"}},
     {"Close ProsperoTV and open it again.", {"أغلق ProsperoTV وافتحه مجددًا.", "סגור את ProsperoTV ופתח אותו שוב."}},

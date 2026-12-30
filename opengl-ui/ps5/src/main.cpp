@@ -515,7 +515,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
         std::uint64_t frames = 0;
         std::int64_t previous = sys::monotonic_us();
         std::int64_t last_frame_start = previous;
-        ptv::PortalResolveJob portal_link;
+        ptv::PortalResolveJob portal_link(&model.jobs());
         StorageJob storage;
         bool storage_waiting = false; // the Model's jobs end first (Model::poll_storage)
         bool resolving_portal = false;
@@ -863,6 +863,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
                 say("[TV] closing: the update is staged");
                 script.closing("the update is staged");
                 app.stop_preview();
+                portal_link.cancel();
                 model.close();
                 model.shutdown(); // every job's NetworkShutdown before static destructors
                 audio_out.stop();
@@ -876,6 +877,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
                 // would close it: nothing is killed.
                 say("[TV] closing: the test script ended");
                 app.stop_preview();
+                portal_link.cancel();
                 model.close();
                 model.shutdown(); // every job's NetworkShutdown before static destructors
                 audio_out.stop();
@@ -919,6 +921,7 @@ struct PlaybackOutcome
     int result = -1;
     unsigned attempts = 0;
     unsigned selected = 0;
+    bool stuck = false; // a decoder the menu let go was still closing: no address is blamed
 };
 
 constexpr unsigned kAutotestMaxCandidates = 8;
@@ -972,10 +975,13 @@ void append_autotest_receipt(const char *archive_path, const char *receipt_path)
     std::fclose(archive);
 }
 
-// Plays the channel's addresses in order until one opens.
+// Plays the channel's addresses in order until one opens. With a model, an address whose decoder
+// would not open while one the menu let go was still open is tried once more after it ends; if
+// it does not end, the attempt stops there.
 PlaybackOutcome play_candidates(const ptv::PlayRequest &request, unsigned stop_after_ms,
                                 const char *archive_path,
-                                const ptv::PlaybackResume *resume = nullptr)
+                                const ptv::PlaybackResume *resume = nullptr,
+                                ptv::Model *model = nullptr)
 {
     PlaybackOutcome outcome{};
     // A reconnect after playback started may move along the source's addresses.
@@ -983,7 +989,7 @@ PlaybackOutcome play_candidates(const ptv::PlayRequest &request, unsigned stop_a
     for (const auto &base : request.host_bases)
         bases.push_back(base.c_str());
     iptv_player_set_origin_aliases(bases.data(), static_cast<unsigned>(bases.size()));
-    for (std::size_t candidate = 0; candidate < request.urls.size(); ++candidate)
+    for (std::size_t candidate = 0; candidate < request.urls.size();)
     {
         ++outcome.attempts;
         char marker[128]{};
@@ -1020,6 +1026,18 @@ PlaybackOutcome play_candidates(const ptv::PlayRequest &request, unsigned stop_a
             outcome.selected = static_cast<unsigned>(candidate + 1u);
             break;
         }
+        using Retry = ptv::Model::DecoderRetry;
+        const Retry retry = model == nullptr
+                                ? Retry::none
+                                : model->retry_decoder_open(iptv_player_last_failure() ==
+                                                            IPTV_PLAYER_FAILURE_DECODER_OPEN);
+        if (retry == Retry::stuck)
+        {
+            outcome.stuck = true;
+            break;
+        }
+        if (retry == Retry::none)
+            ++candidate;
     }
     return outcome;
 }
@@ -1694,7 +1712,7 @@ int main()
             iptv_input_schedule_start(); // "during" steps count from here
         ptv::crash::phase(ptv::crash::Phase::playback);
         const PlaybackOutcome outcome =
-            play_candidates(request, script.watch_ms(), nullptr, resume ? &*resume : nullptr);
+            play_candidates(request, script.watch_ms(), nullptr, resume ? &*resume : nullptr, &model);
         if (outcome.result >= 0)
         {
             std::string hop(4096, '\0');
@@ -1718,7 +1736,7 @@ int main()
         const long long seconds = (sys::monotonic_us() - started) / 1000000;
         // 1: the viewer stopped it; 0: it ended; below 0: it did not play, and why.
         const char *reason = outcome.result < 0 ? iptv_player_last_error() : nullptr;
-        if (outcome.result < 0)
+        if (outcome.result < 0 && !outcome.stuck)
         {
             std::string receipt;
             (void)save::read_file(kLatestReceiptPath, &receipt, 65536);
@@ -1728,11 +1746,11 @@ int main()
             (void)save::write_atomic(tv::storage::logs_dir() + "/prosperotv-last-failure.txt",
                                      report);
         }
-        say("[TV] playback result=%d attempts=%u selected=%u seconds=%lld%s%s%s", outcome.result,
+        say("[TV] playback result=%d attempts=%u selected=%u seconds=%lld%s%s%s%s", outcome.result,
             outcome.attempts, outcome.selected, seconds,
             reason != nullptr && reason[0] != '\0' ? " reason=\"" : "",
             reason != nullptr && reason[0] != '\0' ? reason : "",
-            reason != nullptr && reason[0] != '\0' ? "\"" : "");
+            reason != nullptr && reason[0] != '\0' ? "\"" : "", outcome.stuck ? " stuck=1" : "");
         if (outcome.result >= 0 && seconds >= 10 && request.record_channel_result)
         {
             std::string receipt;
@@ -1769,7 +1787,7 @@ int main()
         }
         tv_tuning_clear();
         const iptv::StoreStatus history =
-            request.record_channel_result
+            request.record_channel_result && !outcome.stuck
                 ? iptv::RecordPlaybackResult(iptv::kDefaultPlaybackHistoryPath, request.source_id,
                                              request.channel_id, outcome.result >= 0,
                                              outcome.result)
@@ -1778,8 +1796,8 @@ int main()
             say("[TV] history channel=%s result=%d store=%u", request.channel_id.c_str(),
                 outcome.result, static_cast<unsigned>(history));
         last = {};
-        last.result = outcome.result;
-        if (outcome.result < 0)
+        last.result = outcome.stuck ? 0 : outcome.result;
+        if (last.result < 0)
         {
             last.channel_id = request.record_channel_result ? request.channel_id : std::string();
             last.channel_name = request.channel_name;
