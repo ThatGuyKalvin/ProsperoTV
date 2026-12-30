@@ -18,7 +18,7 @@ class VodScreen
     bool back();
     void refresh();
     void draw(ui::Canvas &) const;
-    std::vector<std::string> image_urls() const;
+    std::vector<ArtWant> image_urls() const;
     int hints(ui::Hint *, int) const;
     bool details_open() const
     {

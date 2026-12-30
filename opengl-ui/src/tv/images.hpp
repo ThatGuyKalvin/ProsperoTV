@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "tv/art_fetch.hpp"
+#include "tv/art_url.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -34,8 +37,23 @@ namespace jobs
 {
 class Scheduler;
 }
+// A picture a screen shows, and where.
+struct ArtWant
+{
+    ArtWant(std::string url, ArtRole role = ArtRole::logo) : url(std::move(url)), role(role)
+    {
+    }
+    ArtWant(const char *url, ArtRole role = ArtRole::logo) : ArtWant(std::string(url), role)
+    {
+    }
+    std::string url;
+    ArtRole role;
+};
+
 // One fetch at a time, as an image job: nothing here waits for it. A picture is uploaded only
-// in update(), and only from the job of this generation.
+// in update(), and only from the job of this generation. A TMDB picture is fetched at its role's
+// size (art_url.hpp) and kept under the address the screen asked for; failures wait as their
+// class says (NegativeCache).
 class ImageCache
 {
   public:
@@ -48,9 +66,13 @@ class ImageCache
     // Null jobs: a scheduler of its own (tests), which ~ImageCache waits for.
     void configure(Upload upload, Release release, jobs::Scheduler *jobs = nullptr);
     // Called on the renderer thread. Only these visible pictures are fetched;
-    // the first URL is the focused channel, so its large picture comes first.
-    void update(const std::vector<std::string> &urls);
+    // the first is the focused one, so its large picture comes first.
+    void update(const std::vector<ArtWant> &wants);
     ImageTexture find(std::string_view url) const;
+    const NegativeCache &failures() const
+    {
+        return failures_;
+    }
     void clear();
     struct Job;
 
@@ -58,15 +80,18 @@ class ImageCache
     struct Entry
     {
         ImageTexture texture;
-        std::uint64_t used = 0, retry = 0;
+        std::uint64_t used = 0;
     };
+    void finish(Job &job, std::uint64_t now);
     jobs::Scheduler &jobs();
     jobs::Scheduler *jobs_ = nullptr;
     std::unique_ptr<jobs::Scheduler> own_;
     Upload upload_;
     Release release_;
     std::unordered_map<std::string, Entry> entries_;
-    std::uint64_t tick_ = 0, generation_ = 0;
+    NegativeCache failures_;
+    std::shared_ptr<ArtFetcher> fetcher_ = std::make_shared<ArtFetcher>();
+    std::uint64_t tick_ = 0, generation_ = 0, held_until_ = 0;
     // Let go but not ended: the next fetch waits for it.
     std::shared_ptr<Job> job_;
 };
