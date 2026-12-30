@@ -1,194 +1,69 @@
-// ProsperoTV - PNG/JPEG decoding and a small cache for the pictures in view.
+// ProsperoTV - A small cache of textures for the pictures in view.
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/images.hpp"
+#include "tv/art_decode.hpp"
 #include "tv/platform.hpp"
 #include "tv/workers.hpp"
 
 #include <algorithm>
-#include <csetjmp>
-#include <cstdio>
-#include <cstring>
 #include <memory>
 #include <utility>
-#include <jpeglib.h>
-#include <png.h>
 
 namespace ptv
 {
-namespace
-{
-constexpr std::size_t kMaxBytes = 2u * 1024u * 1024u;
-constexpr std::size_t kCacheSize = 64;
-bool dimensions(unsigned width, unsigned height)
-{
-    return width > 0 && height > 0 && width <= 1024 && height <= 1024;
-}
-struct JpegError
-{
-    jpeg_error_mgr base;
-    std::jmp_buf jump;
-};
-void jpeg_error(j_common_ptr decoder)
-{
-    auto *error = reinterpret_cast<JpegError *>(decoder->err);
-    std::longjmp(error->jump, 1);
-}
-void jpeg_quiet(j_common_ptr)
-{
-}
-bool decode_jpeg(std::span<const std::uint8_t> bytes, ImagePixels *out)
-{
-    // Objects that own memory live outside the setjmp frame. libjpeg errors
-    // must not skip a C++ destructor or terminate the application.
-    // Decoder fields change after setjmp; heap storage keeps them defined
-    // when libjpeg jumps back after an error.
-    struct State
-    {
-        jpeg_decompress_struct decoder{};
-        JpegError error{};
-    };
-    auto state = std::make_unique<State>();
-    auto &decoder = state->decoder;
-    auto &error = state->error;
-    decoder.err = jpeg_std_error(&error.base);
-    error.base.error_exit = jpeg_error;
-    error.base.output_message = jpeg_quiet;
-    if (setjmp(error.jump))
-    {
-        jpeg_destroy_decompress(&decoder);
-        return false;
-    }
-    jpeg_create_decompress(&decoder);
-    jpeg_mem_src(&decoder, bytes.data(), static_cast<unsigned long>(bytes.size()));
-    if (jpeg_read_header(&decoder, TRUE) != JPEG_HEADER_OK ||
-        !dimensions(decoder.image_width, decoder.image_height))
-    {
-        jpeg_destroy_decompress(&decoder);
-        return false;
-    }
-    decoder.out_color_space = JCS_RGB;
-    jpeg_start_decompress(&decoder);
-    out->width = static_cast<int>(decoder.output_width);
-    out->height = static_cast<int>(decoder.output_height);
-    out->rgba.resize(static_cast<std::size_t>(out->width) * out->height * 4);
-    unsigned char row[1024 * 3];
-    while (decoder.output_scanline < decoder.output_height)
-    {
-        const auto y = decoder.output_scanline;
-        JSAMPROW rows[] = {row};
-        if (jpeg_read_scanlines(&decoder, rows, 1) != 1)
-        {
-            jpeg_destroy_decompress(&decoder);
-            return false;
-        }
-        for (int x = 0; x < out->width; ++x)
-        {
-            auto *pixel = out->rgba.data() + (static_cast<std::size_t>(y) * out->width + x) * 4;
-            std::memcpy(pixel, row + x * 3, 3);
-            pixel[3] = 255;
-        }
-    }
-    const bool ok = jpeg_finish_decompress(&decoder) != 0 && error.base.num_warnings == 0;
-    jpeg_destroy_decompress(&decoder);
-    return ok;
-}
-} // namespace
-
-bool decode_image(std::span<const std::uint8_t> bytes, ImagePixels *image)
-{
-    if (image == nullptr || bytes.size() < 8 || bytes.size() > kMaxBytes)
-        return false;
-    ImagePixels decoded;
-    if (png_sig_cmp(bytes.data(), 0, 8) == 0)
-    {
-        png_image png{};
-        png.version = PNG_IMAGE_VERSION;
-        if (!png_image_begin_read_from_memory(&png, bytes.data(), bytes.size()))
-        {
-            png_image_free(&png);
-            return false;
-        }
-        if (!dimensions(png.width, png.height))
-        {
-            png_image_free(&png);
-            return false;
-        }
-        png.format = PNG_FORMAT_RGBA;
-        decoded.width = static_cast<int>(png.width);
-        decoded.height = static_cast<int>(png.height);
-        decoded.rgba.resize(PNG_IMAGE_SIZE(png));
-        const bool ok = png_image_finish_read(&png, nullptr, decoded.rgba.data(), 0, nullptr) != 0;
-        png_image_free(&png);
-        if (!ok)
-            return false;
-    }
-    else if (bytes[0] != 0xff || bytes[1] != 0xd8 || !decode_jpeg(bytes, &decoded))
-        return false;
-
-    const int longest = std::max(decoded.width, decoded.height);
-    if (longest <= 256)
-    {
-        *image = std::move(decoded);
-        return true;
-    }
-    ImagePixels scaled;
-    scaled.width = std::max(1, decoded.width * 256 / longest);
-    scaled.height = std::max(1, decoded.height * 256 / longest);
-    scaled.rgba.resize(static_cast<std::size_t>(scaled.width) * scaled.height * 4);
-    // Area average in premultiplied alpha keeps transparent logo edges clean.
-    for (int y = 0; y < scaled.height; ++y)
-        for (int x = 0; x < scaled.width; ++x)
-        {
-            unsigned color[3]{}, alpha = 0, count = 0;
-            for (int sy = y * decoded.height / scaled.height;
-                 sy < (y + 1) * decoded.height / scaled.height; ++sy)
-                for (int sx = x * decoded.width / scaled.width;
-                     sx < (x + 1) * decoded.width / scaled.width; ++sx)
-                {
-                    const auto *p = decoded.rgba.data() + (sy * decoded.width + sx) * 4;
-                    for (int c = 0; c < 3; ++c)
-                        color[c] += p[c] * p[3];
-                    alpha += p[3];
-                    ++count;
-                }
-            auto *p = scaled.rgba.data() + (y * scaled.width + x) * 4;
-            for (int c = 0; c < 3; ++c)
-                p[c] = alpha == 0 ? 0 : static_cast<std::uint8_t>(color[c] / alpha);
-            p[3] = static_cast<std::uint8_t>(alpha / count);
-        }
-    *image = std::move(scaled);
-    return true;
-}
-
 struct ImageCache::Job final : jobs::Job
 {
-    Job(std::string url, std::string fetch_url, bool skip_rewrite,
+    Job(std::string url, std::string fetch_url, bool skip_rewrite, ArtRole role,
         std::shared_ptr<ArtFetcher> fetcher, std::uint64_t generation)
         : jobs::Job(jobs::JobClass::image), url(std::move(url)), fetch_url(std::move(fetch_url)),
-          skip_rewrite(skip_rewrite), fetcher(std::move(fetcher)), generation(generation)
+          skip_rewrite(skip_rewrite), role(role), fetcher(std::move(fetcher)),
+          generation(generation)
     {
     }
     const std::string url, fetch_url; // asked for; fetched first
     const bool skip_rewrite;
+    const ArtRole role;
     const std::shared_ptr<ArtFetcher> fetcher;
     const std::uint64_t generation;
-    // Read once ended.
+    // Read once ended. decodes[i]: attempt i's decode, cancelled when it was not decoded.
     std::vector<ArtAttempt> attempts;
-    FetchClass decoded = FetchClass::cancelled;
+    std::vector<FetchClass> decodes;
     ImagePixels pixels;
+    void fetch_and_decode(std::vector<std::uint8_t> &bytes)
+    {
+        decodes.resize(attempts.size(), FetchClass::cancelled);
+        if (attempts.back().fetch.cls != FetchClass::ok || cancelled())
+            return;
+        DecodedArt art;
+        decodes.back() = decode_art(bytes, role, &art, nullptr, {[this] { return cancelled(); }});
+        bytes = {};
+        pixels = std::move(art.pixels); // 3m keeps the facts, fill and backdrop
+    }
     void run() override
     {
         std::vector<std::uint8_t> bytes;
-        // decode_image takes at most 2 MiB, so no more is downloaded until the scaled decode.
-        attempts = fetch_art(*fetcher, url, fetch_url, skip_rewrite, &bytes, kMaxBytes, &request());
-        if (attempts.back().fetch.cls != FetchClass::ok || cancelled())
+        attempts = fetch_art(*fetcher, url, fetch_url, skip_rewrite, &bytes, kArtJpegCap,
+                             &request());
+        fetch_and_decode(bytes);
+        // Too large, or not decoding: the header still tries the row's size once.
+        const auto &last = attempts.back();
+        const bool big = last.fetch.cls == FetchClass::too_large ||
+                         decodes.back() == FetchClass::too_large ||
+                         decodes.back() == FetchClass::decode_failed;
+        const auto smaller = big ? art_smaller_url(last.url, role) : std::string();
+        if (smaller.empty() || cancelled() ||
+            std::any_of(attempts.begin(), attempts.end(),
+                        [&](const ArtAttempt &attempt) { return attempt.url == smaller; }))
             return;
-        decoded = decode_image(bytes, &pixels) ? FetchClass::ok : FetchClass::decode_failed;
+        attempts.push_back(
+            {smaller, fetch_image(*fetcher, smaller.c_str(), &bytes, kArtJpegCap, &request())});
+        fetch_and_decode(bytes);
     }
     void release_results() override
     {
         attempts = {};
+        decodes = {};
         pixels = {};
     }
 };
@@ -246,21 +121,29 @@ void ImageCache::finish(Job &job, std::uint64_t now)
 {
     if (job.attempts.empty())
         return;
-    for (const auto &attempt : job.attempts)
-        failures_.record(attempt.url, attempt.fetch, now);
-    const auto &last = job.attempts.back();
-    if (last.fetch.cls != FetchClass::ok)
-        return;
-    if (job.decoded != FetchClass::ok || job.pixels.rgba.empty())
+    for (std::size_t i = 0; i < job.attempts.size(); ++i)
     {
-        // With no Content-Length a cut-short body looks the same: once, that is transient.
-        const auto *before = failures_.find(last.url);
-        const bool again = before && before->cls == FetchClass::transient;
-        failures_.record(
-            last.url, last.fetch.sized || again ? FetchClass::decode_failed : FetchClass::transient,
-            now);
-        return;
+        const auto &attempt = job.attempts[i];
+        const auto decoded = i < job.decodes.size() ? job.decodes[i] : FetchClass::cancelled;
+        if (attempt.fetch.cls != FetchClass::ok || decoded == FetchClass::cancelled)
+            failures_.record(attempt.url, attempt.fetch, now);
+        else if (decoded == FetchClass::too_large)
+            failures_.record(attempt.url, FetchClass::too_large, now);
+        else if (decoded != FetchClass::ok)
+        {
+            // With no Content-Length a cut-short body looks the same: once, that is transient.
+            const auto *before = failures_.find(attempt.url);
+            const bool again = before && before->cls == FetchClass::transient;
+            failures_.record(attempt.url,
+                             attempt.fetch.sized || again ? FetchClass::decode_failed
+                                                          : FetchClass::transient,
+                             now);
+        }
     }
+    const auto &last = job.attempts.back();
+    if (last.fetch.cls != FetchClass::ok || job.decodes.size() != job.attempts.size() ||
+        job.decodes.back() != FetchClass::ok || job.pixels.rgba.empty())
+        return;
     failures_.forget(last.url);
     if (!entries_.contains(job.url) && entries_.size() >= kCacheSize)
     {
@@ -319,6 +202,12 @@ void ImageCache::update(const std::vector<ArtWant> &wants)
             continue;
         // A rewrite known to be missing goes straight to the original's own entry.
         auto fetch_url = art_fetch_url(url, want.role);
+        // A header still that failed at its size asks for the row's meanwhile; a missing one
+        // goes back to the address asked for (below).
+        if (const auto failed = failures_.blocked(fetch_url, now);
+            failed && *failed != FetchClass::not_found)
+            if (auto smaller = art_smaller_url(fetch_url, want.role); !smaller.empty())
+                fetch_url = std::move(smaller);
         bool skip_rewrite = false;
         if (fetch_url != url)
         {
@@ -334,8 +223,8 @@ void ImageCache::update(const std::vector<ArtWant> &wants)
             std::all_of(entries_.begin(), entries_.end(),
                         [&](const auto &entry) { return entry.second.used == tick_; }))
             return;
-        auto job =
-            std::make_shared<Job>(url, std::move(fetch_url), skip_rewrite, fetcher_, generation_);
+        auto job = std::make_shared<Job>(url, std::move(fetch_url), skip_rewrite, want.role,
+                                         fetcher_, generation_);
         auto &scheduler = jobs();
         scheduler.submit(job);
         scheduler.admit_now(job);

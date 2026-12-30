@@ -26,7 +26,9 @@ std::string_view tmdb_size(ArtRole role);
 // the role's size, unless its own size is already narrower; anything else as it is.
 std::string art_fetch_url(std::string_view url, ArtRole role);
 
-// The next address when the header still is too large: the same TMDB image at w300. Empty for
-// every other role and address.
+// The next address when the header still fails at its size: the same TMDB image at w300. A
+// TMDB address does not say whether it is a still or a backdrop; both have w300 (stills: w92,
+// w185, w300, original; backdrops: w300, w780, w1280, original). Empty for every other role
+// and address.
 std::string art_smaller_url(std::string_view url, ArtRole role);
 } // namespace ptv

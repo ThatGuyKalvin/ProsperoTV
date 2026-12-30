@@ -57,7 +57,6 @@ remote_input        ui      # phone buttons as menu input
 tv_remote_input     ui      # HDMI remote as menu input
 images              ui      # ImageCache uploads textures
 preview             ui      # LivePreview draws into a texture
-preview_decode      ui      # the decoder port and its RGBA conversion into ImagePixels
 
 kit                 widgets # the kit bundle: short names, Frame, the screen's metrics
 widgets/tokens      widgets # Dusk extended: colours, sizes, pace
@@ -81,6 +80,7 @@ model*              model   # model.hpp and every model_*.cpp
 play_request        model   # PlayRequest carries PortalCredentials (net), so not domain
 vod                 model   # whole file: VodLibrary state with its fetch and save
 source_check        model   # whole file: SourceCheck job with its CheckStore
+preview_decode      model   # the preview decoder port: a PlayRequest in, ImagePixels out
 
 portal              net
 local_tv            net
@@ -109,6 +109,8 @@ persisted_keys      domain  # the English the app saves, byte for byte
 status_codes        domain  # VodStatus, ModelStatus, NoticeCode, StatusLine
 guide               domain  # whole file: programmes, with their SQLite file for now
 art_url             domain  # which address to fetch for a picture's role
+art_decode          domain  # a picture decoded to its role's box, within fixed memory
+art_pixels          domain  # ImagePixels
 
 platform            infra
 workers             infra   # jobs, CacheGate
@@ -161,7 +163,6 @@ allow model.cpp -> i18n.hpp x1  # keyboard prompts; the IME leaves Model in L3/L
 allow model_home.cpp -> i18n.hpp x1  # a Home row's "No programme information"
 allow model_library.cpp -> i18n.hpp x1  # keyboard prompts; the IME leaves Model in L3/L5
 allow model_library.cpp -> settings.hpp x1  # interface settings in Model (audit 1.4)
-allow source_check.cpp -> preview_decode.hpp x1  # the probe runs the preview decoder
 
 allow model.cpp -> iptv_origin.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
 allow model.cpp -> iptv_store.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net

@@ -4,13 +4,13 @@
 #pragma once
 
 #include "tv/art_fetch.hpp"
+#include "tv/art_pixels.hpp"
 #include "tv/art_url.hpp"
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -18,15 +18,6 @@
 
 namespace ptv
 {
-struct ImagePixels
-{
-    int width = 0, height = 0;
-    std::vector<std::uint8_t> rgba;
-};
-// PNG and JPEG, at most 2 MiB compressed and 1024 x 1024 decoded. The
-// returned picture fits within 256 x 256, retaining its aspect ratio.
-bool decode_image(std::span<const std::uint8_t> bytes, ImagePixels *image);
-
 struct ImageTexture
 {
     std::uint32_t id = 0;
@@ -52,11 +43,13 @@ struct ArtWant
 
 // One fetch at a time, as an image job: nothing here waits for it. A picture is uploaded only
 // in update(), and only from the job of this generation. A TMDB picture is fetched at its role's
-// size (art_url.hpp) and kept under the address the screen asked for; failures wait as their
-// class says (NegativeCache).
+// size (art_url.hpp), decoded to the role's box (art_decode.hpp) and kept under the address the
+// screen asked for; failures wait as their class says (NegativeCache). At most kCacheSize
+// textures, each at most a poster's 300x450: 33 MiB.
 class ImageCache
 {
   public:
+    static constexpr std::size_t kCacheSize = 64;
     using Upload = std::function<std::uint32_t(const ImagePixels &)>;
     using Release = std::function<void(std::uint32_t)>;
     ImageCache();
