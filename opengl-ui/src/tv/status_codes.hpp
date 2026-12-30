@@ -248,6 +248,7 @@ enum class NoticeCode : std::uint8_t
     pin_unlocked,
     pin_saved,
     pin_refused,
+    pin_mismatch,
     count,
 };
 

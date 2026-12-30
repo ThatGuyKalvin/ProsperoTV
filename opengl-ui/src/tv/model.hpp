@@ -26,6 +26,7 @@
 #include "tv/parental.hpp"
 #include "tv/sleep_timer.hpp"
 #include "tv/status_codes.hpp"
+#include "tv/text_request.hpp"
 
 #include <array>
 #include <atomic>
@@ -718,10 +719,24 @@ class Model final : private jobs::Policy
     {
         return refresh_job_ ? refresh_job_->count.load(std::memory_order_relaxed) : 0u;
     }
+    // ---- the keyboard: TextInput (ui) owns it and asks these ----
     bool keyboard_ready() const
     {
         return keyboard_ready_;
     }
+    void set_keyboard_ready(bool ready)
+    {
+        keyboard_ready_ = ready;
+    }
+    // Taken once; its id is then the one text_open() waits for.
+    std::optional<TextRequest> text_wanted();
+    // 0 once the request is answered, cancelled or given up.
+    std::uint32_t text_open() const
+    {
+        return text_open_;
+    }
+    void text_answered(std::uint32_t id, std::string text);
+    void text_cancelled(std::uint32_t id);
     // Makes a source the one in use. A source that is not set up opens its form.
     void use_source(iptv::SourceKind source);
     // Opens the form of a source (the address, or the three account fields).
@@ -783,14 +798,13 @@ class Model final : private jobs::Policy
         confirm,
         unlock
     };
-    void poll_pin();
+    void ask_pin();
+    void answer_pin(const std::string &text);
     void clear_pin();
     void parental_changed();
-    static void on_pin(const char *text, void *self);
     mutable std::mutex viewing_mutex_;
     Parental parental_;
     PinStep pin_step_ = PinStep::none;
-    bool pin_pending_ = false;
     std::string first_pin_;
     std::map<std::string, int> category_rules_;
     std::vector<Facet> protected_categories_;
@@ -911,11 +925,10 @@ class Model final : private jobs::Policy
     void interrupt_files(const std::string &prefix = {});
     bool reap_workers();
 
-    static void on_query(const char *text, void *self);
-    static void on_vod_query(const char *text, void *self);
+    void want_text(TextRequest request);
+    // Gives up a request of this field, asked or open.
+    void withdraw_text(TextField field);
     void reload_guide_configuration();
-    static void on_guide_url(const char *text, void *self);
-    static void on_guide_mapping(const char *text, void *self);
     static void on_custom_url(const char *text, void *self);
     static void on_account_server(const char *text, void *self);
     static void on_account_username(const char *text, void *self);
@@ -924,7 +937,10 @@ class Model final : private jobs::Policy
     std::string data_dir_;
     std::string cache_dir_;
     bool opened_once_ = false;
-    bool keyboard_ready_ = false;
+    bool keyboard_ready_ = false; // TextInput's ready(), while an App lives
+    std::optional<TextRequest> text_wanted_;
+    std::uint32_t text_open_ = 0, text_ids_ = 0;
+    TextField text_field_ = TextField::channel_search;
     Library library_;
     ProgrammeJobs programme_jobs_;
     std::int64_t recording_job_ = 0;

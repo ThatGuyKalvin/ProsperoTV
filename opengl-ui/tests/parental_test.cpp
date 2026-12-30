@@ -9,6 +9,7 @@
 #include "host_platform.hpp"
 #include "iptv_store.h"
 #include "iptv_ime.h"
+#include "typing.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <cstdlib>
@@ -34,16 +35,16 @@ class ParentalTest : public ::testing::Test
         host::reset();
         std::filesystem::remove_all(dir);
     }
-    static void answer(ptv::Model &model, const char *pin)
+    static void answer(ptv::TextInput &keys, ptv::Model &model, const char *pin)
     {
-        model.poll();
+        test::typing_frame(keys, model);
         host::set_keyboard_text(pin);
-        model.poll();
+        test::typing_frame(keys, model);
     }
-    static void unlock(ptv::Model &model)
+    static void unlock(ptv::TextInput &keys, ptv::Model &model)
     {
         model.parental_action(ptv::Model::ParentalAction::unlock);
-        answer(model, "836295");
+        answer(keys, model, "836295");
         ASSERT_TRUE(model.parental().unlocked());
     }
     static void settle(ptv::Model &model)
@@ -129,6 +130,7 @@ TEST_F(ParentalTest, PinAndKidsPolicyCoverListsFavoritesDirectPlayPreviewGuideRe
     host::set_network(true, playlist);
     host::add_playlist_source(dir);
     ptv::Model model(dir);
+    ptv::TextInput keys(model);
     ASSERT_TRUE(model.open());
     settle(model);
     ASSERT_EQ(model.channel_count(), 4u);
@@ -137,14 +139,14 @@ TEST_F(ParentalTest, PinAndKidsPolicyCoverListsFavoritesDirectPlayPreviewGuideRe
     ptv::PlayRequest request;
     ASSERT_TRUE(model.take_play_request(&request));
     model.parental_action(ptv::Model::ParentalAction::set_pin);
-    answer(model, "836295");
-    answer(model, "123456");
+    answer(keys, model, "836295");
+    answer(keys, model, "123456");
     EXPECT_FALSE(model.parental().enabled());
     EXPECT_FALSE(model.pin_prompt());
     model.parental_action(ptv::Model::ParentalAction::set_pin);
-    answer(model, "836295");
+    answer(keys, model, "836295");
     EXPECT_EQ(host::keyboard_title(), "Confirm parent PIN");
-    answer(model, "836295");
+    answer(keys, model, "836295");
     ASSERT_TRUE(model.parental().enabled());
     EXPECT_FALSE(model.parental().unlocked());
     EXPECT_EQ(model.visible_count(), 2u);
@@ -168,7 +170,7 @@ TEST_F(ParentalTest, PinAndKidsPolicyCoverListsFavoritesDirectPlayPreviewGuideRe
               403);
     model.add_source(iptv::SourceKind::Custom);
     EXPECT_FALSE(iptv_ime_busy());
-    unlock(model);
+    unlock(keys, model);
     ASSERT_TRUE(model.play(0));
     EXPECT_TRUE(model.take_play_request(&request));
     ASSERT_TRUE(model.set_category_rule("General", 2));
@@ -180,7 +182,7 @@ TEST_F(ParentalTest, PinAndKidsPolicyCoverListsFavoritesDirectPlayPreviewGuideRe
     EXPECT_TRUE(model.play(1));
     EXPECT_TRUE(model.play(3));
     EXPECT_FALSE(model.set_category_rule("US / Adult", 2));
-    unlock(model);
+    unlock(keys, model);
     ASSERT_TRUE(model.set_category_rule("US / Adult", 2));
     EXPECT_FALSE(model.play(0)); // Adult names/flags take precedence over kids approval.
     model.parental_action(ptv::Model::ParentalAction::kids);
@@ -492,10 +494,11 @@ TEST_F(ParentalTest, RepeatedDstHourDoesNotReopenBedtimeAndOrderlyStopRefunds)
 TEST_F(ParentalTest, LockedProfileCannotExportSharingCredentials)
 {
     ptv::Model model(dir);
+    ptv::TextInput keys(model);
     ASSERT_TRUE(model.open());
     model.parental_action(ptv::Model::ParentalAction::set_pin);
-    answer(model, "836295");
-    answer(model, "836295");
+    answer(keys, model, "836295");
+    answer(keys, model, "836295");
     ASSERT_TRUE(model.parental().enabled());
     ASSERT_FALSE(model.parental().unlocked());
     ptv::SharedLibrary library;
@@ -503,17 +506,18 @@ TEST_F(ParentalTest, LockedProfileCannotExportSharingCredentials)
     EXPECT_TRUE(library.sources.empty());
     EXPECT_TRUE(library.favorites.empty());
     model.parental_action(ptv::Model::ParentalAction::unlock);
-    answer(model, "836295");
+    answer(keys, model, "836295");
     ASSERT_TRUE(model.parental().unlocked());
     EXPECT_TRUE(model.export_shared_library(library));
 }
 TEST_F(ParentalTest, LockedProfileCannotChangeSourceUserAgent)
 {
     ptv::Model model(dir);
+    ptv::TextInput keys(model);
     ASSERT_TRUE(model.open());
     model.parental_action(ptv::Model::ParentalAction::set_pin);
-    answer(model, "836295");
-    answer(model, "836295");
+    answer(keys, model, "836295");
+    answer(keys, model, "836295");
     ASSERT_TRUE(model.parental().enabled());
     ASSERT_FALSE(model.parental().unlocked());
     const auto before = model.saved_source(2)->user_agent;

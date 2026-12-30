@@ -4,6 +4,7 @@
 
 #pragma once
 #include "tv/shared.hpp"
+#include "tv/text_input.hpp"
 #include "ui/components/list.hpp"
 
 namespace ptv
@@ -11,7 +12,7 @@ namespace ptv
 class LibrarySheet
 {
   public:
-    explicit LibrarySheet(Shared &shared);
+    LibrarySheet(Shared &shared, TextInput &text);
     void open(bool folders, std::string channel, ui::Feedback &feedback, bool allow_play = true);
     bool is_open() const
     {
@@ -27,7 +28,7 @@ class LibrarySheet
     void handle_number_pad(const InputFrame &input, ui::Feedback &feedback);
     void draw_number_pad(ui::Canvas &canvas) const;
     void handle_channel_options(const InputFrame &input, ui::Feedback &feedback);
-    static void renamed_channel(const char *text, void *context);
+    void renamed_channel(const std::string *text);
     bool channel_options_ = false;
     bool hidden_list_ = false;
     std::int64_t editing_source_ = 0;
@@ -35,8 +36,10 @@ class LibrarySheet
     bool allow_play_ = true;
     int number_key_ = 0;
     std::string number_;
-    static void named(const char *text, void *context);
+    void named(const std::string *text);
     Shared &shared_;
+    TextInput &text_;
+    std::uint32_t asked_ = 0; // the keyboard request this sheet opened
     ui::ListView list_;
     bool open_ = false;
     bool folders_ = false;

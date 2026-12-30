@@ -320,6 +320,7 @@ const NoticeKey kNotice[] = {
     {NoticeCode::pin_saved, "Parent PIN saved; controls locked", nullptr},
     {NoticeCode::pin_refused, "PIN not accepted",
      "Check the PIN and available storage. Five failed attempts require a 30-second wait."},
+    {NoticeCode::pin_mismatch, "The PINs don't match", nullptr},
 };
 
 template <class Code, std::size_t N> const char *find(const Key<Code> (&table)[N], Code code)

@@ -394,8 +394,6 @@ bool Model::open()
     }
     saved_after_close_.clear();
 
-    keyboard_ready_ = iptv_ime_init();
-
     if (!is_set_up(active_source_))
     {
         set_status(ModelStatus::no_source, Level::ready);
@@ -444,11 +442,8 @@ void Model::close()
         closing_refreshes_.push_back(std::move(refresh));
     release_workers();
     jobs_.close(); // every save ends early and keeps the old file; nothing waits for it here
-    if (keyboard_ready_)
-    {
-        iptv_ime_shutdown();
-        keyboard_ready_ = false;
-    }
+    text_wanted_.reset();
+    text_open_ = 0;
     if (health_[static_cast<unsigned>(active_source_)] == SourceHealth::refreshing)
         health_[static_cast<unsigned>(active_source_)] =
             catalog_loaded_ ? SourceHealth::cached : SourceHealth::saved;
@@ -591,9 +586,6 @@ void Model::poll()
     poll_programme_jobs();
     poll_source_check();
     check_sleep_timer();
-    if (keyboard_ready_)
-        iptv_ime_poll();
-    poll_pin();
     continue_account_form();
     consume_refresh();
     (void)settle_closing();
@@ -1157,7 +1149,7 @@ void Model::set_group(Group group)
 
 void Model::set_query(std::string_view query)
 {
-    const std::string next(query.substr(0, IPTV_IME_MAX_TEXT_BYTES - 1u));
+    const std::string next(utf8_head(query, IPTV_IME_MAX_TEXT_BYTES - 1u));
     if (next == query_)
         return;
     query_ = next;
@@ -1208,7 +1200,7 @@ void Model::clear_filters()
 {
     if (!filtering())
         return;
-    iptv_ime_cancel();
+    withdraw_text(TextField::channel_search);
     query_.clear();
     provider_category_.clear();
     country_.clear();
@@ -1225,16 +1217,79 @@ bool Model::ask_query()
         notify(Level::warning, NoticeCode::keyboard_unavailable);
         return false;
     }
-    iptv_ime_request_prompt(query_.c_str(), tr("Search channels or programmes on now"),
-                            tr("Channel or programme title"), IPTV_IME_BUFFER_CHARACTERS,
-                            &Model::on_query, this);
+    want_text(text_request(TextField::channel_search, "Search channels or programmes on now",
+                           "Channel or programme title", query_));
     return true;
 }
 
-void Model::on_query(const char *text, void *self)
+// ---- the keyboard's answers --------------------------------------------------
+
+void Model::want_text(TextRequest request)
 {
-    if (self != nullptr && text != nullptr)
-        static_cast<Model *>(self)->set_query(text);
+    request.id = ++text_ids_;
+    if (request.id >= 0x80000000u) // the sheets' ids start there
+        request.id = text_ids_ = 1;
+    text_open_ = 0; // a newer question replaces an open one
+    text_wanted_ = std::move(request);
+}
+
+void Model::withdraw_text(TextField field)
+{
+    if (text_wanted_ && text_wanted_->field == field)
+        text_wanted_.reset();
+    if (text_open_ != 0 && text_field_ == field)
+        text_open_ = 0;
+}
+
+std::optional<TextRequest> Model::text_wanted()
+{
+    if (!text_wanted_)
+        return std::nullopt;
+    text_open_ = text_wanted_->id;
+    text_field_ = text_wanted_->field;
+    return std::exchange(text_wanted_, std::nullopt);
+}
+
+void Model::text_answered(std::uint32_t id, std::string text)
+{
+    if (id == 0 || id != text_open_)
+        return;
+    text_open_ = 0;
+    switch (text_field_)
+    {
+    case TextField::channel_search:
+        set_query(text);
+        break;
+    case TextField::vod_search:
+        view.vod_query = std::move(text);
+        view.vod_focus = 0;
+        ++revision_;
+        break;
+    case TextField::guide_url:
+        if (!set_guide_url(guide_edit_source_, text))
+            notify(Level::error, NoticeCode::guide_url_not_saved);
+        break;
+    case TextField::guide_mapping:
+        if (guide_edit_source_ != selected_source_id_ ||
+            !set_guide_mapping(guide_edit_channel_, text))
+            notify(Level::error, NoticeCode::guide_match_not_saved);
+        break;
+    case TextField::parent_pin:
+        answer_pin(text);
+        break;
+    default:
+        break;
+    }
+    wipe_text(text);
+}
+
+void Model::text_cancelled(std::uint32_t id)
+{
+    if (id == 0 || id != text_open_)
+        return;
+    text_open_ = 0;
+    if (text_field_ == TextField::parent_pin)
+        clear_pin();
 }
 
 // ---- one channel ----------------------------------------------------------------

@@ -5,6 +5,7 @@
 #include "tv/model.hpp"
 #include "tv/sources_screen.hpp"
 #include "host_platform.hpp"
+#include "typing.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <filesystem>
@@ -133,21 +134,22 @@ TEST_F(UsbPlaylistTest, ControllerImportsMixedPlaylistAndRefreshRetainsCacheWith
 TEST_F(UsbPlaylistTest, CustomHeadersUseInitialStreamOriginForLocalPlaylist)
 {
     ptv::Model model(dir);
+    ptv::TextInput keys(model);
     model.set_usb_root(mount);
     ASSERT_TRUE(model.open());
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.import_usb_playlist("/mnt/usb0/list.m3u"));
     ASSERT_TRUE(settle(model));
     model.edit_source_http(model.selected_source_id());
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("");
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("");
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("X-Key: local-secret");
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("");
-    model.poll();
+    test::typing_frame(keys, model);
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.play(0));
     ptv::PlayRequest request;

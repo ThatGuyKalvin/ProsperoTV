@@ -13,6 +13,7 @@
 #include "tv/remote_input.hpp"
 #include "iptv_input.h"
 
+#include "typing.hpp"
 #include <gtest/gtest.h>
 #include <type_traits>
 
@@ -362,13 +363,14 @@ TEST_F(ModelTest, SearchAndFiltersCombine)
 TEST_F(ModelTest, TheKeyboardAnswersTheSearch)
 {
     ptv::Model model(dir_);
+    ptv::TextInput keys(model);
     load(model);
     ASSERT_TRUE(model.ask_query());
+    test::typing_frame(keys, model); // the App's frame opens what the Model asks
     EXPECT_EQ(host::keyboard_requests(), 1);
-    model.poll();
     EXPECT_EQ(model.visible_count(), 12u);
     host::set_keyboard_text("kids");
-    model.poll();
+    test::typing_frame(keys, model);
     EXPECT_EQ(model.query(), "kids");
     EXPECT_EQ(model.visible_count(), 2u);
     model.close();
@@ -436,6 +438,7 @@ TEST_F(ModelTest, APlaylistAddressIsTypedSavedAndUsed)
     const std::string fresh = dir_ + "/fresh";
     fs::create_directories(fresh);
     ptv::Model model(fresh);
+    ptv::TextInput keys(model);
     ASSERT_TRUE(model.open());
     EXPECT_FALSE(model.refreshing());
     EXPECT_FALSE(model.has_catalog());
@@ -451,7 +454,7 @@ TEST_F(ModelTest, APlaylistAddressIsTypedSavedAndUsed)
     EXPECT_EQ(host::keyboard_requests(), 1);
     EXPECT_EQ(host::keyboard_title(), "Playlist address");
     host::set_keyboard_text("not an address");
-    model.poll();
+    test::typing_frame(keys, model);
     EXPECT_FALSE(model.is_set_up(iptv::SourceKind::Custom));
     std::vector<ptv::Notice> notices = model.take_notices();
     ASSERT_EQ(notices.size(), 1u);
@@ -459,7 +462,7 @@ TEST_F(ModelTest, APlaylistAddressIsTypedSavedAndUsed)
 
     model.edit_source(iptv::SourceKind::Custom);
     host::set_keyboard_text("https://lists.example.invalid/mine.m3u");
-    model.poll();
+    test::typing_frame(keys, model);
     EXPECT_EQ(model.custom_url(), "https://lists.example.invalid/mine.m3u");
     EXPECT_EQ(model.active_source(), iptv::SourceKind::Custom);
     EXPECT_TRUE(model.refreshing());
@@ -554,6 +557,7 @@ TEST_F(ModelTest, EverySavePathKeepsAnEditedPrimaryAddressAndItsIdentity)
         identity = panel.fingerprint;
     }
     ptv::Model model(dir_);
+    ptv::TextInput keys(model);
     load(model);
     const auto expect_primary = [&](std::int64_t id, const std::string &url)
     {
@@ -566,11 +570,11 @@ TEST_F(ModelTest, EverySavePathKeepsAnEditedPrimaryAddressAndItsIdentity)
     };
     const auto answer = [&](const char *title, const char *text)
     {
-        model.poll();
-        model.poll();
+        test::typing_frame(keys, model);
+        test::typing_frame(keys, model);
         EXPECT_EQ(host::keyboard_title(), title);
         host::set_keyboard_text(text);
-        model.poll();
+        test::typing_frame(keys, model);
     };
 
     // The TV form edits the address: the backup, account details and identity stay.
@@ -638,9 +642,9 @@ TEST_F(ModelTest, EverySavePathKeepsAnEditedPrimaryAddressAndItsIdentity)
 
     // And the playlist form.
     model.edit_saved_source(2);
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("https://lists.example.invalid/edited.m3u");
-    model.poll();
+    test::typing_frame(keys, model);
     ASSERT_TRUE(settle(model));
     expect_primary(2, "https://lists.example.invalid/edited.m3u");
     EXPECT_EQ(model.saved_source(2)->hosts.size(), 1u);
@@ -650,20 +654,21 @@ TEST_F(ModelTest, EverySavePathKeepsAnEditedPrimaryAddressAndItsIdentity)
 TEST_F(ModelTest, TheAccountFormAsksThreeThings)
 {
     ptv::Model model(dir_);
+    ptv::TextInput keys(model);
     load(model);
     model.edit_source(iptv::SourceKind::Xtream);
-    model.poll();
+    test::typing_frame(keys, model);
     EXPECT_EQ(host::keyboard_title(), "Xtream server (1 of 3)");
     host::set_keyboard_text("http://provider.example.invalid:8080");
-    model.poll();
-    model.poll();
+    test::typing_frame(keys, model);
+    test::typing_frame(keys, model);
     EXPECT_EQ(host::keyboard_title(), "Xtream user name (2 of 3)");
     host::set_keyboard_text("viewer");
-    model.poll();
-    model.poll();
+    test::typing_frame(keys, model);
+    test::typing_frame(keys, model);
     EXPECT_EQ(host::keyboard_title(), "Xtream password (3 of 3)");
     host::set_keyboard_text("secret");
-    model.poll();
+    test::typing_frame(keys, model);
     EXPECT_TRUE(model.xtream_ready());
     EXPECT_EQ(model.active_source(), iptv::SourceKind::Xtream);
     // The stand-in network answers with a playlist, which is no account reply.
@@ -1513,26 +1518,27 @@ TEST_F(ModelTest, PhoneSourceHttpDefaultsApplyToPlaylistAndChannelOverridesWin)
 TEST_F(ModelTest, SourceHttpControllerFormSavesBothFieldsTogether)
 {
     ptv::Model model(dir_);
+    ptv::TextInput keys(model);
     load(model);
     model.edit_source_http(2);
-    model.poll();
+    test::typing_frame(keys, model);
     EXPECT_EQ(host::keyboard_title(), "Source user agent (1 of 3)");
     host::set_keyboard_text("RemotePlayer/2");
-    model.poll();
+    test::typing_frame(keys, model);
     EXPECT_EQ(host::keyboard_title(), "Source referrer (2 of 3)");
     host::set_keyboard_text("https://provider.invalid/watch");
-    model.poll();
+    test::typing_frame(keys, model);
     EXPECT_EQ(host::keyboard_title(), "Custom HTTP header");
     host::set_keyboard_text("X-Key: secret");
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("x-key: replacement");
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("Host: bad");
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("X-Bad: one\r\nInjected: value");
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("");
-    model.poll();
+    test::typing_frame(keys, model);
     EXPECT_EQ(model.saved_source(2)->extra_headers, "x-key: replacement");
     EXPECT_EQ(model.saved_source(2)->user_agent, "RemotePlayer/2");
     EXPECT_EQ(model.saved_source(2)->referrer, "https://provider.invalid/watch");

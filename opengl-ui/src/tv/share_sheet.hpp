@@ -4,13 +4,14 @@
 #include "tv/shared.hpp"
 #include "tv/share_tls.hpp"
 #include "tv/backup.hpp"
+#include "tv/text_input.hpp"
 
 namespace ptv
 {
 class ShareSheet
 {
   public:
-    explicit ShareSheet(Shared &shared) : shared_(shared)
+    ShareSheet(Shared &shared, TextInput &text) : shared_(shared), text_(text)
     {
     }
     ~ShareSheet();
@@ -35,15 +36,17 @@ class ShareSheet
         receive_preview,
         result
     };
-    static void address_result(const char *text, void *context);
-    static void fingerprint_result(const char *text, void *context);
+    void address_result(const std::string *text);
+    void fingerprint_result(const std::string *text);
     Shared &shared_;
+    TextInput &text_;
+    std::uint32_t asked_ = 0; // the open keyboard request: never a second one
     ShareTls tls_;
     SharedLibrary library_;
     StorageRequest request_;
     std::string own_address_, address_, message_;
     Page page_ = Page::choose;
-    bool open_ = false, receive_ = false, prompt_started_ = false;
+    bool open_ = false, receive_ = false;
     unsigned choice_ = 0;
 };
 } // namespace ptv

@@ -222,6 +222,23 @@ model -> store
                       result.stderr)
         self.assertNotIn("widgets/row.hpp -> status_codes.hpp", result.stderr)
 
+    def test_text_request_includes_model_fails(self):
+        config = (ROOT / "opengl-ui/tools/layers.txt").read_text(encoding="utf-8")
+        files = {"opengl-ui/src/tv/text_request.hpp": '#include "tv/model.hpp"\n',
+                 "opengl-ui/src/tv/model.hpp": "", "opengl-ui/src/tv/text_input.hpp": '#include "tv/model.hpp"\n'}
+        result = self.run_layers(files, config)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("text_request.hpp -> model.hpp not allowed: text_request.hpp:1 (domain -> model)", result.stderr)
+        self.assertNotIn("text_input.hpp -> model.hpp", result.stderr)
+
+    # 3g1 moved the simple prompts to TextInput (ui); what is left is the forms (3g2). Only shrinks.
+    IME_IN_MODEL = {"model.cpp": 16, "model_library.cpp": 7, "model_remote.cpp": 3}
+
+    def test_no_ime_calls_in_model_after_part1(self):
+        for path in sorted((ROOT / "opengl-ui/src/tv").glob("model*.[ch]pp")):
+            count = path.read_text(encoding="utf-8").count("iptv_ime_")
+            self.assertLessEqual(count, self.IME_IN_MODEL.get(path.name, 0), path.name)
+
     def test_repository_layers_pass(self):
         result = subprocess.run([sys.executable, str(ROOT / "opengl-ui/tools/check-layers.py")],
                                 capture_output=True, text=True, timeout=60)
