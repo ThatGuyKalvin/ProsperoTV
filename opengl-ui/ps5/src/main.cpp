@@ -348,9 +348,9 @@ struct StorageJob
 };
 
 // True with a channel or a storage result; false if the menu could not open.
-bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &last,
-              ptv::PlayRequest *request, tv_dev::Script &script, const std::string &notice,
-              std::string *storage_result)
+bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *settings,
+              const LastPlayback &last, ptv::PlayRequest *request, tv_dev::Script &script,
+              const std::string &notice, std::string *storage_result)
 {
     bool queued = !request->urls.empty();
     ++g_menu_sessions;
@@ -449,7 +449,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
     {
         // On the heap: the interface holds every screen and is no small object.
         const std::unique_ptr<ptv::App> owned =
-            std::make_unique<ptv::App>(model, fonts, renderer.glass_texture(), *settings,
+            std::make_unique<ptv::App>(model, session, fonts, renderer.glass_texture(), *settings,
                                        (version.empty() ? std::string("unknown") : version) +
                                            (TV_DEBUG_TRACE != 0 ? " debug trace" : "") +
                                            (TV_ASSERT_UI_THREAD != 0 ? " UI-thread checks" : ""));
@@ -1372,6 +1372,8 @@ int main()
         std::make_unique<ptv::Model>(tv::storage::config_dir(), tv::storage::cache_dir());
     if (recovered_crash)
         owned_model->resume_last(false);
+    // Beside the Model: what the interface keeps across playback.
+    ptv::UiSession ui_session;
     ptv::Settings settings = ptv::load_settings(tv::storage::config_dir());
     ptv::set_interface_language(static_cast<unsigned>(settings.interface_language));
     // The diagnostic log: the viewer's switch in Settings, a debug build, or
@@ -1467,7 +1469,8 @@ int main()
         // A quality restart reuses its already resolved portal URL and credentials.
         // Other portal switches still use the cancellable create_link screen.
         if ((!switching || (!resume && !request.portal_command.empty())) &&
-            !run_menu(model, &settings, last, &request, script, menu_notice, &storage_result))
+            !run_menu(model, ui_session, &settings, last, &request, script, menu_notice,
+                      &storage_result))
             sys::park();
         menu_notice.clear();
         if (!storage_result.empty())

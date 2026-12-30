@@ -55,7 +55,8 @@ TEST(ChannelNumbers, NumberPadPlaysUniqueVisibleChannelAndRejectsAmbiguousOrHidd
     ASSERT_GE(target, 0);
     EXPECT_EQ(model.number_label(model.visible(static_cast<unsigned>(target))), "11");
     hui::ui::Fonts fonts{};
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::LibrarySheet sheet(shared);
     hui::ui::Feedback feedback;
     sheet.open(false, "", feedback);
@@ -192,7 +193,8 @@ TEST(ChannelOrganization, NamesHiddenChannelsAndIndependentOrdersSurviveRestart)
     EXPECT_EQ(model.position_of(b), 1);
 
     hui::ui::Fonts fonts{};
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::LibrarySheet sheet(shared);
     hui::ui::Feedback feedback;
     sheet.open(false, a, feedback);

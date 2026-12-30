@@ -10,26 +10,37 @@
 #include "tv/theme.hpp"
 #include "tv/images.hpp"
 #include "tv/preview.hpp"
+#include "tv/ui_session.hpp"
+#include "tv/widgets/ui_context.hpp"
 #include "ui/components/toast.hpp"
 
 namespace ptv
 {
 
-struct Shared
+// For screens only; components take the UiContext.
+struct Shared : UiContext
 {
-    Shared(Model &the_model, const ui::Fonts &the_fonts, const Settings &the_settings)
-        : model(the_model), fonts(the_fonts), theme(dusk()), settings(the_settings)
+    Shared(Model &the_model, UiSession &the_session, const ui::Fonts &the_fonts,
+           const Settings &the_settings)
+        : UiContext(the_fonts, dusk()), model(the_model), session(the_session)
     {
+        set_settings(the_settings);
+    }
+
+    // Keeps the context's flags in step with the settings.
+    void set_settings(const Settings &next)
+    {
+        settings = next;
+        reduce_motion = next.reduced_motion;
+        larger_text = next.larger_text;
     }
 
     Model &model;
-    const ui::Fonts &fonts;
-    ui::Theme theme;
+    UiSession &session;
     Settings settings;
     ui::ToastStack toasts;
     ImageCache images;
     LivePreview preview;
-    float clock = 0.0f; // free-running seconds, for idle motion
 };
 
 } // namespace ptv

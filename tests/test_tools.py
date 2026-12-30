@@ -202,6 +202,26 @@ model -> store
         self.assertEqual(result.returncode, 2)
         self.assertIn("module 'store_a' is listed twice", result.stderr)
 
+    def widget_including(self, target):
+        """The repository's own layers.txt over a tree of one widget and its include."""
+        config = (ROOT / "opengl-ui/tools/layers.txt").read_text(encoding="utf-8")
+        files = {"opengl-ui/src/tv/widgets/row.hpp": f'#include "tv/{target}"\n#include "tv/status_codes.hpp"\n',
+                 f"opengl-ui/src/tv/{target}": "", "opengl-ui/src/tv/status_codes.hpp": ""}
+        return self.run_layers(files, config)
+
+    def test_widget_includes_model_fails(self):
+        result = self.widget_including("model.hpp")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("widgets/row.hpp -> model.hpp not allowed: widgets/row.hpp:1 (widgets -> model)", result.stderr)
+        self.assertNotIn("widgets/row.hpp -> status_codes.hpp", result.stderr)
+
+    def test_widget_includes_presenter_fails(self):
+        result = self.widget_including("status_text.hpp")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("widgets/row.hpp -> status_text.hpp not allowed: widgets/row.hpp:1 (widgets -> presenter)",
+                      result.stderr)
+        self.assertNotIn("widgets/row.hpp -> status_codes.hpp", result.stderr)
+
     def test_repository_layers_pass(self):
         result = subprocess.run([sys.executable, str(ROOT / "opengl-ui/tools/check-layers.py")],
                                 capture_output=True, text=True, timeout=60)

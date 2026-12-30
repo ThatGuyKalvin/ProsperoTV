@@ -22,7 +22,7 @@ include-path src
 include-path opengl-ui/ps5/src
 include-path opengl-ui/host
 
-layers entry ui presenter i18n model net store domain infra common shared_io
+layers entry ui widgets presenter i18n model net store domain infra common shared_io
 
 # --- Modules ---------------------------------------------------------------
 
@@ -45,8 +45,8 @@ playback_osd        ui
 subtitle_surface    ui
 draw                ui
 theme               ui
-kit                 ui
-shared              ui      # the screens' hub header
+shared              ui      # the screens' hub header: UiContext plus Model, UiSession, the preview
+ui_session          ui      # the interface state that outlives each App
 soft_raster         ui
 font_shape          ui
 qr                  ui      # the pairing panel's QR code
@@ -57,6 +57,9 @@ tv_remote_input     ui      # HDMI remote as menu input
 images              ui      # ImageCache uploads textures
 preview             ui      # LivePreview draws into a texture
 preview_decode      ui      # the decoder port and its RGBA conversion into ImagePixels
+
+kit                 widgets # the kit bundle: short names, Frame, the screen's metrics
+widgets/*           widgets # components: never a presenter or Model
 
 status_text         presenter   # status and notice codes, worded
 
@@ -122,9 +125,10 @@ bitmap_font_engine  common      # the legacy app's font engine
 # two: shared_io (SQLite and HTTP) is reached only from model (by allowance),
 # store, net and infra.
 
-entry      -> ui presenter i18n model net store domain infra common shared_io
-ui         -> presenter model domain infra i18n common
-presenter  -> model domain i18n
+entry      -> ui widgets presenter i18n model net store domain infra common shared_io
+ui         -> widgets presenter model domain infra i18n common
+widgets    -> i18n domain infra common
+presenter  -> widgets model domain i18n
 model      -> domain store net infra common
 store      -> domain infra common shared_io
 net        -> domain infra common shared_io

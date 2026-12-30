@@ -431,7 +431,8 @@ TEST_F(UiStall, TypingWhileAListLoadsDoesNotWaitForIt)
     ptv::Model model(dir);
     ASSERT_TRUE(model.open());
     const hui::ui::Fonts fonts{};
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::SearchSheet sheet(shared);
     hui::ui::Feedback feedback;
     host::hold_worker("ptv-vod", host::HoldAt::start);
@@ -695,7 +696,8 @@ TEST_F(UiRetired, SavedListsAreReadWhileADownloadLingers)
     ptv::Model model(dir);
     ASSERT_TRUE(model.open());
     const hui::ui::Fonts fonts{};
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::SearchSheet sheet(shared);
     hui::ui::Feedback feedback;
     host::hold_worker("ptv-vod", host::HoldAt::transfer);
@@ -3703,7 +3705,8 @@ TEST_F(UiStallBench, DISABLED_LongLists)
 
     {
         ptv::Model model(dir);
-        ptv::Shared shared(model, fonts, {});
+        ptv::UiSession ui_session;
+        ptv::Shared shared(model, ui_session, fonts, {});
         ptv::SearchSheet sheet(shared);
         time("open", [&] { model.open(); });
         report("first start, nothing saved");
@@ -3735,7 +3738,8 @@ TEST_F(UiStallBench, DISABLED_LongLists)
         ptv::Model model(dir);
         start(model);
         report("start-up with everything saved");
-        ptv::Shared shared(model, fonts, {});
+        ptv::UiSession ui_session;
+        ptv::Shared shared(model, ui_session, fonts, {});
         ptv::SearchSheet sheet(shared);
         time("sheet.open", [&] { sheet.open(feedback); });
         for (int i = 0; i < 10; ++i)
@@ -3775,7 +3779,8 @@ TEST_F(UiStallBench, DISABLED_LongLists)
             ptv::Model model(dir);
             start(model);
             calls.clear();
-            ptv::Shared shared(model, fonts, {});
+            ptv::UiSession ui_session;
+            ptv::Shared shared(model, ui_session, fonts, {});
             ptv::SearchSheet sheet(shared);
             const auto before = host::delivered_bytes();
             if (opening)
@@ -3811,7 +3816,8 @@ TEST_F(UiStallBench, DISABLED_LongLists)
         ptv::Model model(dir);
         start(model);
         calls.clear();
-        ptv::Shared shared(model, fonts, {});
+        ptv::UiSession ui_session;
+        ptv::Shared shared(model, ui_session, fonts, {});
         ptv::SearchSheet sheet(shared);
         sheet.open(feedback);
         model.set_query("0123");

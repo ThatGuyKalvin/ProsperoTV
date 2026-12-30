@@ -4,7 +4,9 @@
 
 #pragma once
 
-#include "tv/shared.hpp"
+#include "iptv_catalog.h"
+#include "tv/images.hpp"
+#include "tv/widgets/ui_context.hpp"
 #include "ui/glyphs.hpp"
 
 #include <string>
@@ -13,6 +15,8 @@
 
 namespace ptv
 {
+
+struct Shared;
 
 // Text as a face can write it: letters of a script the baked fonts do not
 // hold (they cover Latin, Greek and Cyrillic) are left out instead of being

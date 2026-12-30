@@ -873,7 +873,8 @@ TEST_F(VodTest, OverviewCountsTitlesAndDisablesOnlyConfirmedEmptyLists)
     ptv::Model model(dir);
     ASSERT_TRUE(model.open());
     const hui::ui::Fonts fonts{};
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::VodScreen screen(shared);
     hui::ui::Feedback feedback;
     screen.enter();
@@ -933,7 +934,8 @@ TEST_F(VodTest, OverviewFailureIsUnknownAndRefreshCanRecoverFromEmpty)
     ptv::Model model(dir);
     ASSERT_TRUE(model.open());
     const hui::ui::Fonts fonts{};
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::VodScreen screen(shared);
     screen.enter();
     const auto wait = [&]
@@ -971,7 +973,8 @@ TEST_F(VodTest, ControllerBrowsesChildrenAndStartsAMovieWithoutChangingLiveHisto
     ASSERT_TRUE(model.open());
     ASSERT_FALSE(model.refreshing());
     const hui::ui::Fonts fonts{};
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::VodScreen screen(shared);
     hui::ui::Feedback feedback;
     const auto press = [&](hui::Action action)
@@ -1063,7 +1066,8 @@ TEST_F(VodTest, OpensARealSeasonAndOrdersEpisodesNumerically)
     ASSERT_TRUE(model.open());
     model.view.vod_kind = static_cast<int>(ptv::VodKind::series);
     const hui::ui::Fonts fonts{};
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::VodScreen screen(shared);
     hui::ui::Feedback feedback;
     const auto confirm = [&]
@@ -2249,7 +2253,8 @@ TEST_F(VodTest, ContinueAtTheTopOfAShowOpensTheEpisodeAndTimeWatchedLast)
     ASSERT_TRUE(model.open());
     model.view.vod_kind = static_cast<int>(ptv::VodKind::series);
     const hui::ui::Fonts fonts{};
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::VodScreen screen(shared);
     hui::ui::Feedback feedback;
     const auto confirm = [&]
@@ -2753,7 +2758,8 @@ TEST_F(VodTest, ControllerFiltersByProviderGenreAndYearSortsAndOpensDetails)
     fonts.regular.font = &font;
     fonts.regular.texture = 1;
     fonts.semibold = fonts.display = fonts.mono = fonts.hand = fonts.pixel = fonts.regular;
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::VodScreen screen(shared);
     hui::ui::Feedback feedback;
     const auto press = [&](hui::Action action)
@@ -2833,7 +2839,8 @@ TEST_F(VodTest, NewestAdditionsComeFirstAndUndatedTitlesFollowByTitle)
         ptv::Model model(dir);
         ASSERT_TRUE(model.open());
         const hui::ui::Fonts fonts{};
-        ptv::Shared shared(model, fonts, {});
+        ptv::UiSession ui_session;
+        ptv::Shared shared(model, ui_session, fonts, {});
         ptv::VodScreen screen(shared);
         model.view.vod_kind = static_cast<int>(ptv::VodKind::movies);
         model.view.vod_all = true;
@@ -2887,7 +2894,8 @@ TEST_F(VodTest, NewestAdditionsComeFirstAndUndatedTitlesFollowByTitle)
     ptv::Model model(dir);
     ASSERT_TRUE(model.open());
     const hui::ui::Fonts fonts{};
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::VodScreen screen(shared);
     model.view.vod_kind = static_cast<int>(ptv::VodKind::movies);
     model.view.vod_all = true;
@@ -3435,7 +3443,8 @@ TEST_F(VodTest, PosterGridNavigatesRowsAndIncompleteLastRow)
     model.view.vod_kind = static_cast<int>(ptv::VodKind::movies);
     model.view.vod_all = true;
     hui::ui::Fonts fonts;
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::VodScreen screen(shared);
     screen.enter();
     ASSERT_TRUE(settle(model));
@@ -3494,7 +3503,8 @@ TEST_F(VodTest, AlphabetRailWorksForMoviesAndShowsAndSkipsEmptyLetters)
         model.view.vod_kind = static_cast<int>(kind);
         model.view.vod_all = true;
         hui::ui::Fonts fonts;
-        ptv::Shared shared(model, fonts, {});
+        ptv::UiSession ui_session;
+        ptv::Shared shared(model, ui_session, fonts, {});
         ptv::VodScreen screen(shared);
         screen.enter();
         ASSERT_TRUE(settle(model));
@@ -3572,7 +3582,8 @@ TEST_F(VodTest, AlphabetRailStaysWithinNestedMovieAndShowCategories)
         model.view.vod_kind = static_cast<int>(kind);
         model.view.vod_category = "Genres";
         hui::ui::Fonts fonts;
-        ptv::Shared shared(model, fonts, {});
+        ptv::UiSession ui_session;
+        ptv::Shared shared(model, ui_session, fonts, {});
         ptv::VodScreen screen(shared);
         screen.enter();
         ASSERT_TRUE(settle(model));
@@ -3629,7 +3640,8 @@ TEST_F(VodTest, AlphabetRailUsesFilteredTitlesAndDoesNotReorderEpisodes)
     model.view.vod_all = true;
     model.view.vod_query = "Alpha";
     hui::ui::Fonts fonts;
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::VodScreen screen(shared);
     screen.enter();
     ASSERT_TRUE(settle(model));
@@ -3933,7 +3945,8 @@ TEST_F(VodTest, OverviewUpdateRereadsTheHeldAndParkedBrowseLists)
     ptv::Model model(dir);
     ASSERT_TRUE(model.open());
     const hui::ui::Fonts fonts{};
-    ptv::Shared shared(model, fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
     ptv::VodScreen screen(shared);
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));

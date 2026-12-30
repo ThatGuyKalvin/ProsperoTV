@@ -130,9 +130,12 @@ class AppTest : public ::testing::Test
         fs::remove_all(dir_, error);
     }
 
+    // The old App goes first, as at a player start: one App per UiSession at a time.
     void make_app()
     {
-        app_ = std::make_unique<ptv::App>(*model_, font_set().fonts, 7u, ptv::Settings{}, "test");
+        app_.reset();
+        app_ = std::make_unique<ptv::App>(*model_, session_, font_set().fonts, 7u, ptv::Settings{},
+                                          "test");
         idle(30);
     }
 
@@ -252,6 +255,7 @@ class AppTest : public ::testing::Test
     std::string dir_;
     std::string playlist_;
     std::unique_ptr<ptv::Model> model_;
+    ptv::UiSession session_; // outlives every app_, as main's does
     std::unique_ptr<ptv::App> app_;
     ptv::Frame frame_;
     hui::ui::Feedback feedback_;
@@ -324,7 +328,8 @@ TEST(MultiviewAudio, ReservesThePortBeforeItBecomesAudible)
 TEST_F(AppTest, MultiviewReleasesRemovedTilesAndSwitchesOneAudioOwner)
 {
     host::set_preview(true);
-    ptv::Shared shared(*model_, font_set().fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(*model_, ui_session, font_set().fonts, {});
     ptv::Multiview view(shared);
     unsigned next_texture = 100, created = 0, released = 0;
     view.configure(
@@ -2547,7 +2552,8 @@ TEST_F(AppTest, WithReduceMotionThereIsNoOpening)
 {
     ptv::Settings settings;
     settings.reduced_motion = true;
-    app_ = std::make_unique<ptv::App>(*model_, font_set().fonts, 7u, settings, "test");
+    app_.reset();
+    app_ = std::make_unique<ptv::App>(*model_, session_, font_set().fonts, 7u, settings, "test");
     app_->play_intro();
     EXPECT_FALSE(app_->intro_playing());
 }
@@ -2834,7 +2840,8 @@ TEST_F(AppTest, PreviewsMultiviewAndSourceChecksWaitForAnAddressCheckLetGo)
         model_->view.tab = preview ? 4 : 1; // no preview yet, so the address check may begin
         ptv::Settings settings;
         settings.live_preview = preview;
-        app_ = std::make_unique<ptv::App>(*model_, font_set().fonts, 7u, settings, "test");
+        app_ =
+            std::make_unique<ptv::App>(*model_, session_, font_set().fonts, 7u, settings, "test");
         app_->configure_preview([](unsigned old, const ptv::ImagePixels &)
                                 { return old ? old : 91u; }, [](unsigned) {});
         const auto until = [&](const auto &done)
@@ -2891,7 +2898,8 @@ TEST_F(AppTest, PreviewsAndMultiviewWaitForASourceCheckLetGo)
         model_->view.tab = preview ? 4 : 1;
         ptv::Settings settings;
         settings.live_preview = preview;
-        app_ = std::make_unique<ptv::App>(*model_, font_set().fonts, 7u, settings, "test");
+        app_ =
+            std::make_unique<ptv::App>(*model_, session_, font_set().fonts, 7u, settings, "test");
         app_->configure_preview([](unsigned old, const ptv::ImagePixels &)
                                 { return old ? old : 91u; }, [](unsigned) {});
         const auto until = [&](const auto &done)
@@ -3014,7 +3022,8 @@ TEST_F(AppTest, AppearanceSettingsPersistAndScreensaverConsumesWakeButton)
     settings.screensaver_minutes = 1;
     ASSERT_TRUE(ptv::save_settings(dir_, settings));
     EXPECT_EQ(ptv::load_settings(dir_), settings);
-    app_ = std::make_unique<ptv::App>(*model_, font_set().fonts, 7u, settings, "test");
+    app_.reset();
+    app_ = std::make_unique<ptv::App>(*model_, session_, font_set().fonts, 7u, settings, "test");
     for (int i = 0; i < 61; ++i)
         app_->update({}, 1, feedback_);
     ASSERT_TRUE(app_->screensaver_active());
@@ -3066,7 +3075,8 @@ TEST_F(AppTest, AppearanceChoicesAreReachableAndChangeTheRenderedPalette)
 TEST_F(AppTest, PictureInPictureKeepsSelectedStreamAndReleasesOtherTiles)
 {
     host::set_preview(true);
-    ptv::Shared shared(*model_, font_set().fonts, {});
+    ptv::UiSession ui_session;
+    ptv::Shared shared(*model_, ui_session, font_set().fonts, {});
     ptv::Multiview view(shared);
     unsigned created = 0, released = 0;
     view.configure([&](unsigned old, const ptv::ImagePixels &) { return old ? old : ++created; },
@@ -3148,4 +3158,56 @@ TEST_F(AppTest, AudioPresetsPreserveLegacySettingsAndPersistAllChoices)
     EXPECT_EQ(ptv::load_settings(dir_).audio_normalization, 1);
     app_->set_audio_normalization(99); // Unknown presets mean Standard everywhere.
     EXPECT_EQ(app_->settings().audio_normalization, 1);
+}
+
+// 3d: the session belongs to main and outlives every App.
+class UiSession : public AppTest
+{
+};
+
+TEST_F(UiSession, OutlivesTwoApps)
+{
+    ASSERT_TRUE(session_.attached());
+    EXPECT_EQ(session_.menus(), 1u);
+    app_.reset();
+    EXPECT_FALSE(session_.attached());
+    make_app();
+    EXPECT_TRUE(session_.attached());
+    EXPECT_EQ(session_.menus(), 2u);
+    idle(5);
+    app_.reset();
+    EXPECT_FALSE(session_.attached());
+}
+
+TEST_F(UiSession, StateSurvivesAPlaybackRoundTrip)
+{
+    const ptv::UiSession *before = &session_;
+    press(Action::confirm);
+    ptv::PlayRequest request;
+    ASSERT_TRUE(model_->take_play_request(&request));
+    // The player starts: the App goes, the session stays, and the next menu finds it.
+    app_.reset();
+    EXPECT_FALSE(session_.attached());
+    EXPECT_EQ(session_.menus(), 1u);
+    make_app();
+    EXPECT_EQ(&session_, before);
+    EXPECT_TRUE(session_.attached());
+    EXPECT_EQ(session_.menus(), 2u);
+    EXPECT_EQ(model_->view.focused_channel, request.channel_id);
+}
+
+TEST_F(UiSession, ContextFlagsFollowTheSettings)
+{
+    ptv::Settings settings;
+    settings.reduced_motion = true;
+    ptv::UiSession other;
+    ptv::Shared shared(*model_, other, font_set().fonts, settings);
+    EXPECT_TRUE(shared.reduce_motion);
+    EXPECT_FALSE(shared.larger_text);
+    settings.reduced_motion = false;
+    settings.larger_text = true;
+    shared.set_settings(settings);
+    EXPECT_FALSE(shared.reduce_motion);
+    EXPECT_TRUE(shared.larger_text);
+    EXPECT_FALSE(other.attached());
 }

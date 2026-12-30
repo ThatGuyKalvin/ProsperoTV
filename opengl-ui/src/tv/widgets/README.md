@@ -1,0 +1,5 @@
+# widgets
+
+- Components here include only `widgets`, `i18n`, `domain`, `infra` and `common`: never a presenter or Model (`tools/layers.txt`).
+- They read a `UiContext` and the view structs presenters fill; they keep no pointer into `UiSession` or `App`.
+- `handle()` returns false at a component's edge, and only a layer (sheet, dialog, keyboard) consumes Back.
