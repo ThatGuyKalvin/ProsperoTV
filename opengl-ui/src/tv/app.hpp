@@ -16,6 +16,7 @@
 #include "tv/backup.hpp"
 #include "tv/multiview.hpp"
 #include "tv/share_sheet.hpp"
+#include "tv/text_input.hpp"
 #include "ui/components/dialog.hpp"
 #include "ui/components/form.hpp"
 #include "ui/components/tabs.hpp"
@@ -61,6 +62,19 @@ class App
         shared_.preview.clear();
         multiview_.stop();
         (void)shared_.model.viewing_tick(false);
+    }
+    bool keyboard_ready() const
+    {
+        return text_.ready();
+    }
+    // The menu gives way (a portal channel tunes): whoever asked hears it was cancelled.
+    void close_keyboard()
+    {
+        text_.cancel_all();
+    }
+    bool text_pending() const
+    {
+        return text_.text_pending();
     }
     bool screensaver_active() const
     {
@@ -276,6 +290,7 @@ class App
     float idle_seconds_ = 0;
     bool sleeping_ = false;
     Shared shared_;
+    TextInput text_; // before every screen that asks it, so it goes after them
     Multiview multiview_;
     BrowseScreen browse_;
     SourcesScreen sources_;

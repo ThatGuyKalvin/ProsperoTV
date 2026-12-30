@@ -9,6 +9,7 @@
 #include "tv/local_tv.hpp"
 #include "iptv_store.h"
 
+#include "typing.hpp"
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 #include <chrono>
@@ -280,9 +281,11 @@ TEST_F(RoadmapTest, SeveralPlaylistsHaveIndependentCachesSelectionsAndSchedules)
     std::string channel;
     {
         ptv::Model model(dir);
+        ptv::TextInput keys(model);
         load(model);
         model.add_source(iptv::SourceKind::Custom);
         host::set_keyboard_text("https://one.example.invalid/list.m3u");
+        test::typing_frame(keys, model);
         ASSERT_TRUE(settle(model));
         first = model.selected_source_id();
         EXPECT_GT(first, 4);
@@ -290,6 +293,7 @@ TEST_F(RoadmapTest, SeveralPlaylistsHaveIndependentCachesSelectionsAndSchedules)
         ASSERT_TRUE(model.set_schedule(first, ptv::RefreshSchedule::manual));
         model.add_source(iptv::SourceKind::Custom);
         host::set_keyboard_text("https://two.example.invalid/list.m3u");
+        test::typing_frame(keys, model);
         ASSERT_TRUE(settle(model));
         second = model.selected_source_id();
         EXPECT_GT(second, first);
@@ -347,12 +351,14 @@ TEST_F(RoadmapTest, FavoritesBeyond256AndFolderMembershipPersist)
 TEST_F(RoadmapTest, RefusedLibraryChangesKeepSourcesAndFavorites)
 {
     ptv::Model model(dir);
+    ptv::TextInput keys(model);
     load(model);
     EXPECT_FALSE(model.put_in_folder("A folder that does not exist", 0, true));
     EXPECT_FALSE(model.is_favorite(model.channel(0)));
 
     model.edit_saved_source(2);
     host::set_keyboard_text("https://before.invalid/list.m3u");
+    test::typing_frame(keys, model);
     ASSERT_TRUE(settle(model));
     ASSERT_EQ(model.saved_source(2)->url, "https://before.invalid/list.m3u");
     sqlite3 *blocker = nullptr;
@@ -360,7 +366,7 @@ TEST_F(RoadmapTest, RefusedLibraryChangesKeepSourcesAndFavorites)
     ASSERT_EQ(sqlite3_exec(blocker, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
     model.edit_saved_source(2);
     host::set_keyboard_text("https://after.invalid/list.m3u");
-    model.poll();
+    test::typing_frame(keys, model);
     EXPECT_EQ(model.saved_source(2)->url, "https://before.invalid/list.m3u");
     std::string legacy;
     EXPECT_EQ(iptv::LoadCustomSourceUrl(dir + "/iptv-custom-source-v1.txt", &legacy),
@@ -448,9 +454,11 @@ TEST_F(RoadmapTest, StartupReturnsToTheSourceOfTheLastWatchedChannel)
     std::int64_t source = 0;
     {
         ptv::Model model(dir);
+        ptv::TextInput keys(model);
         load(model);
         model.add_source(iptv::SourceKind::Custom);
         host::set_keyboard_text("https://one.example.invalid/list.m3u");
+        test::typing_frame(keys, model);
         ASSERT_TRUE(settle(model));
         source = model.selected_source_id();
         channel = model.channel(3).id;

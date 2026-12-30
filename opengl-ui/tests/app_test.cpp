@@ -17,6 +17,7 @@
 #include "tv/sources_screen.hpp"
 #include "tv/remote_input.hpp"
 #include "tv/playback_osd.hpp"
+#include "iptv_ime.h"
 #include "iptv_input.h"
 #include "iptv_xtream.h"
 
@@ -880,10 +881,13 @@ TEST_F(AppTest, PhoneBackDismissesSearchAndShouldersChangeTabs)
     ASSERT_TRUE(app_->searching());
     frame(ptv::remote_input(IPTV_INPUT_CROSS));
     host::set_keyboard_text("cancelled by Back");
+    frame(ptv::remote_input(IPTV_INPUT_CIRCLE)); // the keyboard is first in the Back order
+    idle();
+    EXPECT_TRUE(app_->searching());
+    EXPECT_TRUE(model_->query().empty());
     frame(ptv::remote_input(IPTV_INPUT_CIRCLE));
     idle();
     EXPECT_FALSE(app_->searching());
-    EXPECT_TRUE(model_->query().empty());
     frame(ptv::remote_input(IPTV_INPUT_R1));
     EXPECT_EQ(app_->tab(), 2);
     EXPECT_FALSE(app_->remote_search("Channel")); // On demand is not the live channel search.
@@ -892,6 +896,30 @@ TEST_F(AppTest, PhoneBackDismissesSearchAndShouldersChangeTabs)
     EXPECT_TRUE(app_->remote_search("Channel")); // Favorites remains a channel list.
     frame(ptv::remote_input(IPTV_INPUT_L1));
     EXPECT_EQ(app_->tab(), 2);
+}
+
+TEST_F(AppTest, ClosingTheKeyboardForATuningTellsTheSearch)
+{
+    frame(ptv::remote_input(IPTV_INPUT_TRIANGLE));
+    frame(ptv::remote_input(IPTV_INPUT_CROSS));
+    ASSERT_TRUE(app_->text_pending());
+    ASSERT_NE(model_->text_open(), 0u);
+    app_->close_keyboard(); // a portal channel tunes; the App has no update meanwhile
+    host::KeyboardPrompt open{};
+    EXPECT_FALSE(host::keyboard_prompt(&open));
+    EXPECT_FALSE(app_->text_pending());
+    EXPECT_EQ(model_->text_open(), 0u);
+}
+
+TEST_F(AppTest, APressInTheFrameAFormOpensStaysWithTheKeyboard)
+{
+    const std::string focused = model_->view.focused_channel;
+    model_->edit_source(iptv::SourceKind::Xtream);
+    move(Direction::down, 0); // the form opens during this frame's poll
+    EXPECT_TRUE(iptv_ime_busy());
+    EXPECT_EQ(model_->view.focused_channel, focused);
+    iptv_ime_cancel();
+    idle();
 }
 
 TEST_F(AppTest, TheMenuComesBackWhereItWas)
@@ -4410,7 +4438,8 @@ TEST_F(AppTest, TheShareSummaryCountsTheUsbPlaylistsLeftOut)
             }
         });
     ptv::Shared shared(*model_, session_, font_set().fonts, {});
-    ptv::ShareSheet sheet(shared);
+    ptv::TextInput keys(*model_);
+    ptv::ShareSheet sheet(shared, keys);
     sheet.open("192.0.2.1");
     hui::InputFrame input;
     input.pressed = hui::action_bit(Action::confirm);

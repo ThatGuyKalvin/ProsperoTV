@@ -16,6 +16,9 @@ extern "C"
 #define IPTV_IME_MAX_TEXT_BYTES (IPTV_IME_MAX_TEXT_CHARACTERS * 4U + 1U)
 #define IPTV_IME_BUFFER_CHARACTERS 255U
 #define IPTV_IME_BUFFER_BYTES (IPTV_IME_BUFFER_CHARACTERS * 4U + 1U)
+/* UTF-16 units the dialog shows of a title and a placeholder; the rest is cut. */
+#define IPTV_IME_TITLE_CHARACTERS 47U
+#define IPTV_IME_PLACEHOLDER_CHARACTERS 95U
 
     typedef void (*iptv_ime_result_fn)(const char *text, void *user_data);
 

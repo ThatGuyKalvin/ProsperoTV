@@ -1,12 +1,11 @@
 // ProsperoTV - Parental controls shared by browsing and every playback path.
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "tv/i18n.hpp"
 #include "tv/model.hpp"
 #include "tv/category_path.hpp"
 #include "tv/platform.hpp"
-#include "iptv_ime.h"
 #include <openssl/crypto.h>
+#include <utility>
 
 namespace ptv
 {
@@ -150,14 +149,13 @@ void Model::parental_changed()
 }
 void Model::clear_pin()
 {
-    OPENSSL_cleanse(first_pin_.data(), first_pin_.size());
-    first_pin_.clear();
+    wipe_text(first_pin_);
     pin_step_ = PinStep::none;
-    pin_pending_ = false;
+    withdraw_text(TextField::parent_pin);
 }
 void Model::parental_action(ParentalAction action)
 {
-    if (iptv_ime_busy() || !keyboard_ready_)
+    if (text_wanted_ || text_open_ != 0 || !keyboard_ready_)
         return;
     clear_pin();
     if (!parental_.valid())
@@ -201,50 +199,50 @@ void Model::parental_action(ParentalAction action)
             return;
         }
     }
-    pin_pending_ = true;
+    ask_pin();
 }
-void Model::poll_pin()
+void Model::ask_pin()
 {
-    if (pin_pending_ && !iptv_ime_busy())
-    {
-        pin_pending_ = false;
-        iptv_ime_request_password(pin_step_ == PinStep::create    ? tr("New parent PIN")
-                                  : pin_step_ == PinStep::confirm ? tr("Confirm parent PIN")
-                                                                  : tr("Parent PIN"),
-                                  tr("4 to 8 digits"), 8, &Model::on_pin, this);
-    }
-    else if (pin_step_ != PinStep::none && !iptv_ime_busy())
-        clear_pin();
+    auto request = text_request(TextField::parent_pin,
+                                pin_step_ == PinStep::create    ? "New parent PIN"
+                                : pin_step_ == PinStep::confirm ? "Confirm parent PIN"
+                                                                : "Parent PIN",
+                                "4 to 8 digits", {}, 8);
+    request.password = true;
+    want_text(std::move(request));
 }
-void Model::on_pin(const char *text, void *self)
+void Model::answer_pin(const std::string &text)
 {
-    auto &model = *static_cast<Model *>(self);
-    if (!text)
-    {
-        model.clear_pin();
+    if (pin_step_ == PinStep::none)
         return;
-    }
-    if (model.pin_step_ == PinStep::create)
+    if (pin_step_ == PinStep::create)
     {
         if (!Parental::valid_pin(text))
         {
-            model.notify(Level::warning, NoticeCode::pin_length);
-            model.clear_pin();
+            notify(Level::warning, NoticeCode::pin_length);
+            clear_pin();
             return;
         }
-        model.first_pin_ = text;
-        model.pin_step_ = PinStep::confirm;
-        model.pin_pending_ = true;
+        first_pin_ = text;
+        pin_step_ = PinStep::confirm;
+        ask_pin();
         return;
     }
-    const bool unlocking = model.pin_step_ == PinStep::unlock;
-    const bool ok = unlocking ? model.parental_.unlock(text, platform::unix_time())
-                              : model.pin_step_ == PinStep::confirm && model.first_pin_ == text &&
-                                    model.parental_.set_pin(text);
-    model.clear_pin();
-    model.parental_changed();
-    model.notify(ok ? Level::ready : Level::warning,
-                 ok ? (unlocking ? NoticeCode::pin_unlocked : NoticeCode::pin_saved)
-                    : NoticeCode::pin_refused);
+    const bool unlocking = pin_step_ == PinStep::unlock;
+    const bool same = first_pin_.size() == text.size() &&
+                      CRYPTO_memcmp(first_pin_.data(), text.data(), text.size()) == 0;
+    if (!unlocking && !same)
+    {
+        clear_pin();
+        notify(Level::warning, NoticeCode::pin_mismatch);
+        return;
+    }
+    const bool ok = unlocking ? parental_.unlock(text, platform::unix_time())
+                              : pin_step_ == PinStep::confirm && parental_.set_pin(text);
+    clear_pin();
+    parental_changed();
+    notify(ok ? Level::ready : Level::warning,
+           ok ? (unlocking ? NoticeCode::pin_unlocked : NoticeCode::pin_saved)
+              : NoticeCode::pin_refused);
 }
 } // namespace ptv

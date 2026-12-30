@@ -318,6 +318,7 @@
     {"Parental controls unlocked for this session", {"فُتحت الرقابة الأبوية لهذه الجلسة", "נעילת בקרת ההורים בוטלה להפעלה זו"}},
     {"Parent PIN saved; controls locked", {"حُفظ رمز الوالد؛ والرقابة مقفلة", "קוד ההורה נשמר; הבקרה נעולה"}},
     {"PIN not accepted", {"لم يُقبل الرمز", "הקוד לא התקבל"}},
+    {"The PINs don't match", {"الرمزان غير متطابقين", "הקודים אינם תואמים"}},
     {"Check the PIN and available storage. Five failed attempts require a 30-second wait.", {"تحقق من الرمز ومساحة التخزين المتاحة. تتطلب خمس محاولات فاشلة الانتظار 30 ثانية.", "בדוק את הקוד ואת האחסון הזמין. לאחר חמישה ניסיונות כושלים יש להמתין 30 שניות."}},
     {"No programs matched this source's channels.", {"لا توجد برامج تطابق قنوات هذا المصدر.", "לא נמצאו תוכניות התואמות לערוצי מקור זה."}},
     {"Guide loaded; this provider exceeded the program limit.", {"حُمّل الدليل؛ وقد تجاوز هذا المزوّد حد البرامج.", "המדריך נטען; הספק חרג ממגבלת התוכניות."}},

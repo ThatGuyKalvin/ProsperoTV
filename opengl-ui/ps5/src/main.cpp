@@ -439,10 +439,9 @@ bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *setting
         model.report_playback_failure(last.channel_id.c_str(), last.channel_name.c_str(),
                                       last.result, last.attempts, iptv_player_last_error(),
                                       last.numbered_episode);
-    say("[TV] menu ready display=%dx%d pad=%d audio=%d sounds=%d keyboard=%d model=%d "
-        "catalog=%u in %lld ms",
+    say("[TV] menu ready display=%dx%d pad=%d audio=%d sounds=%d model=%d catalog=%u in %lld ms",
         display.width(), display.height(), pad_ready ? 1 : 0, audio_ready ? 1 : 0, bank.files,
-        model.keyboard_ready() ? 1 : 0, model_ready ? 1 : 0, model.channel_count(),
+        model_ready ? 1 : 0, model.channel_count(),
         static_cast<long long>((sys::monotonic_us() - opened) / 1000));
 
     const std::string version = read_content_version(tv::storage::app_file("sce_sys/param.json"));
@@ -456,6 +455,7 @@ bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *setting
                                            (TV_DEBUG_TRACE != 0 ? " debug trace" : "") +
                                            (TV_ASSERT_UI_THREAD != 0 ? " UI-thread checks" : ""));
         ptv::App &app = *owned;
+        say("[TV] keyboard=%d", app.keyboard_ready() ? 1 : 0); // the App's TextInput opens it
         app.set_profile_name(g_profile_name);
         // Normal applications see USB mounts in their own filesystem namespace.
         const std::string usb_root = tv::storage::elevated() ? "/mnt" : "";
@@ -717,7 +717,9 @@ bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *setting
             if (chosen && !request->portal_command.empty())
             {
                 // Leave the menu's picture and controller alive while the
-                // authenticated portal turns its command into a current URL.
+                // authenticated portal turns its command into a current URL. No
+                // keyboard stays over it to take a Back meant for the tuning.
+                app.close_keyboard();
                 model.close();
                 chosen = false;
                 portal_age = 0;

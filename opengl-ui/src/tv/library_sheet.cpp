@@ -8,10 +8,10 @@
 #include "tv/locale_format.hpp"
 #include "tv/widgets/focus.hpp"
 #include "tv/category_path.hpp"
-#include "iptv_ime.h"
 
 #include <algorithm>
 #include <map>
+#include <utility>
 
 namespace ptv
 {
@@ -29,7 +29,7 @@ ui::HintLayout hint_layout(float cy, float size = 30.0f, float text_size = 21.0f
 }
 } // namespace
 
-LibrarySheet::LibrarySheet(Shared &shared) : shared_(shared)
+LibrarySheet::LibrarySheet(Shared &shared, TextInput &text) : shared_(shared), text_(text)
 {
     list_.style.theme = shared.theme;
     list_.style.row_height = 72;
@@ -169,19 +169,19 @@ void LibrarySheet::open(bool folders, std::string channel, ui::Feedback &feedbac
 void LibrarySheet::dismiss()
 {
     if (open_)
-        iptv_ime_cancel();
+        text_.cancel(std::exchange(asked_, 0));
     open_ = false;
 }
 
-void LibrarySheet::named(const char *text, void *context)
+void LibrarySheet::named(const std::string *text)
 {
-    auto &self = *static_cast<LibrarySheet *>(context);
-    if (text == nullptr || *text == '\0')
+    asked_ = 0;
+    if (text == nullptr || text->empty())
         return;
-    if (!self.shared_.model.create_folder(text))
-        self.shared_.model.announce(Level::error, tr("Folder could not be created"),
-                                    tr("Use a new name. Check that storage is available."), 4);
-    self.dirty_ = true;
+    if (!shared_.model.create_folder(*text))
+        shared_.model.announce(Level::error, tr("Folder could not be created"),
+                               tr("Use a new name. Check that storage is available."), 4);
+    dirty_ = true;
 }
 
 void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
@@ -231,9 +231,10 @@ void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
         sync();
     if (folders_ && input.is_pressed(Action::north))
     {
-        if (model.keyboard_ready())
-            iptv_ime_request_prompt("", tr("New favorite folder"), tr("Folder name"), 32,
-                                    &LibrarySheet::named, this);
+        if (text_.ready())
+            asked_ = text_.ask(
+                text_request(TextField::folder_name, "New favorite folder", "Folder name", {}, 32),
+                [this](const std::string *text) { named(text); });
         return;
     }
     const auto event = list_.handle(input, feedback);
@@ -312,16 +313,15 @@ void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
     }
 }
 
-void LibrarySheet::renamed_channel(const char *text, void *context)
+void LibrarySheet::renamed_channel(const std::string *text)
 {
-    auto &self = *static_cast<LibrarySheet *>(context);
-    if (!text || !self.open_)
+    asked_ = 0;
+    if (!text || !open_)
         return;
-    auto &model = self.shared_.model;
-    if (model.selected_source_id() != self.editing_source_ ||
-        !model.rename_channel(self.channel_, text))
+    auto &model = shared_.model;
+    if (model.selected_source_id() != editing_source_ || !model.rename_channel(channel_, *text))
         model.announce(Level::error, tr("The change could not be saved"), "", 3);
-    self.dirty_ = true;
+    dirty_ = true;
 }
 
 void LibrarySheet::handle_channel_options(const InputFrame &input, ui::Feedback &feedback)
@@ -364,9 +364,10 @@ void LibrarySheet::handle_channel_options(const InputFrame &input, ui::Feedback 
     else if (at == 0)
     {
         const auto channel = model.find(channel_);
-        if (channel && model.keyboard_ready())
-            iptv_ime_request_prompt(std::string(channel->name).c_str(), tr("Rename channel"),
-                                    tr("Channel name"), 64, &LibrarySheet::renamed_channel, this);
+        if (channel && text_.ready())
+            asked_ = text_.ask(text_request(TextField::channel_name, "Rename channel",
+                                            "Channel name", std::string(channel->name), 64),
+                               [this](const std::string *text) { renamed_channel(text); });
         return;
     }
     else if (at == 1)

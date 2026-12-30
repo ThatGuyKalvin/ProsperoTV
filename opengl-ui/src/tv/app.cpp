@@ -12,7 +12,6 @@
 #include "tv/status_text.hpp"
 #include "tv/title_text.hpp"
 #include "tv/widgets/focus.hpp"
-#include "iptv_ime.h"
 #include "ui/components/overlay.hpp"
 #include "qrcodegen.h"
 
@@ -168,10 +167,10 @@ const char *source_label(iptv::SourceKind source)
 
 App::App(Model &model, UiSession &session, const ui::Fonts &fonts, std::uint32_t glass_texture,
          const Settings &settings, std::string version)
-    : shared_(model, session, fonts, settings), multiview_(shared_), browse_(shared_),
-      sources_(shared_), vod_(shared_), home_(shared_), search_(shared_), library_sheet_(shared_),
-      guide_sheet_(shared_), share_sheet_(shared_), update_(shared_), glass_texture_(glass_texture),
-      version_(std::move(version))
+    : shared_(model, session, fonts, settings), text_(model), multiview_(shared_), browse_(shared_),
+      sources_(shared_), vod_(shared_), home_(shared_), search_(shared_),
+      library_sheet_(shared_, text_), guide_sheet_(shared_), share_sheet_(shared_, text_),
+      update_(shared_), glass_texture_(glass_texture), version_(std::move(version))
 {
     shared_.session.attach();
     const ui::Theme &theme = shared_.theme;
@@ -348,6 +347,7 @@ App::App(Model &model, UiSession &session, const ui::Fonts &fonts, std::uint32_t
 
 App::~App()
 {
+    text_.cancel_all();
     shared_.session.detach();
 }
 
@@ -998,8 +998,12 @@ bool App::remote_search(const char *query)
         return false;
     idle_seconds_ = 0;
     sleeping_ = false;
-    iptv_ime_cancel();
-    shared_.model.set_query(query);
+    // Typed on the phone: it answers the open search, or replaces whatever was asked.
+    if (!text_.answer(TextField::channel_search, query))
+    {
+        text_.cancel_all();
+        shared_.model.set_query(query);
+    }
     if (tabs_.active() == kHome)
         show_tab(kLive, true);
     search_.dismiss();
@@ -1108,7 +1112,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
               dt,
               shared_.settings.reduced_motion};
     Model &model = shared_.model;
-    if (!model.pin_prompt() && diag::enabled() &&
+    if (!model.pin_prompt() && !text_.password_open() && diag::enabled() &&
         (input.pressed != 0 || (input.nav != Direction::none && !input.nav_repeat)))
     {
         // What the viewer did, and where the interface was when they did it.
@@ -1132,11 +1136,17 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     shared_.clock += dt;
     page_age_ += dt;
 
-    if (search_.is_open() && (input.is_pressed(Action::back) || input.is_pressed(Action::north)))
-        iptv_ime_cancel();
+    // The keyboard is first in the Back order, and has the input while it is up.
+    const bool was_typing = text_.text_pending();
+    if (was_typing && input.is_pressed(Action::back))
+    {
+        text_.cancel_all();
+        feedback.play(audio::Cue::back);
+    }
     const bool was_pin_prompt = model.pin_prompt();
     {
         const diag::FramePart timed(diag::FramePhase::poll);
+        text_.poll();
         model.poll();
     }
     if (storage_wanted_ != StorageAction::none && model.usb_scanned(storage_scan_))
@@ -1146,6 +1156,8 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
         else
             storage_found(std::exchange(storage_wanted_, StorageAction::none), feedback);
     }
+    // A form the Model opened this frame has this frame's press too.
+    const bool typing = was_typing || text_.text_pending();
     for (const Notice &notice : model.take_notices())
     {
         auto text = notice_text(notice);
@@ -1192,9 +1204,9 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     // ---- input goes to whatever is on top ----
     if (input.pressed != 0 || input.nav != Direction::none)
         model.resume_last(false);
-    if (was_pin_prompt || model.pin_prompt())
+    if (typing || was_pin_prompt || model.pin_prompt())
     {
-        // Native IME owns the input; suppress underlying navigation and diagnostic input logs.
+        // The keyboard owns the input; nothing under it moves.
     }
     else if (share_sheet_.is_open())
     {
@@ -1289,6 +1301,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     {
         handle_screen(input, feedback);
     }
+    text_.open_wanted();
     browse_.set_selection_mode(multiview_.choosing());
     if (intro_ < 0 && !multiview_.active() && !update_.is_open() && !failure_.is_open() &&
         !library_sheet_.is_open() && !guide_sheet_.is_open() && !search_.is_open() &&

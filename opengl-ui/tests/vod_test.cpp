@@ -11,6 +11,7 @@
 #include "host_platform.hpp"
 #include "ui_thread_check.hpp"
 #include "iptv_store.h"
+#include "typing.hpp"
 #include <gtest/gtest.h>
 #include <type_traits>
 #include <sqlite3.h>
@@ -199,6 +200,7 @@ TEST_F(VodTest, HomeResumesOfflineWithoutLoadingVodAndRechecksHiddenAndParentalR
     }
     host::set_network(false, "");
     ptv::Model model(dir);
+    ptv::TextInput keys(model);
     ASSERT_TRUE(model.open());
     EXPECT_EQ(model.vod().catalog().size(), 0u);
     auto rows = model.home_items();
@@ -215,23 +217,23 @@ TEST_F(VodTest, HomeResumesOfflineWithoutLoadingVodAndRechecksHiddenAndParentalR
     EXPECT_FALSE(model.play_home(id, true));
     ASSERT_TRUE(model.hide_category("US / Movies", false));
     model.parental_action(ptv::Model::ParentalAction::set_pin);
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("123456");
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("123456");
-    model.poll();
+    test::typing_frame(keys, model);
     model.parental_action(ptv::Model::ParentalAction::unlock);
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("123456");
-    model.poll();
+    test::typing_frame(keys, model);
     ASSERT_TRUE(model.set_category_rule("US / Movies", 1));
     model.parental_action(ptv::Model::ParentalAction::lock);
     EXPECT_TRUE(model.home_items()[0].empty());
     EXPECT_FALSE(model.play_home(id, true));
     model.parental_action(ptv::Model::ParentalAction::unlock);
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("123456");
-    model.poll();
+    test::typing_frame(keys, model);
     EXPECT_FALSE(model.home_items()[0].empty());
     EXPECT_FALSE(model.finish_vod(request, 100000000, 100000000, true));
     EXPECT_TRUE(model.home_items()[0].empty());
@@ -255,6 +257,7 @@ TEST_F(VodTest, HomeEpisodesRetainTheirShowsParentalPolicyAcrossRestart)
         model.close();
     }
     ptv::Model model(dir);
+    ptv::TextInput keys(model);
     ASSERT_TRUE(model.open());
     ASSERT_EQ(model.home_items()[0].size(), 1u);
     const auto id = model.home_items()[0][0].id;
@@ -267,11 +270,11 @@ TEST_F(VodTest, HomeEpisodesRetainTheirShowsParentalPolicyAcrossRestart)
     ASSERT_TRUE(await_play(model, &resumed));
     EXPECT_EQ(resumed.series_id, "20");
     model.parental_action(ptv::Model::ParentalAction::set_pin);
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("123456");
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("123456");
-    model.poll();
+    test::typing_frame(keys, model);
     EXPECT_TRUE(model.home_items()[0].empty());
     EXPECT_FALSE(model.play_home(id, true));
     model.close();
@@ -622,21 +625,22 @@ TEST_F(VodTest, ParentalPolicyAppliesToProviderFlagsAndEpisodesOfTheSelectedShow
         "get_vod_categories",
         R"([{"category_id":3,"category_name":"Kids","is_adult":1},{"category_id":2,"category_name":"General"}])");
     ptv::Model model(dir);
+    ptv::TextInput keys(model);
     ASSERT_TRUE(model.open());
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     ASSERT_EQ(model.vod().catalog().size(), 2u);
     EXPECT_TRUE(model.vod().catalog()[0].adult);
     model.parental_action(ptv::Model::ParentalAction::set_pin);
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("123456");
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("123456");
-    model.poll();
+    test::typing_frame(keys, model);
     model.begin_search();
     for (int i = 0; i < 600 && model.search_loading(); ++i)
     {
-        model.poll();
+        test::typing_frame(keys, model);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     ASSERT_FALSE(model.search_loading());
@@ -647,9 +651,9 @@ TEST_F(VodTest, ParentalPolicyAppliesToProviderFlagsAndEpisodesOfTheSelectedShow
     EXPECT_FALSE(model.play_vod(0));
     EXPECT_TRUE(model.vod_allowed(1));
     model.parental_action(ptv::Model::ParentalAction::unlock);
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("123456");
-    model.poll();
+    test::typing_frame(keys, model);
     ASSERT_TRUE(model.parental().unlocked());
     EXPECT_TRUE(model.play_vod(0));
     model.view.vod_series_group = "Kids";
@@ -661,9 +665,9 @@ TEST_F(VodTest, ParentalPolicyAppliesToProviderFlagsAndEpisodesOfTheSelectedShow
     EXPECT_FALSE(model.vod_allowed(0));
     EXPECT_FALSE(model.play_vod(0));
     model.parental_action(ptv::Model::ParentalAction::unlock);
-    model.poll();
+    test::typing_frame(keys, model);
     host::set_keyboard_text("123456");
-    model.poll();
+    test::typing_frame(keys, model);
     model.parental_action(ptv::Model::ParentalAction::kids);
     EXPECT_FALSE(model.vod_allowed(0));
     model.view.vod_series_adult = false;
@@ -3327,6 +3331,7 @@ TEST_F(VodTest, HomeInheritsNewLoadedParentPolicyAndKeepsItOffline)
     std::string id;
     {
         ptv::Model model(dir);
+        ptv::TextInput keys(model);
         ASSERT_TRUE(model.open());
         model.view.vod_series_group = "Comedy";
         model.vod().select(ptv::VodKind::episodes, "20");
@@ -3345,16 +3350,16 @@ TEST_F(VodTest, HomeInheritsNewLoadedParentPolicyAndKeepsItOffline)
         EXPECT_FALSE(model.play_home(id, true));
         ASSERT_TRUE(model.hide_category("Restricted", false));
         model.parental_action(ptv::Model::ParentalAction::set_pin);
-        model.poll();
+        test::typing_frame(keys, model);
         host::set_keyboard_text("123456");
-        model.poll();
+        test::typing_frame(keys, model);
         host::set_keyboard_text("123456");
-        model.poll();
+        test::typing_frame(keys, model);
         EXPECT_FALSE(model.play_home(id, true));
         model.parental_action(ptv::Model::ParentalAction::unlock);
-        model.poll();
+        test::typing_frame(keys, model);
         host::set_keyboard_text("123456");
-        model.poll();
+        test::typing_frame(keys, model);
         ASSERT_TRUE(model.play_home(id, true));
         ASSERT_TRUE(await_play(model, &request));
         model.finish_vod(request, 12000000, 100000000, false);
@@ -3960,6 +3965,7 @@ TEST_F(VodTest, AnAddressEditKeepsWhatTheAccountSavedAndANewPasswordDoesNot)
     ASSERT_EQ(iptv::SaveCatalog(dir + "/prosperotv-xtream-catalog.sqlite3", live),
               iptv::StoreStatus::ok);
     ptv::Model model(dir);
+    ptv::TextInput keys(model);
     ASSERT_TRUE(model.open());
     ASSERT_EQ(model.channel_count(), 3u);
     const std::string one(model.channel(0).id), two(model.channel(1).id),
@@ -3979,10 +3985,10 @@ TEST_F(VodTest, AnAddressEditKeepsWhatTheAccountSavedAndANewPasswordDoesNot)
     ASSERT_EQ(model.position_of(three), 1);
     const auto answer = [&](const char *text)
     {
-        model.poll();
-        model.poll();
+        test::typing_frame(keys, model);
+        test::typing_frame(keys, model);
         host::set_keyboard_text(text);
-        model.poll();
+        test::typing_frame(keys, model);
     };
     model.parental_action(ptv::Model::ParentalAction::set_pin);
     answer("836295");
