@@ -115,6 +115,13 @@ struct Hold
 unsigned hold(const Hold &hold);
 bool held(unsigned hold);
 void release(unsigned hold);
+// The checkpoints scheduler jobs passed since reset(), their own (with an id), in order.
+struct Pass
+{
+    std::string job, point;
+    std::uint64_t id = 0;
+};
+std::vector<Pass> checkpoints_passed();
 unsigned cancels(); // calls of network_cancel()
 // Runs once, on the thread of the next network_cancel(), before it aborts anything.
 void on_next_cancel(std::function<void()> call);

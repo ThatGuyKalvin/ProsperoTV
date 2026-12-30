@@ -93,7 +93,7 @@ source_record       domain  # SavedSource and its plain records: no store or net
 guide               domain  # whole file: programmes, with their SQLite file for now
 
 platform            infra
-workers             infra   # jobs, CacheGate, Disposer
+workers             infra   # jobs, CacheGate
 diag                infra
 crash_report        infra
 

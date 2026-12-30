@@ -104,6 +104,7 @@ struct Holds
     std::condition_variable changed;
     std::vector<Armed> holds;
     unsigned next = 1;
+    std::vector<host::Pass> passed; // checkpoints_passed()
 };
 Holds g_holds;
 thread_local std::string t_worker;
@@ -150,6 +151,8 @@ void pass_checkpoint(const char *job, const char *point, std::uint64_t id,
     if (second_start)
         t_start_unclaimed = false;
     std::unique_lock lock(g_holds.mutex);
+    if (id != 0)
+        g_holds.passed.push_back({job, point, id});
     unsigned number = 0;
     for (auto &hold : g_holds.holds)
     {
@@ -508,6 +511,12 @@ void release_workers()
     g_holds.changed.notify_all();
 }
 
+std::vector<Pass> checkpoints_passed()
+{
+    const std::lock_guard lock(g_holds.mutex);
+    return g_holds.passed;
+}
+
 unsigned cancels()
 {
     return g_cancels.load();
@@ -592,6 +601,10 @@ void add_playlist_source(const std::string &data_dir)
 void reset()
 {
     release_workers();
+    {
+        const std::lock_guard lock(g_holds.mutex);
+        g_holds.passed.clear();
+    }
     g_most_networks.store(0);
     g_joins.store(0);
     g_fail_detach.store(false);

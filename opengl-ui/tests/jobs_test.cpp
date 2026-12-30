@@ -540,6 +540,51 @@ TEST_F(Scheduler, ACancelledQueuedJobEndsUnrun)
     EXPECT_TRUE(host::started_threads().empty());
 }
 
+// interrupt() with no prefix: only jobs with a file. One queued is refused as it is let in,
+// as the libraries' begin() does.
+struct Refusing : Fake
+{
+    using Fake::Fake;
+    bool admitted() override
+    {
+        return !interrupted();
+    }
+};
+TEST_F(Scheduler, InterruptingAllEndsOnlyTheJobsWithAFile)
+{
+    bool waiting = true;
+    policy.admits = [&](const auto &job, const auto &)
+    {
+        return job.job_class() == JobClass::address_check ||
+                       (waiting && job.job_class() == JobClass::list_read)
+                   ? Admit::wait
+                   : Admit::start;
+    };
+    const auto hold = host::hold({"ptv-search", "network.transfer"});
+    auto discovery = std::make_shared<Fake>(JobClass::discovery);
+    discovery->body = [](Fake &self) { (void)self.checkpoint("network.transfer"); };
+    auto probe = std::make_shared<Fake>(JobClass::address_check);
+    auto read = std::make_shared<Refusing>(JobClass::list_read);
+    jobs.submit(discovery);
+    ASSERT_TRUE(poll_until([&] { return host::held(hold); }));
+    jobs.submit(probe);
+    jobs.submit(read, {"/data/list.sqlite3"});
+    jobs.poll();
+    ASSERT_TRUE(probe->queued());
+    ASSERT_TRUE(read->queued());
+    jobs.interrupt();
+    EXPECT_FALSE(discovery->interrupted());
+    EXPECT_FALSE(probe->interrupted());
+    EXPECT_TRUE(read->interrupted());
+    waiting = false;
+    EXPECT_TRUE(poll_until([&] { return read->ended(); }));
+    EXPECT_FALSE(read->ran());
+    host::release(hold);
+    EXPECT_TRUE(poll_until([&] { return discovery->ended(); }));
+    EXPECT_TRUE(discovery->ran());
+    jobs.cancel(probe);
+}
+
 TEST_F(Scheduler, CancelsAreResentEveryPoll)
 {
     auto job = held_at("network.transfer");

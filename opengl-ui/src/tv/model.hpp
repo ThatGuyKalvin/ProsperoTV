@@ -272,6 +272,11 @@ class Model final : private jobs::Policy
     {
         return jobs_.stats();
     }
+    // A search's own list, for tests.
+    VodLibrary &search_library(VodKind kind)
+    {
+        return kind == VodKind::movies ? search_movies_ : search_shows_;
+    }
     // An address check let go has not left the network yet: whoever connects next waits.
     bool releasing() const
     {
@@ -862,6 +867,10 @@ class Model final : private jobs::Policy
     void drop_queued_refresh();
     // No other library is reading, downloading or letting go of a list.
     bool lists_idle(const VodLibrary *except = nullptr) const;
+    // The library a job is of (its tag), or null.
+    const VodLibrary *library_of(const void *tag) const;
+    // poll_libraries' turns, now Model::admit's: whose download may go next.
+    bool library_turn(const VodLibrary &library) const;
     void say_downloading();
     void poll_libraries();
     void tell_libraries();
@@ -915,7 +924,6 @@ class Model final : private jobs::Policy
     CacheGate cache_gate_;
     // Before the libraries: it outlives them, and its jobs end before what they use goes.
     jobs::Scheduler jobs_{this};
-    Disposer disposer_{jobs_};
     VodLibrary vod_;
     VodLibrary home_series_;
     ResumeItem home_playback_;
