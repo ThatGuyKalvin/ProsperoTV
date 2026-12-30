@@ -815,7 +815,8 @@ void BrowseScreen::draw_hero_text(ui::Canvas &canvas, const iptv::ChannelView &c
     const char *action = selection_mode_ ? tr("Choose") : tr("Watch");
     const float width = 16.0f + 40.0f + 14.0f + fonts.semibold.measure(action, 27.0f) + 34.0f;
     const Rect pill{x, cy - 34.0f, width, 68.0f};
-    list.shadow({pill.x, pill.y + 10.0f, pill.w, pill.h}, 34.0f, 24.0f, Color::rgb(0x000000, 0.4f));
+    list.shadow({pill.x, pill.y + 10.0f, pill.w, pill.h}, 34.0f, 24.0f,
+                tone::black.with_alpha(0.4f));
     list.rounded_rect(pill, 34.0f, tone::cream);
     ui::draw_button(list, fonts, ui::GlyphStyle::dark(), ui::Button::cross, pill.x + 14.0f, cy,
                     40.0f);
@@ -845,19 +846,19 @@ void BrowseScreen::draw_hero_art(ui::Canvas &canvas, const iptv::ChannelView &ch
     list.push_opacity(alpha * appear(1));
     const Rect set = tv_body(kHeroArt);
     list.shadow({set.x, set.y + 26.0f, set.w, set.h}, kHeroRadius, 56.0f,
-                Color::rgb(0x000000, 0.5f));
+                tone::black.with_alpha(0.5f));
     list.glow(set.inset(-4.0f), kHeroRadius + 4.0f, 80.0f, accent.with_alpha(0.24f));
     const auto preview = shared_.preview.find(channel.id);
     if (preview.id)
     {
         const auto screen = draw_tv_shell(list, kHeroArt, kHeroRadius, art_colors(channel.id));
-        list.rounded_rect(screen, screen.h * 0.13f, Color::rgb(0x080808));
+        list.rounded_rect(screen, screen.h * 0.13f, tone::screen_glass);
         // Keep the complete picture inside the curved screen, without cropping.
         const float scale =
             std::min(screen.w * 0.91f / preview.width, screen.h * 0.91f / preview.height);
         const float w = preview.width * scale, h = preview.height * scale;
         list.image(preview.id, {screen.cx() - w / 2, screen.cy() - h / 2, w, h}, {0, 0, 1, 1},
-                   Color::rgb(0xffffff));
+                   kWhite);
     }
     else
         draw_channel_art(list, canvas.fonts, kHeroArt, kHeroRadius, channel,

@@ -67,7 +67,7 @@ includes="-I$root/src -I$root/host -I$kit/src -I$kit/third_party -I$tv/include -
         objects+=("$object")
     }
     # As in host-snapshots.sh: the console's exception-free app code, and one RTTI setting.
-    for source in "$root"/src/tv/*.cpp; do
+    for source in "$root"/src/tv/*.cpp "$root"/src/tv/widgets/*.cpp; do
         edge "$source" "-Werror -fno-exceptions"
     done
     for source in "$root"/host/live/*.cpp; do
