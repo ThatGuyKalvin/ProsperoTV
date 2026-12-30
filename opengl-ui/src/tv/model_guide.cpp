@@ -26,6 +26,35 @@
 
 namespace ptv
 {
+// The saved guide, read once no download writes its file.
+struct Model::GuideLoadJob final : jobs::Job
+{
+    GuideLoadJob() : Job(jobs::JobClass::guide_load)
+    {
+    }
+    std::string file;
+    std::uint64_t source = 0;
+    CacheGate *gate = nullptr;
+    // The answer, read once ended. Not finished: cut short (a close, an interrupt), asked again.
+    Guide guide;
+    bool loaded = false, finished = false;
+    void run() override
+    {
+        const Resource turn(*this);
+        const CacheTurn held(gate, file, [this] { return cancelled() || interrupted(); });
+        if (!held || !checkpoint(jobs::point::read_open) || interrupted())
+            return;
+        loaded = guide.load(file, source, &store());
+        if (!loaded)
+            guide = {};
+        finished = !interrupted() || loaded;
+    }
+    void release_results() override
+    {
+        guide = {};
+    }
+};
+
 bool Model::set_guide_timing(std::int64_t source, int guide_minutes, int catchup_minutes)
 {
     const auto *saved = saved_source(source);
@@ -149,7 +178,10 @@ void Model::end_guide(GuideJob &job, bool let_go)
     if (let_go && job.ok && job.saved)
     {
         if (chosen)
-            guide_load_due_ = guide_status_due_ = true;
+        {
+            guide_status_due_ = true;
+            load_guide();
+        }
         return;
     }
     if (let_go && !job.keep)
@@ -173,6 +205,8 @@ bool Model::take_back_guide(GuideJob &job)
         if (guide_.count() != 0)
             jobs_.dispose(std::make_shared<const Guide>(std::move(guide_)));
         guide_ = std::move(*std::exchange(guide_saving_, {})); // its job has ended: ours alone
+        if (std::exchange(guide_read_after_save_, false))
+            load_guide();
     }
     else
         jobs_.dispose(std::move(shared)); // dropped meanwhile
@@ -216,7 +250,8 @@ void Model::apply_guide(GuideJob &job)
     if (guide_.count() > 5000)
         jobs_.dispose(std::make_shared<const Guide>(std::move(guide_)));
     guide_ = std::move(job.guide);
-    guide_load_due_ = false;
+    put_away(std::exchange(guide_load_, {})); // the file it reads is older
+    guide_reread_us_ = 0;
     // Not saved: kept in memory; one cut short is written again once the menu is idle.
     guide_unsaved_ = !job.saved;
     guide_save_tries_ = job.save_failed ? kAutomaticTries : 0; // a full drive stays full
@@ -224,24 +259,71 @@ void Model::apply_guide(GuideJob &job)
     guide_status_ = guide_ready_status(job.saved);
     rebuild_visible();
 }
-// The saved guide, or later when a download is still writing the file.
+void Model::drop_guide_load()
+{
+    put_away(std::exchange(guide_load_, {}));
+}
+// The saved guide, read on a job; taken in by take_guide_load().
 void Model::load_guide()
 {
-    const auto file = guide_path();
-    guide_load_due_ = !cache_gate_.try_acquire(file);
-    if (guide_load_due_)
+    drop_guide_load();
+    guide_reread_us_ = 0;
+    guide_load_ = std::make_shared<GuideLoadJob>();
+    guide_load_->file = guide_path();
+    guide_load_->source = guide_source_id();
+    guide_load_->gate = &cache_gate_;
+    jobs_.submit(guide_load_, {guide_load_->file});
+}
+// Only the guide of the source and guide settings chosen now.
+void Model::take_guide_load()
+{
+    if (!guide_load_ && guide_reread_us_ != 0 && platform::monotonic_us() >= guide_reread_us_)
+        load_guide(); // asked again after one that did not start
+    if (!guide_load_ || !guide_load_->ended())
         return;
-    const jobs::KnownStall known("load_guide");
-    Guide read;
+    auto job = std::exchange(guide_load_, {});
+    const bool current = job->file == guide_path() && job->source == guide_source_id();
+    if (current && job->ran())
+        guide_unrun_ = 0;
+    if (current && job->ran() && !job->finished)
     {
-        const jobs::DiskScope disk(jobs::Disk::bulk, "guide load");
-        if (read.load(file, guide_source_id()))
+        put_away(std::move(job));
+        load_guide(); // cut short: read again, still due
+        return;
+    }
+    if (current && !job->ran())
+    {
+        // Not started (no thread): asked again three times, a second, two and four later.
+        put_away(std::move(job));
+        if (++guide_unrun_ <= kGuideRereads)
         {
-            GUIDE_CHECK(!guide_saving_);
+            guide_reread_us_ = platform::monotonic_us() + (1000000ull << (guide_unrun_ - 1));
+            return;
+        }
+        guide_unrun_ = 0;
+        guide_status_due_ = false;
+        guide_status_ = ModelStatus::guide_unreadable;
+        ++revision_;
+        return;
+    }
+    if (current && job->loaded && guide_saving_)
+    {
+        // A save-only job has the guide (never so by design): read again once it has given it
+        // back (take_back_guide).
+        diag::log("[guide] check failed: a saved guide read while a save-only job has the guide");
+        put_away(std::move(job));
+        guide_read_after_save_ = true;
+        return;
+    }
+    if (current)
+    {
+        if (job->loaded)
+        {
             if (guide_.count() != 0) // the old one is freed off this thread
                 jobs_.dispose(std::make_shared<const Guide>(std::move(guide_)));
-            guide_ = std::move(read);
+            guide_ = std::move(job->guide);
             guide_unsaved_ = false;
+            guide_read_frames_ = 2; // this frame and the next
             if (std::exchange(guide_status_due_, false))
             {
                 const auto ready = guide_ready_status(true);
@@ -252,9 +334,10 @@ void Model::load_guide()
                                     : ready;
             }
         }
+        (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);
+        rebuild_visible();
     }
-    cache_gate_.release(file);
-    (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);
+    put_away(std::move(job));
 }
 
 void Model::poll_guide()
@@ -277,8 +360,9 @@ void Model::poll_guide()
                 ++revision_; // Refresh Home and guide labels once per minute.
         }
     }
-    const bool free = network_free() && !guide_job_ && guide_retired_.empty() &&
-                      !guide_load_due_ && has_catalog();
+    const bool shown = guide_read_frames_ > 0 && --guide_read_frames_ > 0;
+    const bool free = !shown && network_free() && !guide_job_ && guide_retired_.empty() &&
+                      !guide_load_ && has_catalog();
     // refresh_guide's gate: never while a list or a search is wanted or read.
     if (free && guide_unsaved_ && guide_save_tries_ < kAutomaticTries && !refreshing() &&
         !probe_busy() && !home_waiting_ && !vod_.busy() && !vod_.requested() && !search_busy() &&

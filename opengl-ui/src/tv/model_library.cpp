@@ -5,6 +5,7 @@
 #include "tv/i18n.hpp"
 #include "tv/model.hpp"
 #include "tv/usb_playlist.hpp"
+#include "tv/backup.hpp"
 #include "tv/category_path.hpp"
 #include "tv/platform.hpp"
 #include "tv/settings.hpp"
@@ -62,6 +63,9 @@ void Model::load_library()
     selected_source_id_ = static_cast<int>(active_source_) + 1;
     const auto settings = load_settings(data_dir_);
     hide_failed_ = settings.hide_failed;
+    observed_set_ = observed_order_ = 0; // the file is read afresh
+    category_source_ = 0;
+    clear_usb_waits();
     if (!library_.open(path("prosperotv-library.sqlite3")))
     {
         notify(Level::warning, NoticeCode::library_unreadable);
@@ -114,7 +118,7 @@ void Model::load_library()
 // The library's rows, and their addresses in the failover table.
 void Model::reload_sources()
 {
-    sources_ = library_.sources();
+    (void)library_.read_sources(&sources_); // an error keeps the rows read before
     sync_routes();
 }
 
@@ -933,6 +937,11 @@ bool Model::remove_source(std::int64_t id)
     const auto paths = SourcePaths::of(cache_dir_, id, static_cast<iptv::SourceKind>(source->kind));
     const auto &files = paths.catalog;
     interrupt_files(files);
+    // Check results not handed to a job yet would bring its checks file back.
+    std::erase_if(check_batches_,
+                  [&](const CheckBatch &batch) { return batch.path.starts_with(files); });
+    if (check_path_.starts_with(files))
+        check_rows_.clear();
     if (id >= 2 && id <= 4)
     {
         auto empty = original_source(id);
@@ -940,6 +949,7 @@ bool Model::remove_source(std::int64_t id)
             return false;
         // The slot stays, so its history goes here; the delete trigger covers other ids.
         (void)library_.clear_channel_history(id);
+        observed_set_ = observed_order_ = 0;
         if (id == 2)
             (void)std::remove(path("iptv-custom-source-v1.txt").c_str());
         else if (id == 3)
@@ -1320,9 +1330,17 @@ bool Model::hide_category(std::string_view category, bool hidden)
     category = category_trim(category);
     if (!hidden && category_hidden(category_parent(category)))
         return false;
-    if (!library_.hide_category(source_id(active_source_), category, hidden))
+    const auto source = source_id(active_source_);
+    if (!library_.hide_category(source, category, hidden))
         return false;
-    hidden_categories_ = library_.hidden_categories(source_id(active_source_));
+    if (source == category_source_) // written: it stands even if the read back fails
+    {
+        if (hidden)
+            hidden_categories_.insert(std::string(category));
+        else
+            hidden_categories_.erase(std::string(category));
+    }
+    read_category_settings();
     mark_visibility();
     recount_groups();
     rebuild_visible();
@@ -1384,16 +1402,159 @@ bool Model::put_in_folder(std::string_view folder, unsigned index, bool included
 
 namespace ptv
 {
+// The drives and their top-level playlists, listed off the UI thread.
+struct Model::UsbScanJob final : jobs::Job
+{
+    UsbScanJob() : Job(jobs::JobClass::usb_scan)
+    {
+    }
+    std::uint64_t number = 0, asked = 0;
+    std::string root;
+    // The answer, read once ended: only a scan that went through says there are no drives.
+    std::vector<std::string> drives, playlists;
+    bool scanned = false;
+    bool held_back = false; // asked while a slow one is alive: never run
+    void run() override
+    {
+        if (!checkpoint(jobs::point::read_open))
+            return;
+        drives = ptv::usb_drives(root);
+        playlists = ptv::usb_playlists(root);
+        scanned = !cancelled();
+    }
+};
+std::uint64_t Model::scan_usb()
+{
+    return scan_usb(usb_root_);
+}
+// `root` as asked: "" is the namespace root, not usb_root().
+std::uint64_t Model::scan_usb(std::string root)
+{
+    if (usb_scan_)
+    {
+        if (usb_scan_->root == root)
+            return usb_scan_->number;
+        usb_next_root_ = std::move(root); // once this one is taken in
+        return usb_started_ + 1;
+    }
+    start_usb_scan(std::move(root), ++usb_started_);
+    return usb_started_;
+}
+void Model::start_usb_scan(std::string root, std::uint64_t number)
+{
+    usb_scan_ = std::make_shared<UsbScanJob>();
+    usb_scan_->number = number;
+    usb_scan_->asked = platform::unix_time();
+    usb_scan_->root = std::move(root);
+    usb_scan_asked_us_ = platform::monotonic_us();
+    if (usb_slow_)
+    {
+        usb_scan_->held_back = true; // answered by take_usb_scan
+        return;
+    }
+    jobs_.run_now(usb_scan_); // a recording due in playback asks too
+}
+// An answer: the drives found, or none known (a scan let go, or one asked while it is alive).
+void Model::take_usb_answer(UsbScanJob &job, bool timed_out)
+{
+    usb_taken_ = job.number;
+    usb_drives_ = timed_out ? std::vector<std::string>{} : std::move(job.drives);
+    usb_playlists_ = timed_out ? std::vector<std::string>{} : std::move(job.playlists);
+    usb_scanned_root_ = job.root;
+    usb_scanned_unix_ = job.asked;
+    usb_timed_out_ = timed_out;
+}
+void Model::take_usb_scan()
+{
+    if (usb_slow_ && usb_slow_->ended())
+        put_away(std::exchange(usb_slow_, {}));
+    if (usb_scan_ && usb_scan_->held_back && !usb_slow_)
+    {
+        usb_scan_->held_back = false; // the slow one has ended: this one is scanned after all
+        usb_scan_asked_us_ = platform::monotonic_us();
+        jobs_.run_now(usb_scan_);
+        return;
+    }
+    if (usb_scan_ && usb_scan_->held_back)
+    {
+        const auto job = std::exchange(usb_scan_, {}); // never run: nothing to put away
+        take_usb_answer(*job, true);
+        answered_usb_scan();
+        return;
+    }
+    if (usb_scan_ && !usb_scan_->ended() &&
+        platform::monotonic_us() - usb_scan_asked_us_ >= kUsbScanLimitUs)
+    {
+        // A drive that does not answer: let go, and no drive known. Its thread is kept until it
+        // ends, outside the storage wait (poll_storage).
+        diag::log("[usb] scan of \"%s\" let go after 10 s", usb_scan_->root.c_str());
+        usb_slow_ = std::exchange(usb_scan_, {});
+        jobs_.cancel(usb_slow_);
+        take_usb_answer(*usb_slow_, true);
+        answered_usb_scan();
+        return;
+    }
+    if (!usb_scan_ || !usb_scan_->ended())
+        return;
+    auto job = std::exchange(usb_scan_, {});
+    if (!job->ran() || job->let_go() || !job->scanned)
+    {
+        // Cut short (a close, an interrupt): not an answer. The same scan is asked again.
+        auto root = job->root;
+        const auto number = job->number;
+        put_away(std::move(job));
+        start_usb_scan(std::move(root), number);
+        return;
+    }
+    take_usb_answer(*job, false);
+    put_away(std::move(job));
+    answered_usb_scan();
+}
+bool Model::usb_slow_alive() const
+{
+    return usb_slow_ && !usb_slow_->ended();
+}
+// Nothing waits for a scan across a close (playback) or another profile's library.
+void Model::clear_usb_waits()
+{
+    usb_wait_ = 0;
+    usb_schedules_.clear();
+    usb_import_.clear();
+}
+void Model::answered_usb_scan()
+{
+    ++revision_;
+    next_job_check_ = 0; // a recording due may wait for it
+    if (usb_next_root_)
+        (void)scan_usb(*std::exchange(usb_next_root_, std::nullopt));
+    if (usb_wait_ == 0 || !usb_scanned(usb_wait_))
+        return;
+    if (usb_scanned_root_ != usb_root_) // the backup dialog's root
+    {
+        usb_wait_ = scan_usb();
+        return;
+    }
+    usb_wait_ = 0;
+    for (auto &asked : std::exchange(usb_schedules_, {}))
+        (void)save_programme(asked);
+    if (!usb_import_.empty())
+        (void)import_found(std::exchange(usb_import_, {}));
+}
+
+// Imported once a scan has listed the drives.
 bool Model::import_usb_playlist(const std::string &file)
 {
     if (!require_parent() || refreshing() || !usb_playlist_path(file))
         return false;
-    const auto available = [this]
-    {
-        const jobs::KnownStall known("usb_playlists import");
-        return usb_playlists(usb_root_);
-    }();
-    if (std::find(available.begin(), available.end(), file) == available.end())
+    usb_import_ = file;
+    usb_wait_ = scan_usb();
+    return true;
+}
+bool Model::import_found(const std::string &file)
+{
+    if (refreshing())
+        return false;
+    if (std::find(usb_playlists_.begin(), usb_playlists_.end(), file) == usb_playlists_.end())
     {
         notify(Level::error, NoticeCode::usb_playlist_gone);
         return false;

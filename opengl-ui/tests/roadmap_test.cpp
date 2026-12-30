@@ -48,7 +48,7 @@ class RoadmapTest : public ::testing::Test
         for (int i = 0; i < 500; ++i)
         {
             model.poll();
-            if (!model.refreshing())
+            if (!model.refreshing() && !model.reading())
                 return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }

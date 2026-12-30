@@ -23,6 +23,20 @@ bool Model::schedule_programme(unsigned index, const Programme &p, bool record)
     const auto now = static_cast<std::int64_t>(platform::unix_time());
     if (p.end <= now || p.start > now + 14 * 86400 || p.end - p.start > 86400)
         return false;
+    // Asked again before the scan answered: taken back, as a saved one is below.
+    const auto waiting = std::find_if(usb_schedules_.begin(), usb_schedules_.end(),
+                                      [&](const ProgrammeJob &asked)
+                                      {
+                                          return asked.source == selected_source_id_ &&
+                                                 asked.channel == catalog_[index].id &&
+                                                 asked.start == p.start;
+                                      });
+    if (record && waiting != usb_schedules_.end())
+    {
+        usb_schedules_.erase(waiting);
+        announce(Level::ready, NoticeCode::programme_job_removed, {}, 3);
+        return true;
+    }
     for (const auto &job : programme_jobs_.list())
         if (job.source == selected_source_id_ && job.channel == catalog_[index].id &&
             job.start == p.start && job.recording == record && job.state < 2)
@@ -39,17 +53,24 @@ bool Model::schedule_programme(unsigned index, const Programme &p, bool record)
     job.recording = record;
     if (record)
     {
-        const auto drives = [this]
-        {
-            const jobs::KnownStall known("usb_drives schedule");
-            return usb_drives(usb_root_);
-        }();
-        if (drives.empty())
+        // Saved once a scan has found the drives.
+        usb_schedules_.push_back(std::move(job));
+        usb_wait_ = scan_usb();
+        return true;
+    }
+    return save_programme(job);
+}
+bool Model::save_programme(ProgrammeJob &job)
+{
+    const bool record = job.recording;
+    if (record)
+    {
+        if (usb_drives_.empty())
         {
             announce(Level::error, NoticeCode::no_usb_drive, {}, 5);
             return false;
         }
-        job.drive = drives.front();
+        job.drive = usb_drives_.front();
     }
     if (!programme_jobs_.save(job))
     {
@@ -102,9 +123,45 @@ bool Model::programme_on(std::int64_t id) const
             return job.end > now;
     return false;
 }
+// Another source's saved list, read for one channel: the recording due on it.
+struct Model::LookupJob final : jobs::Job
+{
+    LookupJob() : Job(jobs::JobClass::programme_lookup)
+    {
+    }
+    std::int64_t programme = 0;
+    std::string file, channel;
+    // The answer, read once ended.
+    bool read = false, found = false;
+    std::uint64_t source = 0;
+    std::string url, user_agent, referrer, portal_command;
+    void run() override
+    {
+        if (!checkpoint(jobs::point::read_open))
+            return;
+        iptv::Catalog list;
+        read = iptv::LoadCatalog(file, &list) == iptv::StoreStatus::ok;
+        if (!read)
+            return;
+        source = list.source_id;
+        const auto index = list.Find(channel);
+        found = index != iptv::Catalog::npos;
+        if (!found)
+            return;
+        const auto view = list[index];
+        url = view.url;
+        user_agent = view.http_user_agent;
+        referrer = view.http_referrer;
+        portal_command = view.portal_command;
+    }
+};
 void Model::poll_programme_jobs()
 {
     const auto now = platform::unix_time();
+    take_usb_scan(); // the OSD polls this alone
+    // A lookup that ended is acted on at once.
+    if (lookup_ && lookup_->ended())
+        next_job_check_ = 0;
     if (now < next_job_check_)
         return;
     next_job_check_ = now + 1;
@@ -140,8 +197,24 @@ void Model::poll_programme_jobs()
         recording_job_ = 0;
         notice(ok, ok ? NoticeCode::recording_saved : NoticeCode::recording_failed, {message});
     }
+    // The drives as found by a scan asked for at most kUsbEarly seconds before the programme.
+    const auto drives_known = [&](const ProgrammeJob &job)
+    {
+        return !usb_scan_ && !usb_timed_out_ && usb_scanned_root_ == usb_root_ &&
+               usb_scanned_unix_ + kUsbEarly >= static_cast<std::uint64_t>(job.start);
+    };
+    // A drive that did not answer is asked again until kUsbLate after the start.
+    const auto given_up = [&](const ProgrammeJob &job)
+    {
+        return !usb_scan_ && usb_timed_out_ && usb_scanned_root_ == usb_root_ &&
+               usb_scanned_unix_ >= static_cast<std::uint64_t>(job.start + kUsbLate);
+    };
     for (const auto &job : programme_jobs_.list())
     {
+        if (job.state == 0 && job.recording && !storage_wait_ &&
+            job.start > static_cast<std::int64_t>(now) &&
+            job.start <= static_cast<std::int64_t>(now + kUsbEarly) && !drives_known(job))
+            usb_wait_ = scan_usb(); // ready when it is due
         if (job.state != 0 || job.start > static_cast<std::int64_t>(now))
             continue;
         if (job.end <= static_cast<std::int64_t>(now))
@@ -174,56 +247,93 @@ void Model::poll_programme_jobs()
             notice(false, NoticeCode::recording_conflict, {job.title});
             continue;
         }
-        iptv::Catalog cache;
-        const iptv::Catalog *channels = &catalog_;
+        // The channel, from the catalog in memory or, on a job, another source's saved list.
+        std::uint64_t list_source = 0;
+        bool found = false;
+        std::string url, user_agent, referrer, portal_command;
+        const bool drives = drives_known(job) || given_up(job);
         if (job.source != selected_source_id_)
         {
-            const jobs::KnownStall known("other source catalog");
-            const auto file =
-                SourcePaths::of(cache_dir_, job.source, static_cast<iptv::SourceKind>(source->kind))
-                    .catalog;
-            const jobs::DiskScope disk(jobs::Disk::bulk, "LoadCatalog other source");
-            if (iptv::LoadCatalog(file, &cache) != iptv::StoreStatus::ok)
+            if (!lookup_ && !drives)
+            {
+                usb_wait_ = scan_usb(); // first: that list is not read again each second meanwhile
+                continue;
+            }
+            if (!lookup_)
+            {
+                if (storage_wait_)
+                    continue; // no file is read while a backup or restore waits
+                lookup_ = std::make_shared<LookupJob>();
+                lookup_->programme = job.id;
+                lookup_->file = SourcePaths::of(cache_dir_, job.source,
+                                                static_cast<iptv::SourceKind>(source->kind))
+                                    .catalog;
+                lookup_->channel = job.channel;
+                jobs_.run_now(lookup_, {lookup_->file}); // in playback too
+            }
+            if (lookup_->programme != job.id || !lookup_->ended())
+                continue; // asked again once it has read
+            auto lookup = std::exchange(lookup_, {});
+            const bool ran = lookup->ran(), read = lookup->read;
+            list_source = lookup->source;
+            found = lookup->found;
+            url = std::move(lookup->url);
+            user_agent = std::move(lookup->user_agent);
+            referrer = std::move(lookup->referrer);
+            portal_command = std::move(lookup->portal_command);
+            put_away(std::move(lookup)); // freed off this thread
+            if (!ran)
+                continue; // asked again
+            if (!read)
             {
                 programme_jobs_.finish(job.id, 3, "The source cache is unavailable");
                 continue;
             }
-            channels = &cache;
+        }
+        else
+        {
+            list_source = catalog_.source_id;
+            const auto index = catalog_.Find(job.channel);
+            found = index != iptv::Catalog::npos;
+            if (found)
+            {
+                const auto channel = catalog_[index];
+                url = channel.url;
+                user_agent = channel.http_user_agent;
+                referrer = channel.http_referrer;
+                portal_command = channel.portal_command;
+            }
         }
         // The stored identity: an address edit keeps the schedule valid.
         const auto expected_source = source->fingerprint;
-        if (channels->source_id != expected_source)
+        if (list_source != expected_source)
         {
             programme_jobs_.finish(job.id, 3,
                                    "The source changed since this programme was scheduled");
             continue;
         }
-        const auto index = channels->Find(job.channel);
-        if (index == iptv::Catalog::npos)
+        if (!found)
         {
             programme_jobs_.finish(job.id, 3, "This source or channel was removed");
             continue;
         }
-        const auto drives = [this]
+        if (!drives)
         {
-            const jobs::KnownStall known("usb_drives recording");
-            return usb_drives(usb_root_);
-        }();
-        if (std::find(drives.begin(), drives.end(), job.drive) == drives.end())
+            usb_wait_ = scan_usb();
+            continue;
+        }
+        if (std::find(usb_drives_.begin(), usb_drives_.end(), job.drive) == usb_drives_.end())
         {
             programme_jobs_.finish(job.id, 3, "The selected USB drive is unavailable");
             notice(false, NoticeCode::recording_drive_missing);
             continue;
         }
-        const auto channel = (*channels)[index];
         RecordingInput input;
-        input.url = channel.url;
+        input.url = std::move(url);
         input.extra_headers = source->extra_headers;
         input.credential_origin = usb_playlist_path(source->url) ? std::string{} : source->url;
-        input.user_agent = channel.http_user_agent.empty() ? source->user_agent
-                                                           : std::string(channel.http_user_agent);
-        input.referrer =
-            channel.http_referrer.empty() ? source->referrer : std::string(channel.http_referrer);
+        input.user_agent = user_agent.empty() ? source->user_agent : std::move(user_agent);
+        input.referrer = referrer.empty() ? source->referrer : std::move(referrer);
         // Starts on the address in use; no hop while recording.
         if (source->kind == 2 && routes_.routed(source->id))
         {
@@ -245,7 +355,7 @@ void Model::poll_programme_jobs()
         {
             input.portal_url = source->url;
             input.portal_mac = source->mac;
-            input.portal_command = channel.portal_command;
+            input.portal_command = std::move(portal_command);
         }
         cancel_source_check(ModelStatus::check_stopped_recording);
         stop_probe();
@@ -267,5 +377,7 @@ void Model::poll_programme_jobs()
             notice(false, NoticeCode::recording_not_started, {job.title});
         }
     }
+    if (lookup_ && lookup_->ended()) // its programme is no longer due
+        put_away(std::exchange(lookup_, {}));
 }
 } // namespace ptv

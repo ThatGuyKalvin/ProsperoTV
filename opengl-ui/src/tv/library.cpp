@@ -77,7 +77,13 @@ class Statement
     }
     bool row()
     {
-        return stmt != nullptr && sqlite3_step(stmt) == SQLITE_ROW;
+        last = stmt != nullptr ? sqlite3_step(stmt) : SQLITE_ERROR;
+        return last == SQLITE_ROW;
+    }
+    // After row() said false: every row was read, not cut short by an error.
+    bool finished() const
+    {
+        return last == SQLITE_DONE;
     }
     std::string string(int at) const
     {
@@ -85,6 +91,7 @@ class Statement
         return value == nullptr ? std::string() : reinterpret_cast<const char *>(value);
     }
     sqlite3_stmt *stmt = nullptr;
+    int last = SQLITE_OK;
 };
 
 bool valid_text(std::string_view text, std::size_t max)
@@ -799,6 +806,12 @@ bool Library::save_channel_order(std::uint64_t source, bool favorites,
 std::vector<SavedSource> Library::sources() const
 {
     std::vector<SavedSource> result;
+    (void)read_sources(&result);
+    return result;
+}
+bool Library::read_sources(std::vector<SavedSource> *out) const
+{
+    std::vector<SavedSource> result;
     Statement query(
         db_, "SELECT id,kind,name,url,username,password,mac,schedule FROM sources ORDER BY id");
     while (query.row())
@@ -836,7 +849,10 @@ std::vector<SavedSource> Library::sources() const
             result.push_back(std::move(source));
         }
     }
-    return result;
+    if (!query.finished())
+        return false;
+    *out = std::move(result);
+    return true;
 }
 
 std::pair<int, int> Library::guide_timing(std::int64_t source) const
@@ -1261,11 +1277,22 @@ std::pair<std::int64_t, std::string> Library::last_channel() const
 std::unordered_set<std::string> Library::hidden_categories(std::uint64_t source) const
 {
     std::unordered_set<std::string> result;
-    Statement query(db_, "SELECT category FROM hidden_categories WHERE source=?1");
-    if (query.text(1, std::to_string(source)))
-        while (query.row())
-            result.insert(query.string(0));
+    (void)read_hidden_categories(source, &result);
     return result;
+}
+bool Library::read_hidden_categories(std::uint64_t source,
+                                     std::unordered_set<std::string> *out) const
+{
+    std::unordered_set<std::string> result;
+    Statement query(db_, "SELECT category FROM hidden_categories WHERE source=?1");
+    if (!query.text(1, std::to_string(source)))
+        return false;
+    while (query.row())
+        result.insert(query.string(0));
+    if (!query.finished())
+        return false;
+    *out = std::move(result);
+    return true;
 }
 
 bool Library::hide_category(std::uint64_t source, std::string_view category, bool hidden)
@@ -1289,11 +1316,21 @@ std::vector<std::string> Library::folders() const
 std::map<std::string, int> Library::category_rules(std::uint64_t source) const
 {
     std::map<std::string, int> result;
-    Statement query(db_, "SELECT category,rule FROM category_rules WHERE source=?1");
-    if (query.text(1, std::to_string(source)))
-        while (query.row())
-            result.emplace(query.string(0), sqlite3_column_int(query.stmt, 1));
+    (void)read_category_rules(source, &result);
     return result;
+}
+bool Library::read_category_rules(std::uint64_t source, std::map<std::string, int> *out) const
+{
+    std::map<std::string, int> result;
+    Statement query(db_, "SELECT category,rule FROM category_rules WHERE source=?1");
+    if (!query.text(1, std::to_string(source)))
+        return false;
+    while (query.row())
+        result.emplace(query.string(0), sqlite3_column_int(query.stmt, 1));
+    if (!query.finished())
+        return false;
+    *out = std::move(result);
+    return true;
 }
 
 bool Library::set_category_rule(std::uint64_t source, std::string_view category, int rule)

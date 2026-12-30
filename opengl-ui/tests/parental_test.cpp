@@ -2,6 +2,7 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/model.hpp"
+#include "tv/library.hpp"
 #include "tv/parental.hpp"
 #include "tv/preview.hpp"
 #include "host_preview.hpp"
@@ -10,6 +11,9 @@
 #include "iptv_store.h"
 #include "iptv_ime.h"
 #include <gtest/gtest.h>
+#include <sqlite3.h>
+#include <map>
+#include <unordered_set>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
@@ -48,7 +52,7 @@ class ParentalTest : public ::testing::Test
     }
     static void settle(ptv::Model &model)
     {
-        for (unsigned i = 0; i < 400 && model.refreshing(); ++i)
+        for (unsigned i = 0; i < 400 && (model.refreshing() || model.reading()); ++i)
         {
             model.poll();
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -519,5 +523,87 @@ TEST_F(ParentalTest, LockedProfileCannotChangeSourceUserAgent)
     const auto before = model.saved_source(2)->user_agent;
     EXPECT_FALSE(model.set_source_user_agent(2, "IPTVSmartersPro"));
     EXPECT_EQ(model.saved_source(2)->user_agent, before);
+}
+} // namespace
+
+namespace
+{
+// What feeds parental state is never emptied by a read that fails: it keeps what it held.
+bool exec_sql(const std::string &file, const char *sql)
+{
+    sqlite3 *db = nullptr;
+    const bool ok =
+        sqlite3_open_v2(file.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK &&
+        sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+    sqlite3_close(db);
+    return ok;
+}
+
+// A rule or hidden category that was written stands, even when reading them back fails.
+TEST_F(ParentalTest, AWrittenRuleStandsWhenItsReadBackFails)
+{
+    const auto playlist = dir + "/list.m3u";
+    std::ofstream(playlist) << "#EXTM3U\n#EXTINF:-1 group-title=\"News\",News one\n"
+                               "https://test.invalid/a\n#EXTINF:-1 group-title=\"General\","
+                               "General one\nhttps://test.invalid/b\n";
+    host::set_network(true, playlist);
+    host::add_playlist_source(dir);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    settle(model);
+    ASSERT_EQ(model.channel_count(), 2u);
+    model.parental_action(ptv::Model::ParentalAction::set_pin);
+    answer(model, "836295");
+    answer(model, "836295");
+    ASSERT_TRUE(model.parental().enabled());
+    unlock(model);
+    const auto library = dir + "/prosperotv-library.sqlite3";
+    ASSERT_TRUE(exec_sql(library, "ALTER TABLE hidden_categories RENAME TO kept_hidden"));
+    ASSERT_TRUE(model.set_category_rule("News", 1)); // written; the read back fails
+    EXPECT_EQ(model.category_rule("News"), 1);
+    ASSERT_TRUE(exec_sql(library, "ALTER TABLE kept_hidden RENAME TO hidden_categories"));
+    ASSERT_TRUE(exec_sql(library, "ALTER TABLE category_rules RENAME TO kept_rules"));
+    ASSERT_TRUE(model.hide_category("General", true));
+    EXPECT_TRUE(model.category_hidden("General"));
+    EXPECT_EQ(model.category_rule("News"), 1);
+    ASSERT_TRUE(exec_sql(library, "ALTER TABLE kept_rules RENAME TO category_rules"));
+    model.parental_action(ptv::Model::ParentalAction::lock);
+    EXPECT_FALSE(model.content_allowed(model.channel(0)));
+    model.close();
+}
+
+TEST(LibraryReads, AFailedReadKeepsTheOldValue)
+{
+    char pattern[] = "/tmp/prosperotv-reads-XXXXXX";
+    const std::string dir = mkdtemp(pattern);
+    const auto file = dir + "/prosperotv-library.sqlite3";
+    ptv::Library library;
+    ASSERT_TRUE(library.open(file));
+    ASSERT_TRUE(library.set_category_rule(77, "Grown ups", 1));
+    ASSERT_TRUE(library.hide_category(77, "Shopping", true));
+    std::map<std::string, int> rules;
+    std::unordered_set<std::string> hidden;
+    std::vector<ptv::SavedSource> sources;
+    ASSERT_TRUE(library.read_category_rules(77, &rules));
+    ASSERT_TRUE(library.read_hidden_categories(77, &hidden));
+    ASSERT_TRUE(library.read_sources(&sources));
+    ASSERT_EQ(rules.size(), 1u);
+    ASSERT_EQ(hidden.size(), 1u);
+    const auto source_count = sources.size();
+    // Another connection holds the file: every read fails.
+    sqlite3 *other = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(file.c_str(), &other, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(other, "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr), SQLITE_OK);
+    EXPECT_FALSE(library.read_category_rules(77, &rules));
+    EXPECT_FALSE(library.read_hidden_categories(77, &hidden));
+    EXPECT_FALSE(library.read_sources(&sources));
+    EXPECT_EQ(rules, (std::map<std::string, int>{{"Grown ups", 1}}));
+    EXPECT_EQ(hidden, std::unordered_set<std::string>{"Shopping"});
+    EXPECT_EQ(sources.size(), source_count);
+    ASSERT_EQ(sqlite3_exec(other, "COMMIT", nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(other);
+    EXPECT_TRUE(library.read_category_rules(77, &rules));
+    library.close();
+    std::filesystem::remove_all(dir);
 }
 } // namespace

@@ -36,6 +36,7 @@ std::atomic<CheckpointHook> g_hook{nullptr};
 std::mutex g_seen_mutex;
 std::vector<Violation> g_violations;
 std::vector<std::string> g_known;
+std::vector<std::string> *g_watched = nullptr; // tests: watch_known_stalls()
 // How often each wait and known site was met: a line the first time, then at 10, 100, ...
 struct Seen
 {
@@ -199,6 +200,9 @@ KnownStall::KnownStall(const char *site) : counted_(checked())
     const std::lock_guard lock(g_seen_mutex);
     if (const auto count = count_seen(Block::join, site, true))
         diag::log("[stall] known site=%s count=%llu", site, static_cast<unsigned long long>(count));
+    if (g_watched != nullptr &&
+        std::find(g_watched->begin(), g_watched->end(), site) == g_watched->end())
+        g_watched->emplace_back(site);
     if (std::find(g_known.begin(), g_known.end(), site) != g_known.end())
         return;
     g_known.emplace_back(site);
@@ -231,6 +235,11 @@ std::vector<std::string> known_stalls_seen()
 {
     const std::lock_guard lock(g_seen_mutex);
     return g_known;
+}
+void watch_known_stalls(std::vector<std::string> *sites)
+{
+    const std::lock_guard lock(g_seen_mutex);
+    g_watched = sites;
 }
 
 void set_checkpoint_hook(CheckpointHook hook)
@@ -649,10 +658,17 @@ std::uint64_t Scheduler::submit(std::shared_ptr<Job> job, std::vector<std::strin
     queue_.push_back(std::move(job));
     return id;
 }
-void Scheduler::run_now(std::shared_ptr<Job> job)
+void Scheduler::run_now(std::shared_ptr<Job> job, std::vector<std::string> files)
 {
-    if (job)
-        launch(job);
+    if (!job)
+        return;
+    job->files_ = std::move(files);
+    if (shut_)
+    {
+        job->end_unrun(); // after shutdown() nothing starts
+        return;
+    }
+    launch(job);
 }
 
 void Scheduler::unqueue(const Job &job)

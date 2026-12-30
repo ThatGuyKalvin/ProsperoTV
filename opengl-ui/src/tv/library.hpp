@@ -81,6 +81,9 @@ class Library
         return db_ != nullptr;
     }
     std::vector<SavedSource> sources() const;
+    // The read_ forms keep *out as it was and return false when the read fails: what they feed
+    // (sources, parental category rules, hidden categories) is never emptied by an error.
+    bool read_sources(std::vector<SavedSource> *out) const;
     // The one source writer: a new url replaces the primary, a duplicate is refused.
     bool save_source(SavedSource *source, std::uint64_t adopt_fingerprint = 0,
                      std::int64_t *duplicate_of = nullptr);
@@ -124,6 +127,7 @@ class Library
     bool save_playback_progress(std::string_view channel, std::uint64_t position_us,
                                 std::uint64_t duration_us);
     std::unordered_set<std::string> hidden_categories(std::uint64_t source) const;
+    bool read_hidden_categories(std::uint64_t source, std::unordered_set<std::string> *out) const;
     bool hide_category(std::uint64_t source, std::string_view category, bool hidden);
     std::map<std::string, std::string, std::less<>> channel_names(std::uint64_t source) const;
     bool rename_channel(std::uint64_t source, std::string_view channel, std::string_view name);
@@ -134,6 +138,7 @@ class Library
                             const std::vector<std::string> &ids);
     // 1: PIN required, 2: approved for kids. Rules include subcategories.
     std::map<std::string, int> category_rules(std::uint64_t source) const;
+    bool read_category_rules(std::uint64_t source, std::map<std::string, int> *out) const;
     bool set_category_rule(std::uint64_t source, std::string_view category, int rule);
     std::vector<std::string> folders() const;
     bool add_folder(std::string_view name);

@@ -27,6 +27,8 @@ bool ProgrammeJobs::close()
     if (sqlite3_close(db_) != SQLITE_OK)
         return false;
     db_ = nullptr;
+    rows_.clear();
+    read_ = false;
     return true;
 }
 bool ProgrammeJobs::open(const std::string &path)
@@ -54,15 +56,27 @@ bool ProgrammeJobs::open(const std::string &path)
 }
 std::vector<ProgrammeJob> ProgrammeJobs::list() const
 {
-    const jobs::DiskScope disk(jobs::Disk::small, "ProgrammeJobs::list");
+    if (read_)
+        return rows_;
     std::vector<ProgrammeJob> rows;
+    if (!read(&rows))
+        return rows; // read again next time
+    rows_ = std::move(rows);
+    read_ = true;
+    return rows_;
+}
+bool ProgrammeJobs::read(std::vector<ProgrammeJob> *out) const
+{
+    const jobs::DiskScope disk(jobs::Disk::small, "ProgrammeJobs::list");
+    auto &rows = *out;
     sqlite3_stmt *s = nullptr;
-    if (sqlite3_prepare_v2(db_,
-                           "SELECT id,source,channel,title,start,end,drive,recording,state,result "
-                           "FROM jobs ORDER BY start,id LIMIT 128",
-                           -1, &s, nullptr) != SQLITE_OK)
-        return rows;
-    while (sqlite3_step(s) == SQLITE_ROW)
+    if (!db_ || sqlite3_prepare_v2(db_,
+                                   "SELECT id,source,channel,title,start,end,drive,recording,"
+                                   "state,result FROM jobs ORDER BY start,id LIMIT 128",
+                                   -1, &s, nullptr) != SQLITE_OK)
+        return false;
+    int step = SQLITE_ROW;
+    while ((step = sqlite3_step(s)) == SQLITE_ROW)
     {
         auto text = [&](int c)
         {
@@ -86,7 +100,7 @@ std::vector<ProgrammeJob> ProgrammeJobs::list() const
             rows.push_back(std::move(j));
     }
     sqlite3_finalize(s);
-    return rows;
+    return step == SQLITE_DONE;
 }
 bool ProgrammeJobs::save(ProgrammeJob &j)
 {
@@ -115,6 +129,7 @@ bool ProgrammeJobs::save(ProgrammeJob &j)
     sqlite3_bind_int(s, 7, j.recording);
     const bool ok = sqlite3_step(s) == SQLITE_DONE;
     sqlite3_finalize(s);
+    read_ = false;
     if (ok)
         j.id = sqlite3_last_insert_rowid(db_);
     return ok;
@@ -133,6 +148,7 @@ bool ProgrammeJobs::finish(std::int64_t id, int state, const std::string &result
     sqlite3_bind_int64(s, 3, id);
     const bool ok = sqlite3_step(s) == SQLITE_DONE && sqlite3_changes(db_) == 1;
     sqlite3_finalize(s);
+    read_ = false;
     return ok;
 }
 bool ProgrammeJobs::restart(std::int64_t id)
@@ -145,6 +161,7 @@ bool ProgrammeJobs::restart(std::int64_t id)
     sqlite3_bind_int64(s, 1, id);
     const bool ok = sqlite3_step(s) == SQLITE_DONE && sqlite3_changes(db_) == 1;
     sqlite3_finalize(s);
+    read_ = false;
     return ok;
 }
 bool ProgrammeJobs::remove(std::int64_t id)
@@ -155,6 +172,7 @@ bool ProgrammeJobs::remove(std::int64_t id)
     sqlite3_bind_int64(s, 1, id);
     const bool ok = sqlite3_step(s) == SQLITE_DONE;
     sqlite3_finalize(s);
+    read_ = false;
     return ok;
 }
 struct Recorder::Job final : jobs::Job

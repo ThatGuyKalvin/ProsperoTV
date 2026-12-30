@@ -28,6 +28,7 @@
 #include "tv/status_codes.hpp"
 
 #include <array>
+#include <deque>
 #include <atomic>
 #include <mutex>
 #include <cstddef>
@@ -162,6 +163,11 @@ class Model final : private jobs::Policy
     // again; the filters and the view survive.
     bool open();
     void close();
+    // How many times close() was called: what waited for the menu can tell it was left.
+    std::uint64_t closes() const
+    {
+        return closes_;
+    }
     // What close() let go, taken in once it has ended: the lists it cut are queued again once.
     // Never waits; true once nothing close() cut is alive. open() and poll() call it too.
     bool settle();
@@ -196,6 +202,36 @@ class Model final : private jobs::Policy
     }
     // A removed source's files are still being deleted.
     bool removing_files() const;
+    // The guide or a list's count is being read off the UI thread, another source's channel
+    // looked up, the USB drives scanned, check results written, or the channel history is due.
+    // Also the frame after a saved guide is taken in, before a download may begin (poll_guide).
+    bool reading() const;
+    // The drives and top-level playlists under `root` ("" is the namespace root), scanned on a
+    // job, one at a time. The number of the scan that will answer; usb_scanned() once it is taken
+    // in. One cut short by a close is asked again under the same number.
+    std::uint64_t scan_usb(); // usb_root()
+    std::uint64_t scan_usb(std::string root);
+    bool usb_scanned(std::uint64_t scan) const
+    {
+        return usb_taken_ >= scan;
+    }
+    bool usb_scanning() const
+    {
+        return usb_scan_ != nullptr;
+    }
+    // What the last scan found, and where.
+    const std::string &usb_scanned_root() const
+    {
+        return usb_scanned_root_;
+    }
+    const std::vector<std::string> &usb_drives() const
+    {
+        return usb_drives_;
+    }
+    const std::vector<std::string> &usb_playlists() const
+    {
+        return usb_playlists_;
+    }
     bool export_shared_library(SharedLibrary &out);
     // Once per frame: keyboard answers, the steps of the account form, and
     // the result of a download.
@@ -788,9 +824,33 @@ class Model final : private jobs::Policy
 
   private:
     void poll_source_check();
-    void load_source_checks();
+    // `site`: the caller's KnownStall, kept for a deferred apply (pump_check_flushes).
+    void load_source_checks(const char *site);
     std::uint64_t source_check_identity() const;
-    CheckStore check_store_;
+    // Check results are kept here and written by check_flush jobs, one at a time, each taking
+    // every batch queued.
+    struct CheckFlushJob;
+    struct CheckBatch
+    {
+        std::uint64_t session = 0; // the check it is of
+        bool opening = false;      // the store opened, nothing written: may the check begin?
+        std::string path;
+        std::uint64_t source = 0;
+        std::vector<CheckStore::Row> rows;
+    };
+    void queue_check_rows(bool opening = false);
+    // Takes in the batch that ended and starts the next. Never waits.
+    void pump_check_flushes();
+    // Teardown, nothing alive: the batches left are written here.
+    void write_check_batches();
+    std::deque<CheckBatch> check_batches_;
+    std::shared_ptr<CheckFlushJob> check_flush_;
+    std::vector<CheckStore::Row> check_rows_;
+    std::string check_path_;
+    std::uint64_t check_flushed_ = 0, check_session_ = 0;
+    bool check_opening_ = false;    // the opening batch has not ended
+    bool checks_apply_due_ = false; // the saved results wait for a check_flush job to end
+    const char *checks_apply_site_ = "load_cache";
     bool check_active_ = false, check_blocked_ = false;
     std::uint64_t check_source_ = 0, check_fingerprint_ = 0, check_next_ = 0;
     std::size_t check_cursor_ = 0, check_total_ = 0, check_passed_ = 0, check_failed_ = 0,
@@ -816,6 +876,12 @@ class Model final : private jobs::Policy
     bool pin_pending_ = false;
     std::string first_pin_;
     std::map<std::string, int> category_rules_;
+    // The source the category settings were last read for (0: none since start or a profile
+    // switch). A failed first read locks every category until a read succeeds (fail closed).
+    std::uint64_t category_source_ = 0;
+    bool categories_unread_ = false, categories_told_ = false;
+    std::uint64_t next_category_read_us_ = 0;
+    void read_category_settings();
     std::vector<Facet> protected_categories_;
     enum class AccountStep : std::uint8_t
     {
@@ -984,6 +1050,7 @@ class Model final : private jobs::Policy
     Recorder recorder_{&jobs_};
     // close(): what it cut, taken in by settle().
     bool closing_ = false;
+    std::uint64_t closes_ = 0;
     std::vector<VodKind> closing_unfinished_;
     std::vector<std::shared_ptr<RefreshJob>> closing_refreshes_;
     bool settle_closing();
@@ -1066,9 +1133,7 @@ class Model final : private jobs::Policy
     bool discovery_truncated_ = false;
     bool searching_ = false, vod_overview_ = false;
     CatalogCounts counts_;
-    // By kind: the list's file was in use, and is counted once it is free.
-    std::array<bool, 2> counts_due_{};
-    std::uint64_t counts_retry_us_ = 0;
+    // Counted on a job, once the list's file is free.
     void count_saved(VodKind kind);
     // By file: lists whose download playback or closing ended before they were saved.
     InterruptedLists interrupted_saves_;
@@ -1140,13 +1205,74 @@ class Model final : private jobs::Policy
     std::shared_ptr<GuideJob> guide_job_;
     std::vector<std::shared_ptr<GuideJob>> guide_retired_;
     ModelStatus guide_status_ = ModelStatus::none;
-    // The file was in use when it was wanted; a guide let go after its save is read from it.
-    bool guide_load_due_ = false, guide_status_due_ = false;
+    // A guide let go after its save is read from its file; the status follows that read.
+    bool guide_status_due_ = false;
+    // A saved guide just taken in is shown, with its status, for a frame before a download begins.
+    int guide_read_frames_ = 0;
+    // Reads that ended unrun in a row, and when the next is asked for (monotonic us).
+    unsigned guide_unrun_ = 0;
+    std::uint64_t guide_reread_us_ = 0;
+    static constexpr unsigned kGuideRereads = 3;
+    // A read taken while a save-only job had the guide: read again once it is given back.
+    bool guide_read_after_save_ = false;
     std::uint64_t next_guide_check_ = 0, guide_minute_ = 0;
     // The guide in use is newer than its file: saved again, without a download, when idle.
     bool guide_unsaved_ = false;
     unsigned guide_save_tries_ = 0;
     std::shared_ptr<Guide> guide_saving_; // guide_'s contents while a save-only job runs
+
+    // ---- disk reads off the UI thread; each is taken in once its job has ended ----
+    // The saved guide, read once its file is free (guide_load).
+    struct GuideLoadJob;
+    std::shared_ptr<GuideLoadJob> guide_load_;
+    void drop_guide_load();
+    void take_guide_load();
+    // A saved list's title count, by kind (counts).
+    struct CountJob;
+    std::array<std::shared_ptr<CountJob>, 2> count_jobs_;
+    void drop_count(VodKind kind);
+    void take_counts();
+    // The live channels last noted in the library and the catalog order last read back, as
+    // fingerprints (0: none). An unchanged set is not written again, nor an unchanged order read.
+    std::uint64_t observed_set_ = 0, observed_order_ = 0;
+    // From this many live channels, one frame says "Saving the channel list…" before the write
+    // (55,000 new rows took about 280 ms on the host).
+    static constexpr std::uint64_t kSlowObserve = 20000;
+    bool observe_due_ = false;
+    void observe_history();
+    // A due recording's channel in another source's saved list (programme_lookup).
+    struct LookupJob;
+    std::shared_ptr<LookupJob> lookup_;
+    // The USB drives and playlists (usb_scan).
+    struct UsbScanJob;
+    std::shared_ptr<UsbScanJob> usb_scan_;
+    std::vector<std::string> usb_drives_, usb_playlists_;
+    std::string usb_scanned_root_;
+    std::optional<std::string> usb_next_root_;
+    std::uint64_t usb_scan_asked_us_ = 0;
+    // One let go after kUsbScanLimitUs, its thread still alive: no other starts until it ends,
+    // and each asked meanwhile answers at once with no drive.
+    std::shared_ptr<UsbScanJob> usb_slow_;
+    // The scan taken in was let go or answered for one: no drive is known (not "none").
+    bool usb_timed_out_ = false;
+    static constexpr std::uint64_t kUsbScanLimitUs = 10000000u; // then it is let go
+    static constexpr std::uint64_t kUsbEarly = 30; // a recording's scan, seconds before it
+    static constexpr std::int64_t kUsbLate = 30;   // and asked again until this long after
+    void take_usb_answer(UsbScanJob &job, bool timed_out);
+    void clear_usb_waits();
+    bool usb_slow_alive() const;
+    void start_usb_scan(std::string root, std::uint64_t number);
+    void answered_usb_scan();
+    // Scans asked for and taken in; when the one taken in was asked for (unix time).
+    std::uint64_t usb_started_ = 0, usb_taken_ = 0, usb_scanned_unix_ = 0;
+    // Waiting for a scan: recordings to schedule, a playlist to import.
+    std::uint64_t usb_wait_ = 0;
+    std::vector<ProgrammeJob> usb_schedules_;
+    std::string usb_import_;
+    void take_usb_scan();
+    bool save_programme(ProgrammeJob &job);
+    bool import_found(const std::string &file);
+    void poll_reads();
 
     // ---- catalog and lists ----
     iptv::Catalog catalog_;

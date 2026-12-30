@@ -32,6 +32,14 @@ std::uint64_t check_fingerprint(const iptv::ChannelView &channel);
 class CheckStore
 {
   public:
+    // A result for save(), kept until it is written.
+    struct Row
+    {
+        std::string channel;
+        std::uint64_t fingerprint = 0;
+        ProbeResult result;
+        std::uint64_t now = 0;
+    };
     ~CheckStore();
     bool open(const std::string &path, std::uint64_t source, unsigned capacity = 250000);
     bool save(std::string_view channel, std::uint64_t fingerprint, ProbeResult result,

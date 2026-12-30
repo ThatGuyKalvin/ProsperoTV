@@ -89,7 +89,7 @@ class Gzip : public ::testing::Test
         {
             model.poll();
             if (!model.refreshing() && !model.guide_refreshing() && !model.vod().busy() &&
-                !model.vod().requested())
+                !model.vod().requested() && !model.reading())
                 return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }

@@ -246,7 +246,8 @@ class SourceHostsTest : public ::testing::Test
         for (int i = 0; i < 1000; ++i)
         {
             model.poll();
-            if (!model.refreshing() && !model.guide_refreshing() && !model.probe_busy())
+            if (!model.refreshing() && !model.guide_refreshing() && !model.probe_busy() &&
+                !model.reading())
                 return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }

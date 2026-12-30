@@ -43,7 +43,7 @@ class UsbPlaylistTest : public ::testing::Test
         for (int i = 0; i < 500; ++i)
         {
             model.poll();
-            if (!model.refreshing())
+            if (!model.refreshing() && !model.reading())
                 return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -95,6 +95,8 @@ TEST_F(UsbPlaylistTest, ControllerImportsMixedPlaylistAndRefreshRetainsCacheWith
         ptv::Settings settings;
         ptv::Shared shared(model, fonts, settings);
         ptv::SourcesScreen screen(shared);
+        ASSERT_TRUE(settle(model)); // the drives are scanned on their own thread
+        screen.update(0.0f);
         hui::ui::Feedback feedback;
         hui::InputFrame down, cross;
         down.nav = hui::Direction::down;

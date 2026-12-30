@@ -104,6 +104,8 @@ class SourcesScreen
     unsigned seen_revision_ = 0;
     std::vector<std::int64_t> ids_;
     std::vector<std::string> usb_files_;
+    std::uint64_t find_scan_ = 0; // "Find playlists on USB": the scan that answers it
+    void scan_usb();
     ui::ListView addresses_;
     std::int64_t hosts_source_ = 0;
     // The sheet's live addresses as shown, and the provider's suggestion.

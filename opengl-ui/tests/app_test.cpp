@@ -110,7 +110,7 @@ class AppTest : public ::testing::Test
         host::add_playlist_source(dir_);
         model_ = std::make_unique<ptv::Model>(dir_);
         ASSERT_TRUE(model_->open());
-        for (int i = 0; i < 400 && model_->refreshing(); ++i)
+        for (int i = 0; i < 400 && (model_->refreshing() || model_->reading()); ++i)
         {
             model_->poll();
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -268,6 +268,16 @@ class AppTest : public ::testing::Test
     int position() const
     {
         return model_->position_of(model_->view.focused_channel);
+    }
+    // The drives are scanned on a job: frames until it is taken in, and the question with it.
+    void storage_scanned()
+    {
+        for (int i = 0; i < 2000 && model_->usb_scanning(); ++i)
+        {
+            idle(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        idle(1);
     }
 
     std::string dir_;
@@ -1712,6 +1722,7 @@ TEST_F(AppTest, ParentPinMasksInputLocksRestoreAndRequiresUnlockToLeaveKidsMode)
     EXPECT_FALSE(model_->parental().unlocked());
     settings_row("Restore from USB");
     press(Action::confirm);
+    storage_scanned();
     EXPECT_FALSE(app_->storage_open());
     EXPECT_EQ(app_->take_storage_request().action, ptv::StorageAction::none);
     settings_row("Unlock parental controls");
@@ -1742,12 +1753,14 @@ TEST_F(AppTest, UsbRestoreRequiresConfirmationAndCanChooseAnotherDrive)
         press(Action::page_next);
     settings_row("Restore from USB");
     press(Action::confirm);
+    storage_scanned();
     ASSERT_TRUE(app_->storage_open());
     EXPECT_EQ(app_->take_storage_request().action, ptv::StorageAction::none);
     press(Action::confirm); // Cancel has the initial focus.
     EXPECT_FALSE(app_->storage_open());
     EXPECT_FALSE(app_->storage_busy());
     press(Action::confirm);
+    storage_scanned();
     move(Direction::right);
     press(Action::confirm); // Next drive, then the question opens on Cancel again.
     ASSERT_TRUE(app_->storage_open());
@@ -1777,6 +1790,7 @@ TEST_F(AppTest, BackGivesUpAStorageThatWaitsForTheJobs)
         press(Action::page_next);
     settings_row("Back up to USB");
     press(Action::confirm);
+    storage_scanned();
     ASSERT_TRUE(app_->storage_open());
     move(Direction::right);
     press(Action::confirm);
@@ -1881,11 +1895,57 @@ TEST_F(AppTest, UsbActionsLeaveSettingsUsableWhenNoDriveIsAttached)
         press(Action::page_next);
     settings_row("Back up to USB");
     press(Action::confirm);
+    storage_scanned();
     EXPECT_FALSE(app_->storage_open());
     EXPECT_FALSE(app_->storage_busy());
     EXPECT_EQ(app_->take_storage_request().action, ptv::StorageAction::none);
     press(Action::page_prev);
     EXPECT_EQ(app_->tab(), 4);
+}
+
+// S3: while the drives are looked for the screen says so; Back gives it up, and the question
+// never opens for it.
+TEST_F(AppTest, LookingForUsbDrivesCanBeGivenUp)
+{
+    std::filesystem::create_directories(dir_ + "/usb0");
+    app_->set_usb_root(dir_);
+    for (int i = 0; i < 4; ++i)
+        press(Action::page_next);
+    settings_row("Back up to USB");
+    const auto read = host::hold({"ptv-usb", "read.open"});
+    press(Action::confirm);
+    for (int i = 0; i < 2000 && !host::held(read); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(host::held(read));
+    idle(5);
+    EXPECT_FALSE(app_->storage_open());
+    const int tab = app_->tab();
+    press(Action::back); // given up
+    host::release(read);
+    storage_scanned();
+    idle(5);
+    EXPECT_FALSE(app_->storage_open());
+    EXPECT_EQ(app_->tab(), tab); // Back was taken by the wait alone
+    press(Action::confirm);
+    storage_scanned();
+    EXPECT_TRUE(app_->storage_open());
+}
+
+// M2: the namespace root ("") on a console that is not elevated: one scan, then the answer.
+TEST_F(AppTest, StorageOnTheNamespaceRootIsScannedOnce)
+{
+    app_->set_usb_root("");
+    for (int i = 0; i < 4; ++i)
+        press(Action::page_next);
+    settings_row("Back up to USB");
+    press(Action::confirm);
+    storage_scanned();
+    idle(20);
+    EXPECT_FALSE(model_->usb_scanning());
+    EXPECT_EQ(model_->usb_scanned_root(), "");
 }
 
 std::vector<std::string> g_traced;
