@@ -41,7 +41,11 @@ bool Model::schedule_programme(unsigned index, const Programme &p, bool record)
     job.recording = record;
     if (record)
     {
-        const auto drives = usb_drives();
+        const auto drives = []
+        {
+            const jobs::KnownStall known("usb_drives schedule");
+            return usb_drives();
+        }();
         if (drives.empty())
         {
             announce(Level::error, tr("Connect a writable USB drive"),
@@ -114,7 +118,10 @@ void Model::poll_programme_jobs()
     }
     if (recorder_.active() && recorder_.done())
     {
-        recorder_.join();
+        {
+            const jobs::KnownStall known("recorder join");
+            recorder_.join();
+        }
         const auto message = recorder_.result();
         const bool ok = recorder_.succeeded();
         programme_jobs_.finish(recording_job_, ok ? 2 : 3, message);
@@ -159,11 +166,13 @@ void Model::poll_programme_jobs()
         const iptv::Catalog *channels = &catalog_;
         if (job.source != selected_source_id_)
         {
+            const jobs::KnownStall known("other source catalog");
             const std::string file =
                 job.source > 3    ? "prosperotv-source-" + std::to_string(job.source) + ".sqlite3"
                 : job.source == 3 ? "prosperotv-xtream-catalog.sqlite3"
                 : job.source == 2 ? "prosperotv-custom-catalog.sqlite3"
                                   : "prosperotv-catalog.sqlite3";
+            const jobs::DiskScope disk(jobs::Disk::bulk, "LoadCatalog other source");
             if (iptv::LoadCatalog(cache_dir_ + "/" + file, &cache) != iptv::StoreStatus::ok)
             {
                 programme_jobs_.finish(job.id, 3, "The source cache is unavailable");
@@ -185,7 +194,11 @@ void Model::poll_programme_jobs()
             programme_jobs_.finish(job.id, 3, "This source or channel was removed");
             continue;
         }
-        const auto drives = usb_drives();
+        const auto drives = []
+        {
+            const jobs::KnownStall known("usb_drives recording");
+            return usb_drives();
+        }();
         if (std::find(drives.begin(), drives.end(), job.drive) == drives.end())
         {
             programme_jobs_.finish(job.id, 3, "The selected USB drive is unavailable");

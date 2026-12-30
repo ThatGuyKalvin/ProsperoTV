@@ -97,6 +97,21 @@ enum class HoldAt
 void hold_worker(const std::string &name, HoldAt at);
 bool worker_held();
 void release_workers();
+// Any number of holds at once, at a job's checkpoint (ptv::jobs::checkpoint): the job's name
+// and point; id 0 is any instance; the first `skip` passes go by; until_cancelled ends the hold
+// once the job's cancel flag is set (or after 5 s). Each holds one pass, then is spent.
+// The points hold_worker() uses: start, network.transfer, network.silent, network.end,
+// network.left, save.begin.
+struct Hold
+{
+    std::string job, point;
+    std::uint64_t id = 0;
+    unsigned skip = 0;
+    bool until_cancelled = false;
+};
+unsigned hold(const Hold &hold);
+bool held(unsigned hold);
+void release(unsigned hold);
 unsigned cancels(); // calls of network_cancel()
 // The most workers between network_init() and network_shutdown() at once since reset().
 unsigned most_networks();

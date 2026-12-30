@@ -43,6 +43,7 @@
 #include "tv_update.hpp"
 #include "tv/platform.hpp"
 #include "tv/stream_sniff.hpp"
+#include "tv/workers.hpp"
 #include "tv/playback_osd.hpp"
 
 #include <GL/glcorearb.h>
@@ -66,6 +67,9 @@
 #endif
 #ifndef IPTV_REMOTE_CAPTURE
 #define IPTV_REMOTE_CAPTURE 0
+#endif
+#ifndef TV_ASSERT_UI_THREAD
+#define TV_ASSERT_UI_THREAD 0
 #endif
 
 extern "C" int sceKernelUsleep(std::uint32_t microseconds);
@@ -447,15 +451,19 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
         const std::unique_ptr<ptv::App> owned =
             std::make_unique<ptv::App>(model, fonts, renderer.glass_texture(), *settings,
                                        (version.empty() ? std::string("unknown") : version) +
-                                           (TV_DEBUG_TRACE != 0 ? " debug trace" : ""));
+                                           (TV_DEBUG_TRACE != 0 ? " debug trace" : "") +
+                                           (TV_ASSERT_UI_THREAD != 0 ? " UI-thread checks" : ""));
         ptv::App &app = *owned;
         app.set_profile_name(g_profile_name);
         // Normal applications see USB mounts in their own filesystem namespace.
         const std::string usb_root = tv::storage::elevated() ? "/mnt" : "";
         app.set_usb_root(usb_root);
         if (TV_DEV_SCRIPTS != 0)
+        {
+            const ptv::jobs::KnownStall known("usb_drives dev log");
             say("[TV] USB namespace root=%s drives=%zu", usb_root.empty() ? "/" : usb_root.c_str(),
                 ptv::usb_drives(usb_root).size());
+        }
         if (!notice.empty())
             app.remote_notice(notice.c_str());
         if (TV_DEV_SCRIPTS != 0 && !tv::storage::elevated())
@@ -467,6 +475,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
                 (void)mkdir(mounts.c_str(), 0700);
                 (void)mkdir((mounts + "/usb0").c_str(), 0700);
                 app.set_usb_root(mounts);
+                const ptv::jobs::KnownStall known("usb_drives dev log");
                 say("[TV] sandbox USB fixture path=%s drives=%zu", mounts.c_str(),
                     ptv::usb_drives(mounts).size());
             }
@@ -808,6 +817,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
             }
             if (storage.done.load(std::memory_order_acquire))
             {
+                const ptv::jobs::KnownStall known("storage join");
                 if (storage.thread && ptv::platform::thread_join(storage.thread) != 0)
                 {
                     timer.end(frames);
@@ -1349,6 +1359,12 @@ int main()
     // (test title) a dev/diagnostics.txt left beside the app.
     tv::diag::start(tv::storage::logs_dir());
     ptv::diag::set_log([](const char *line) { hui::sys::log("%s", line); });
+    // Waits on this thread: aborted in a TV_ASSERT_UI_THREAD build, logged in a debug build.
+    ptv::jobs::mark_ui_thread();
+    ptv::jobs::set_before_abort(tv::diag::flush);
+    ptv::jobs::set_mode(TV_ASSERT_UI_THREAD   ? ptv::jobs::Mode::abort
+                        : TV_DEBUG_TRACE != 0 ? ptv::jobs::Mode::log
+                                              : ptv::jobs::Mode::off);
     {
         std::string unused;
         ptv::diag::set_forced(

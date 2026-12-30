@@ -3,6 +3,7 @@
 #include "tv/share_tls.hpp"
 #include "tv/share_bundle.hpp"
 #include "tv/platform.hpp"
+#include "tv/workers.hpp"
 #include <openssl/ssl.h>
 #include <openssl/ec.h>
 #include <openssl/rand.h>
@@ -153,7 +154,10 @@ void ShareTls::cancel()
 {
     cancel_.store(true);
     if (thread_)
+    {
+        const jobs::KnownStall known("ShareTls::cancel");
         platform::thread_join(thread_);
+    }
     thread_ = nullptr;
     std::lock_guard lock(mutex_);
     payload_.clear();

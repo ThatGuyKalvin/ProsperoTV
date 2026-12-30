@@ -2,6 +2,7 @@
 // Copyright (C) 2026 ThatGuyKalvin
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "host_platform.hpp"
+#include "ui_thread_check.hpp"
 #include "iptv_store.h"
 #include "tv/diag.hpp"
 #include "tv/images.hpp"
@@ -10,6 +11,7 @@
 #include "tv/vod.hpp"
 #include "tv/workers.hpp"
 #include <gtest/gtest.h>
+#include <type_traits>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -30,7 +32,7 @@ namespace
 {
 using Clock = std::chrono::steady_clock;
 
-class UiStall : public ::testing::Test
+class UiStall : public UiThreadChecked
 {
   protected:
     void SetUp() override
@@ -1476,7 +1478,10 @@ TEST_F(UiRetired, AnAbortLeavesAnotherOwnersRequestAlone)
     ptv::platform::network_cancel(&recording);
     EXPECT_TRUE(soon([&] { return done.load(); }, 3));
     host::release_workers();
-    ptv::platform::thread_join(thread);
+    {
+        const ptv::jobs::AllowBlocking test("test");
+        ptv::platform::thread_join(thread);
+    }
     EXPECT_NE(answer.status, iptv::http::Status::ok);
 }
 
@@ -2081,4 +2086,8 @@ TEST_F(UiStallBench, DISABLED_Pieces)
     time("ui (start-up): index build", [&] { index.build(live); });
     report("pieces");
 }
+// The suite fails a test whose UI thread waits (ui_thread_check.hpp).
+static_assert(std::is_base_of_v<UiThreadChecked, UiStall>);
+static_assert(std::is_base_of_v<UiThreadChecked, UiRetired>);
+static_assert(std::is_base_of_v<UiThreadChecked, UiStallBench>);
 } // namespace

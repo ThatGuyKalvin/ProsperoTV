@@ -19,6 +19,7 @@
 #include "host_preview.hpp"
 #include "tv/app.hpp"
 #include "tv/i18n.hpp"
+#include "tv/workers.hpp"
 #include "walk_clock.hpp"
 
 #include <EGL/egl.h>
@@ -384,6 +385,9 @@ int main(int argc, char **argv)
     // Local times are drawn in UTC, wherever this runs.
     setenv("TZ", "UTC0", 1);
     tzset();
+    // A wait on the frame thread outside the known ones ends the walk.
+    ptv::jobs::mark_ui_thread();
+    ptv::jobs::set_mode(ptv::jobs::Mode::abort);
     if (const auto value = std::getenv("TV_SYSTEM_LANGUAGE"))
         ptv::set_console_language(std::atoi(value));
     if (argc < 4)

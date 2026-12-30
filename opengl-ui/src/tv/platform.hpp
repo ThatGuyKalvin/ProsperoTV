@@ -27,6 +27,9 @@ void *thread_start(void *(*entry)(void *), void *argument, std::size_t stack_byt
 int thread_join(void *thread);
 int thread_detach(void *thread);
 void sleep_ms(unsigned milliseconds);
+// The calling thread, to compare with same_thread(); no thread-local storage.
+std::uintptr_t current_thread();
+bool same_thread(std::uintptr_t first, std::uintptr_t second);
 // Seconds since 1970, or 0 when the clock is not set.
 std::uint64_t unix_time();
 std::uint64_t monotonic_us();

@@ -937,6 +937,7 @@ bool Model::remove_source(std::int64_t id)
                                  : cache_dir_ + "/prosperotv-xtream-catalog.sqlite3";
     {
         const diag::Section timed("frame: wait for a removed source's files");
+        const jobs::KnownStall known("remove_source files");
         interrupt_files(files);
         cache_gate_.wait_until_free(files);
     }
@@ -1390,7 +1391,11 @@ bool Model::import_usb_playlist(const std::string &file)
 {
     if (!require_parent() || refreshing() || !usb_playlist_path(file))
         return false;
-    const auto available = usb_playlists(usb_root_);
+    const auto available = [this]
+    {
+        const jobs::KnownStall known("usb_playlists import");
+        return usb_playlists(usb_root_);
+    }();
     if (std::find(available.begin(), available.end(), file) == available.end())
     {
         notify(Level::error, tr("The USB playlist is no longer available"));

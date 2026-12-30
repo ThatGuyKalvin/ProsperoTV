@@ -11,6 +11,8 @@ SHELL := /bin/bash
 
 IPTV_AUTOTEST ?= 0
 IPTV_REMOTE_CAPTURE ?= 0
+# 1: the debug console build that aborts when the menu thread waits (ptv::jobs).
+TV_ASSERT_UI_THREAD ?= 0
 # Empty selects the pinned ps5-opengl release (tools/fetch-opengl-sdk.sh).
 PS5_OPENGL_PREFIX ?=
 OPENGL_SDK := .deps/ps5-opengl/current
@@ -19,7 +21,7 @@ EXPAT := .deps/expat/ps5
 TEXT := .deps/text-native
 
 APP_DEFINITIONS := GL_GLEXT_PROTOTYPES=1 IPTV_AUTOTEST_ENABLED=$(IPTV_AUTOTEST) IPTV_PROBE=0
-APP_DEFINITIONS += IPTV_REMOTE_CAPTURE=$(IPTV_REMOTE_CAPTURE)
+APP_DEFINITIONS += IPTV_REMOTE_CAPTURE=$(IPTV_REMOTE_CAPTURE) TV_ASSERT_UI_THREAD=$(TV_ASSERT_UI_THREAD)
 APP_INCLUDE_PATHS := src src/kit include vendor/qrcodegen $(OPENGL_SDK)/include $(FFMPEG)/include $(EXPAT)/include $(TEXT)/include/harfbuzz
 # The OpenGL link group brings the C++ runtime (libc++, libc++abi, libunwind).
 APP_STATIC_ARCHIVES := $(TEXT)/lib/libharfbuzz.a $(EXPAT)/lib/libexpat.a $(FFMPEG)/lib/libavfilter.a $(FFMPEG)/lib/libavformat.a $(FFMPEG)/lib/libavcodec.a $(FFMPEG)/lib/libswresample.a \

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/backup.hpp"
 #include "tv/share_bundle.hpp"
+#include "tv/workers.hpp"
 #include "iptv_user_state.h"
 #include <algorithm>
 #include <unordered_set>
@@ -253,6 +254,7 @@ bool read_archive(const std::string &path, Files &files)
 
 std::vector<std::string> usb_drives(const std::string &mount_root)
 {
+    const jobs::DiskScope disk(jobs::Disk::bulk, "usb_drives");
     std::vector<std::string> result;
 #ifdef __PROSPERO__
     // The console keeps /mnt/usb0 to usb7 as folders whether or not anything

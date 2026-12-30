@@ -7,6 +7,9 @@
 #ifndef TV_ASSERT_UI_THREAD
 #define TV_ASSERT_UI_THREAD 0 // abort when the frame timer is used off its thread
 #endif
+#if TV_ASSERT_UI_THREAD
+#include "tv/platform.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -28,9 +31,6 @@ std::atomic<Sink> g_log{nullptr};
 std::mutex g_destination_mutex;
 std::string g_destination = "debug-trace.txt";
 std::atomic<FrameTimer *> g_frame{nullptr};
-#if TV_ASSERT_UI_THREAD
-thread_local const char t_thread = 0;
-#endif
 
 unsigned ms(std::uint64_t us)
 {
@@ -85,9 +85,9 @@ void event(const char *format, ...)
         sink(line);
 }
 
-void set_log(Sink sink)
+Sink set_log(Sink sink)
 {
-    g_log.store(sink, std::memory_order_release);
+    return g_log.exchange(sink, std::memory_order_acq_rel);
 }
 void log(const char *format, ...)
 {
@@ -132,15 +132,19 @@ FrameTimer::~FrameTimer()
 void FrameTimer::check_thread()
 {
 #if TV_ASSERT_UI_THREAD
-    if (owner_ == nullptr)
-        owner_ = &t_thread;
-    else if (owner_ != &t_thread)
+    if (!owned_)
+    {
+        owner_ = platform::current_thread();
+        owned_ = true;
+    }
+    else if (!platform::same_thread(owner_, platform::current_thread()))
     {
         std::fprintf(stderr, "FrameTimer used off the thread that times its frames\n");
         std::abort();
     }
 #else
     (void)owner_;
+    (void)owned_;
 #endif
 }
 

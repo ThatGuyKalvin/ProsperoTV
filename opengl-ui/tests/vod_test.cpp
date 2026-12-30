@@ -6,8 +6,10 @@
 #include "tv/playback_osd.hpp"
 #include "iptv_input.h"
 #include "host_platform.hpp"
+#include "ui_thread_check.hpp"
 #include "iptv_store.h"
 #include <gtest/gtest.h>
+#include <type_traits>
 #include <sqlite3.h>
 #include <chrono>
 #include <algorithm>
@@ -20,7 +22,7 @@
 
 namespace
 {
-class VodTest : public ::testing::Test
+class VodTest : public UiThreadChecked
 {
   protected:
     static constexpr std::int64_t kServer = 5;
@@ -2551,6 +2553,8 @@ TEST_F(VodTest, EmptyListsAreValidAndCancellationStopsTheWorker)
     EXPECT_FALSE(model.vod().busy());
     model.close();
 }
+// The suite fails a test whose UI thread waits (ui_thread_check.hpp).
+static_assert(std::is_base_of_v<UiThreadChecked, VodTest>);
 } // namespace
 
 TEST_F(VodTest, ProviderMetadataSurvivesCacheAndSeriesInfoInheritsIntoEpisodes)

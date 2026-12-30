@@ -12,6 +12,102 @@
 #include <string>
 #include <vector>
 
+namespace ptv::jobs
+{
+// What the UI thread must not wait for. Each wait and bulk read says what it is first.
+enum class Block : std::uint8_t
+{
+    join,
+    sleep,
+    wait_turn,
+    wait_free,
+    disk_bulk,
+};
+// off: nothing is checked (console release). log: a "[stall]" line. record: kept for
+// take_violations() (test fixtures). abort: the line, then abort() (TV_ASSERT_UI_THREAD, host
+// tools).
+enum class Mode : std::uint8_t
+{
+    off,
+    log,
+    record,
+    abort,
+};
+// small: one statement, or a few rows. bulk: a whole list or file.
+enum class Disk : std::uint8_t
+{
+    small,
+    bulk,
+};
+void set_mode(Mode mode);
+Mode mode();
+// The calling thread is the UI thread from now on.
+void mark_ui_thread();
+bool on_ui_thread();
+// Called before every wait. Nothing off the UI thread, or inside AllowBlocking or KnownStall.
+void blocking(Block what, const char *site);
+// Runs before abort(), to write out the logs.
+void set_before_abort(void (*flush)());
+const char *name(Block what);
+
+// Teardown only: what waits here belongs to the end of Model's lifetime.
+class AllowBlocking
+{
+  public:
+    explicit AllowBlocking(const char *why);
+    ~AllowBlocking();
+    AllowBlocking(const AllowBlocking &) = delete;
+    AllowBlocking &operator=(const AllowBlocking &) = delete;
+
+  private:
+    bool counted_;
+};
+// A wait on the UI thread that is known and not fixed yet: a "[stall] known" line, never a
+// failure. The site names it, so a test can tell which are left.
+class KnownStall
+{
+  public:
+    explicit KnownStall(const char *site);
+    ~KnownStall();
+    KnownStall(const KnownStall &) = delete;
+    KnownStall &operator=(const KnownStall &) = delete;
+
+  private:
+    bool counted_;
+};
+// Disk work, timed in every build: over 8 ms writes "[slow] disk". Bulk work on the UI thread
+// outside KnownStall is a violation.
+class DiskScope
+{
+  public:
+    DiskScope(Disk kind, const char *site);
+    ~DiskScope();
+    DiskScope(const DiskScope &) = delete;
+    DiskScope &operator=(const DiskScope &) = delete;
+
+  private:
+    const char *site_;
+    std::int64_t started_us_; // steady_clock, not the clock tests set
+};
+
+struct Violation
+{
+    Block what;
+    std::string site;
+    std::string callers; // host, Mode::record: the frames that called the wait, one a line
+};
+std::vector<Violation> take_violations();
+// Every KnownStall site met on the UI thread so far, once each, in order.
+std::vector<std::string> known_stalls_seen();
+
+// A point a worker passes, for tests to hold it at. No hook (the console): one relaxed load.
+using CheckpointHook = void (*)(const char *job, const char *point, std::uint64_t id,
+                                const std::atomic<bool> *cancelled);
+void set_checkpoint_hook(CheckpointHook hook);
+void checkpoint(const char *job, const char *point, std::uint64_t id = 0,
+                const std::atomic<bool> *cancelled = nullptr);
+} // namespace ptv::jobs
+
 namespace ptv
 {
 // One owner per cache file, readers included, first come first served.

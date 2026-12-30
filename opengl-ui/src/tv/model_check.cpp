@@ -33,9 +33,14 @@ std::string Model::source_check_status() const
 }
 void Model::cancel_source_check(const char *reason)
 {
+    const jobs::KnownStall known("cancel_source_check");
     const bool was_active = check_active_;
     source_check_.stop();
-    const bool saved = check_store_.flush();
+    const bool saved = [this]
+    {
+        const jobs::DiskScope disk(jobs::Disk::small, "CheckStore::flush");
+        return check_store_.flush();
+    }();
     check_store_.close();
     check_active_ = false;
     check_channel_.clear();
@@ -70,7 +75,13 @@ void Model::toggle_source_check()
     }
     stop_probe();
     check_source_ = source_check_identity();
-    if (!check_store_.open(cache_path(active_source_) + ".checks.sqlite3", check_source_))
+    const bool opened = [this]
+    {
+        const jobs::KnownStall known("CheckStore::open");
+        const jobs::DiskScope disk(jobs::Disk::bulk, "CheckStore::open");
+        return check_store_.open(cache_path(active_source_) + ".checks.sqlite3", check_source_);
+    }();
+    if (!opened)
     {
         announce(Level::error, tr("Check results could not be saved"), "", 4);
         return;
@@ -89,9 +100,12 @@ void Model::toggle_source_check()
 }
 void Model::load_source_checks()
 {
-    if (catalog_loaded_)
-        CheckStore::apply(cache_path(active_source_) + ".checks.sqlite3", catalog_,
-                          source_check_identity());
+    if (!catalog_loaded_)
+        return;
+    const jobs::KnownStall known("CheckStore::apply");
+    const jobs::DiskScope disk(jobs::Disk::bulk, "CheckStore::apply");
+    CheckStore::apply(cache_path(active_source_) + ".checks.sqlite3", catalog_,
+                      source_check_identity());
 }
 void Model::poll_source_check()
 {
@@ -103,7 +117,12 @@ void Model::poll_source_check()
         cancel_source_check();
         return;
     }
-    if (!check_store_.flush(platform::unix_time()))
+    const bool flushed = [this]
+    {
+        const jobs::DiskScope disk(jobs::Disk::small, "CheckStore::flush");
+        return check_store_.flush(platform::unix_time());
+    }();
+    if (!flushed)
     {
         cancel_source_check("Check results could not be saved");
         return;
@@ -129,8 +148,12 @@ void Model::poll_source_check()
         else
             ++check_skipped_;
         const auto now = platform::unix_time();
-        if (current && result.outcome != ProbeOutcome::cancelled &&
-            !check_store_.save(check_channel_, check_fingerprint_, result, now))
+        const auto save = [&]
+        {
+            const jobs::DiskScope disk(jobs::Disk::small, "CheckStore::save");
+            return check_store_.save(check_channel_, check_fingerprint_, result, now);
+        };
+        if (current && result.outcome != ProbeOutcome::cancelled && !save())
         {
             cancel_source_check("Check results could not be saved");
             return;

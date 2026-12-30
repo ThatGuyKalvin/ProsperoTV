@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/preview.hpp"
 #include "tv/platform.hpp"
+#include "tv/workers.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -128,7 +129,10 @@ void LivePreview::update(std::optional<PlayRequest> request, float dt)
     }
     if (thread_ && done_.load())
     {
-        platform::thread_join(thread_);
+        {
+            const jobs::KnownStall known("LivePreview join");
+            platform::thread_join(thread_);
+        }
         thread_ = nullptr;
         ready_.store(false);
     }
@@ -154,7 +158,10 @@ void LivePreview::clear()
 {
     request_stop();
     if (thread_)
+    {
+        const jobs::KnownStall known("LivePreview::clear");
         platform::thread_join(thread_);
+    }
     thread_ = nullptr;
     ready_.store(false);
     wanted_.reset();

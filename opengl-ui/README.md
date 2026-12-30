@@ -39,7 +39,16 @@ ps5/assemble.sh                    # make the console build tree beside the repo
 make -C ../../prosperotv-ui-build  # dist/PPSA99003 (folder and zip)
 TV_TEST_TITLE=PPSA88021 ps5/assemble.sh   # the same as a disposable title beside the released app
 TV_DEBUG_TRACE=1 ps5/assemble.sh          # the app with its diagnostic log always on
+TV_TEST_TITLE=PPSA88021 ps5/assemble.sh && make -C ../../prosperotv-ui-build TV_ASSERT_UI_THREAD=1
 ```
+
+`TV_ASSERT_UI_THREAD=1` (the last line: a test title) builds the app so that the menu thread
+must never wait: a thread join, a sleep, a wait for a cache file or a bulk disk read there,
+outside the sites marked as known stalls (`ptv::jobs` in `src/tv/workers.hpp`), writes
+`[stall] ABORT what=… site=…` to the logs and ends the app. Its About page says "UI-thread
+checks". A `TV_DEBUG_TRACE=1` build only logs such waits; a release build checks nothing.
+The PC preview and the snapshot walk abort the same way; in the PC tests such a wait fails the
+test (`tests/ui_thread_check.hpp`).
 
 ## The diagnostic log
 

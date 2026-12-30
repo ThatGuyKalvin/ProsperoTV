@@ -34,7 +34,8 @@ void event(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 // Kept whatever the switch says (the console's app log), and in the diagnostic log too. For the
 // few lines that explain a stall: never an address, a title or an account.
-void set_log(Sink sink);
+// Returns the sink it replaces.
+Sink set_log(Sink sink);
 void log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 // One such line when what it covers took 250 ms or more.
@@ -125,7 +126,8 @@ class FrameTimer
     unsigned hidden_ = 0;
     std::uint64_t hidden_worst_us_ = 0;
     std::uint64_t hidden_last_ = 0;
-    const void *owner_ = nullptr;
+    std::uintptr_t owner_ = 0; // the thread that called first (TV_ASSERT_UI_THREAD)
+    bool owned_ = false;
 };
 
 // Adds the time it lives to a phase of the frame being timed, if one is (Model::poll inside

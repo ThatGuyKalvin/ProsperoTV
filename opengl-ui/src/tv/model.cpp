@@ -165,6 +165,7 @@ Model::Model(std::string data_dir, std::string cache_dir)
 
 Model::~Model()
 {
+    const jobs::AllowBlocking teardown("~Model");
     release_workers();
     wait_for_workers();
 }
@@ -343,8 +344,12 @@ bool Model::open()
     {
         // The catalog is still in memory: only what the last channel changed
         // is read again.
-        (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"),
-                                        catalog_.source_id, &catalog_);
+        {
+            const jobs::KnownStall known("Model::open reads");
+            const jobs::DiskScope disk(jobs::Disk::bulk, "LoadPlaybackResults");
+            (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"),
+                                            catalog_.source_id, &catalog_);
+        }
         load_source_checks();
         mark_visibility();
         mark_lists();
@@ -385,6 +390,7 @@ bool Model::open()
 
 void Model::close()
 {
+    const jobs::KnownStall known("Model::close");
     cancel_source_check();
     (void)viewing_tick(false);
     clear_pin();
@@ -432,6 +438,7 @@ void Model::close()
 
 bool Model::close_for_storage()
 {
+    const jobs::KnownStall known("Model::close_for_storage");
     recorder_.cancel();
     recorder_.join();
     if (recording_job_ != 0)
@@ -691,6 +698,7 @@ void Model::poll_refetch()
 void Model::load_cache()
 {
     const diag::Section timed("frame: saved channel list read");
+    const jobs::KnownStall known("load_cache");
     stop_guide();
     guide_ = {};
     guide_load_due_ = false;
@@ -698,8 +706,11 @@ void Model::load_cache()
     const std::uint64_t wanted = source_id(active_source_);
     iptv::Catalog cached;
     iptv::StoreReport report;
-    const iptv::StoreStatus status =
-        iptv::LoadCatalog(cache_path(active_source_), &cached, {}, &report);
+    const iptv::StoreStatus status = [&]
+    {
+        const jobs::DiskScope disk(jobs::Disk::bulk, "LoadCatalog");
+        return iptv::LoadCatalog(cache_path(active_source_), &cached, {}, &report);
+    }();
     catalog_loaded_ = status == iptv::StoreStatus::ok && report.catalog_version >= 5 &&
                       cached.source_id == wanted && !cached.empty() &&
                       active_source_ != iptv::SourceKind::BuiltIn;
@@ -708,8 +719,11 @@ void Model::load_cache()
     catalog_ = catalog_loaded_ ? std::move(cached) : iptv::Catalog{};
     saved_unix_ = catalog_loaded_ ? report.saved_unix : 0;
     if (catalog_loaded_)
+    {
+        const jobs::DiskScope disk(jobs::Disk::bulk, "LoadPlaybackResults");
         (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"), wanted,
                                         &catalog_);
+    }
     load_source_checks();
     const bool own = active_source_ != iptv::SourceKind::BuiltIn;
     health_[static_cast<unsigned>(active_source_)] = catalog_loaded_ ? SourceHealth::cached
@@ -737,9 +751,12 @@ void Model::adopt_catalog(bool inspect)
     search_movies_.playlist_updated();
     search_shows_.playlist_updated();
     refresh_counts(inspect);
-    if (!catalog_.empty())
-        (void)library_.observe_channels(selected_source_id_, catalog_, platform::unix_time());
-    channel_history_ = library_.channel_history(selected_source_id_, catalog_);
+    {
+        const jobs::KnownStall known("observe_channels");
+        if (!catalog_.empty())
+            (void)library_.observe_channels(selected_source_id_, catalog_, platform::unix_time());
+        channel_history_ = library_.channel_history(selected_source_id_, catalog_);
+    }
     hidden_categories_ = library_.hidden_categories(source_id(active_source_));
     category_rules_ = library_.category_rules(source_id(active_source_));
     folder_channels_ = library_.folder_channels(folder_);
@@ -1288,7 +1305,10 @@ void Model::report_watch(std::string_view channel_id)
         return;
     if (library_.record_watch(selected_source_id_, channel_id))
     {
-        channel_history_ = library_.channel_history(selected_source_id_, catalog_);
+        {
+            const jobs::KnownStall known("channel_history");
+            channel_history_ = library_.channel_history(selected_source_id_, catalog_);
+        }
         recount_groups();
         rebuild_visible();
     }
@@ -1726,6 +1746,7 @@ void Model::flush_host_health(bool now)
     next_health_flush_us_ = clock + 1000000u;
     if (!library_.ready() || !routes_.has_dirty())
         return;
+    const jobs::DiskScope disk(jobs::Disk::small, "flush_host_health");
     for (const auto &[row, host] : routes_.take_dirty())
         (void)library_.save_host_health(row, host);
 }
@@ -1800,7 +1821,10 @@ bool Model::reap_probe()
 }
 void Model::finish_probe(std::unique_ptr<ProbeJob> job)
 {
-    platform::thread_join(job->thread);
+    {
+        const jobs::KnownStall known("finish_probe join");
+        platform::thread_join(job->thread);
+    }
     routes_.probe_finished(job->probe, job->result, platform::unix_time(), std::move(job->error));
 }
 
@@ -2089,7 +2113,11 @@ bool Model::join_refresh()
 {
     if (refresh_thread_ == nullptr)
         return true;
-    const int joined = platform::thread_join(refresh_thread_);
+    const int joined = [this]
+    {
+        const jobs::KnownStall known("join_refresh");
+        return platform::thread_join(refresh_thread_);
+    }();
     if (joined != 0)
     {
         if (!refresh_done_.load(std::memory_order_acquire))
@@ -2108,6 +2136,7 @@ void Model::save_account_receipt() const
 {
     const std::string target = path("prosperotv-xtream-receipt.txt");
     const std::string temporary = target + ".tmp";
+    const jobs::DiskScope disk(jobs::Disk::small, "save_account_receipt");
     std::FILE *file = std::fopen(temporary.c_str(), "wb");
     if (file == nullptr)
         return;
@@ -2191,8 +2220,12 @@ void Model::consume_refresh()
         catalog_failed_ = false;
         catalog_error_.clear();
         saved_unix_ = pending_saved_ ? platform::unix_time() : 0;
-        (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"),
-                                        catalog_.source_id, &catalog_);
+        {
+            const jobs::KnownStall known("consume_refresh reads");
+            const jobs::DiskScope disk(jobs::Disk::bulk, "LoadPlaybackResults");
+            (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"),
+                                            catalog_.source_id, &catalog_);
+        }
         load_source_checks();
         adopt_catalog(false);
         next_guide_check_ = 0;

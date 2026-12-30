@@ -166,7 +166,12 @@ void Model::count_saved(VodKind kind)
     }
     iptv::StoreReport report;
     std::uint64_t source = 0;
-    const auto status = iptv::InspectCatalog(file, &report, &source);
+    const auto status = [&]
+    {
+        const jobs::KnownStall known("count_saved");
+        const jobs::DiskScope disk(jobs::Disk::bulk, "count_saved");
+        return iptv::InspectCatalog(file, &report, &source);
+    }();
     cache_gate_.release(file);
     count = status == iptv::StoreStatus::ok && report.catalog_version >= 5 &&
                     source == source_id(active_source_)
@@ -273,7 +278,10 @@ bool Model::reap_discovery()
         return true;
     if (!discovery_job_->done.load(std::memory_order_acquire))
         return false;
-    platform::thread_join(discovery_job_->thread);
+    {
+        const jobs::KnownStall known("reap_discovery join");
+        platform::thread_join(discovery_job_->thread);
+    }
     const auto job = std::move(discovery_job_);
     if (!job->stop.load() && job->query == query_)
     {
