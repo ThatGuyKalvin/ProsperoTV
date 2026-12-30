@@ -856,6 +856,20 @@ int AdapterOpen(void *context, const iptv_stream_format_t *format)
     return result;
 }
 
+// A film opened again while paused starts paused, before its first picture: the controls are read
+// only now and then, and the decoder would otherwise play on until they are.
+int OpenAdapter(void *context, const iptv_stream_format_t *format)
+{
+    const int result = AdapterOpen(context, format);
+    if (result == 0)
+    {
+        std::lock_guard lock(gMediaMutex);
+        if (gMediaPauseRequest > 0)
+            iptv_native_backend_set_paused(&static_cast<NativeAdapter *>(context)->backend, 1);
+    }
+    return result;
+}
+
 int AdapterVideo(void *context, const std::uint8_t *data, std::size_t bytes, std::uint64_t pts_us)
 {
     auto *adapter = static_cast<NativeAdapter *>(context);
@@ -976,7 +990,7 @@ class StreamRunner
         iptv_stream_init(&session_);
         iptv_stream_backend_t backend{};
         backend.context = &adapter_;
-        backend.open = AdapterOpen;
+        backend.open = OpenAdapter;
         backend.submit_video = AdapterVideo;
         backend.submit_audio = AdapterAudio;
         backend.disable_audio = AdapterDisableAudio;
@@ -1352,7 +1366,7 @@ class StreamRunner
             format.visible_height = video.pixel_height;
             format.video_bit_depth = 8u;
             format.video_chroma_format = IPTV_STREAM_CHROMA_420;
-            const int opened = AdapterOpen(&adapter_, &format);
+            const int opened = OpenAdapter(&adapter_, &format);
             if (opened != 0)
                 return FailWebm(IPTV_STREAM_NATIVE_UNAVAILABLE, "native VP9 backend open failed");
             session_.telemetry.format = format;
