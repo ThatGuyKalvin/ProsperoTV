@@ -8,6 +8,7 @@
 #include "tv/diag.hpp"
 #include "tv/draw.hpp"
 #include "tv/workers.hpp"
+#include "tv/status_text.hpp"
 #include "iptv_ime.h"
 #include "ui/components/overlay.hpp"
 #include "qrcodegen.h"
@@ -1043,13 +1044,14 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
         const diag::FramePart timed(diag::FramePhase::poll);
         model.poll();
     }
-    for (Notice &notice : model.take_notices())
+    for (const Notice &notice : model.take_notices())
     {
+        auto text = notice_text(notice);
         diag::event("notice level=%d \"%s\" | %s", static_cast<int>(notice.level),
-                    notice.title.c_str(), notice.body.c_str());
+                    text.title.c_str(), text.body.c_str());
         // A notice with a time of its own is an announcement.
         ui::ToastStack &stack = notice.seconds > 0.0f ? announcements_ : shared_.toasts;
-        stack.push(toast_kind(notice.level), std::move(notice.title), std::move(notice.body),
+        stack.push(toast_kind(notice.level), std::move(text.title), std::move(text.body),
                    notice.seconds);
     }
 

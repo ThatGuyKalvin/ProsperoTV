@@ -130,7 +130,8 @@ the kit's and the system's headers, are ignored. The check fails on:
 - a cycle between modules that is not listed as `cycle-allowed` with exactly
   its members;
 - a forbidden symbol, such as `tr(` or `iptv_ime_` in `store`, `net` or
-  `domain`; an allowance for one names the symbol as its target;
+  `domain`, or `tr(` in `vod`; a `forbid` line names layers or modules, and
+  an allowance for one names the symbol as its target;
 - a module with no layer.
 
 `layers.txt` itself is refused when a layer is unknown, a module, cycle or

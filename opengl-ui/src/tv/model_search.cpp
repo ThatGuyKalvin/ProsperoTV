@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/model.hpp"
 #include "tv/diag.hpp"
-#include "tv/i18n.hpp"
 #include "tv/category_path.hpp"
 #include "tv/local_tv.hpp"
 #include "tv/platform.hpp"
@@ -211,44 +210,26 @@ bool Model::search_vod_allowed(const iptv::ChannelView &item) const
             return false;
     return true;
 }
-std::string Model::search_status() const
-{
-    const auto state = [this](const VodLibrary &library)
-    {
-        return refresh_running() && !searching_ ? std::string(tr("Waiting for the channel list"))
-               : library.available()            ? library.status()
-                                                : std::string(tr("Unavailable for this source"));
-    };
-    const auto saved = discovering()        ? std::string(tr("Searching saved sources…"))
-                       : discovery_missing_ ? std::to_string(discovery_missing_) + " " +
-                                                  tr("saved lists unavailable; refresh in Sources.")
-                                            : std::string(tr("Saved sources searched offline"));
-    return saved + " / " + std::string(tr("Movies")) + ": " + state(search_movies_) + " / " +
-           tr("TV shows") + ": " + state(search_shows_) + " / " + tr("Guide") + ": " +
-           (guide_refreshing() ? tr("Loading")
-            : guide_.count()   ? tr("Saved programmes")
-                               : tr("No guide available"));
-}
-std::string Model::search_empty_text() const
+ModelStatus Model::search_empty() const
 {
     if (query_.empty())
-        return tr("Enter a title or channel name to search everything.");
+        return ModelStatus::search_prompt;
     if (refreshing())
-        return tr("No matches yet. The channel list is still loading.");
+        return ModelStatus::search_wait_channels;
     const auto pending = [](const VodLibrary &library)
     { return library.busy() || library.requested(); };
     const bool movies = pending(search_movies_), shows = pending(search_shows_);
     if (movies && shows)
-        return tr("No matches yet. Films and TV shows are still loading.");
+        return ModelStatus::search_wait_both;
     if (movies)
-        return tr("No matches yet. Films are still loading.");
+        return ModelStatus::search_wait_films;
     if (shows)
-        return tr("No matches yet. TV shows are still loading.");
+        return ModelStatus::search_wait_shows;
     if (search_loading())
-        return tr("No matches yet. The other saved sources are still being searched.");
+        return ModelStatus::search_wait_sources;
     if (guide_refreshing() || guide_load_due_)
-        return tr("No matches yet. The programme guide is still loading.");
-    return tr("No matches in the available lists.");
+        return ModelStatus::search_wait_guide;
+    return ModelStatus::search_no_matches;
 }
 
 namespace

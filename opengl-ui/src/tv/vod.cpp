@@ -1,7 +1,6 @@
 // ProsperoTV - Xtream on-demand catalogues and per-series episode lists.
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "tv/i18n.hpp"
 #include "tv/vod.hpp"
 #include "tv/diag.hpp"
 #include "tv/platform.hpp"
@@ -539,7 +538,7 @@ bool load_vod(const iptv::XtreamCredentials &account, VodKind kind, std::string_
         catalog->Clear();
         if (metadata)
             metadata->clear();
-        *error = tr("The provider's on-demand list could not be downloaded.");
+        *error = "The provider's on-demand list could not be downloaded.";
     }
     else if (truncated)
         *truncated = parser.full;
@@ -623,7 +622,7 @@ struct VodJob final : jobs::Job
     VodSummary summary;
     std::uint64_t saved = 0;
     unsigned saved_titles = 0, catalog_ms = 0, details_ms = 0;
-    std::string error;
+    VodStatus error = VodStatus::none;
 
     bool reads() const
     {
@@ -805,8 +804,9 @@ bool VodLibrary::downloading() const
 {
     return job_ != nullptr;
 }
-std::string VodLibrary::status() const
+StatusLine<VodStatus> VodLibrary::status_line() const
 {
+    using Line = StatusLine<VodStatus>;
     const bool films = kind_ == VodKind::movies, episodes = kind_ == VodKind::episodes;
     // The download let go of before is still writing this very list.
     const VodJob *writer = nullptr;
@@ -814,39 +814,33 @@ std::string VodLibrary::status() const
         if (job->what == VodJob::What::download && job->key == key_ && job->cache == cache_ &&
             job->phase.load() == VodJob::Phase::saving)
             writer = job.get();
-    const auto saving = [&](const VodJob &job) -> std::string
+    const auto saving = [&](const VodJob &job) -> Line
     {
-        char line[160];
-        std::snprintf(line, sizeof(line),
-                      films ? tr("Saving %s films…") : tr("Saving %s TV shows…"),
-                      group_digits(job.titles.load(std::memory_order_relaxed)).c_str());
-        return episodes ? tr("Saving the list…") : line;
+        if (episodes)
+            return {VodStatus::saving_list};
+        return {films ? VodStatus::saving_films : VodStatus::saving_shows,
+                Level::ready,
+                {group_digits(job.titles.load(std::memory_order_relaxed))}};
     };
-    const auto waiting = [&]() -> std::string
+    const auto waiting = [&]() -> Line
     {
         if (writer)
             return saving(*writer);
         const auto wait = retired_wait() != VodWait::download ? retired_wait() : wait_;
-        return wait == VodWait::stopping   ? tr("Waiting for the previous download to stop")
-               : wait == VodWait::saving   ? tr("Waiting for the list to be saved")
-               : wait == VodWait::channels ? tr("Waiting for the channel list")
-               : wait == VodWait::guide    ? tr("Waiting for the programme guide")
-                                           : tr("Waiting for another list");
+        return {wait == VodWait::stopping   ? VodStatus::wait_stopping
+                : wait == VodWait::saving   ? VodStatus::wait_saving
+                : wait == VodWait::channels ? VodStatus::wait_channels
+                : wait == VodWait::guide    ? VodStatus::wait_guide
+                                            : VodStatus::wait_other};
     };
-    const auto reading = [&]() -> std::string
+    const auto reading = [&]() -> Line
     {
-        return films      ? tr("Reading the saved films…")
-               : episodes ? tr("Loading the saved list…")
-                          : tr("Reading the saved TV shows…");
-    };
-    const auto counted = [](const char *text, unsigned count)
-    {
-        char line[160];
-        std::snprintf(line, sizeof(line), text, group_digits(count).c_str());
-        return std::string(line);
+        return {films      ? VodStatus::reading_films
+                : episodes ? VodStatus::reading_list
+                           : VodStatus::reading_shows};
     };
     if (detail_ && detail_->on_network())
-        return tr("Loading title details...");
+        return {VodStatus::loading_details};
     if (job_)
     {
         const unsigned titles = job_->titles.load(std::memory_order_relaxed);
@@ -854,24 +848,24 @@ std::string VodLibrary::status() const
         {
         case VodJob::Phase::downloading:
             if (episodes)
-                return tr("Downloading the episodes…");
+                return {VodStatus::downloading_episodes};
             if (!titles)
-                return films ? tr("Downloading films…") : tr("Downloading TV shows…");
-            return counted(films ? tr("Downloading films: %s so far")
-                                 : tr("Downloading TV shows: %s so far"),
-                           titles);
+                return {films ? VodStatus::downloading_films : VodStatus::downloading_shows};
+            return {films ? VodStatus::downloading_films_count : VodStatus::downloading_shows_count,
+                    Level::ready,
+                    {group_digits(titles)}};
         case VodJob::Phase::saving:
             return saving(*job_);
         default:
-            return tr("Waiting for another list");
+            return {VodStatus::wait_other};
         }
     }
     if (read_ && gate_ && gate_->writing(read_->path))
-        return writer ? saving(*writer) : tr("Waiting for the list to be saved");
+        return writer ? saving(*writer) : Line{VodStatus::wait_saving};
     if (loading())
         return writer ? saving(*writer) : reading();
     if (!wanted_id_.empty())
-        return tr("Loading title details...");
+        return {VodStatus::loading_details};
     return requested_ ? waiting() : status_;
 }
 std::vector<SavedVodList> VodLibrary::take_saved()
@@ -977,10 +971,7 @@ void VodLibrary::configure(iptv::XtreamCredentials account, std::string cache,
     stale_ = false;
     catalog_saved_ = 0;
     loaded_ = false;
-    status_ =
-        available()
-            ? tr("Choose Movies or TV shows.")
-            : tr("Choose a playlist or Xtream account in Sources to browse on-demand titles.");
+    status_ = {available() ? VodStatus::choose_kind : VodStatus::choose_source};
     ++revision_;
 }
 void VodLibrary::configure_like(const VodLibrary &source, bool reload)
@@ -1027,7 +1018,7 @@ void VodLibrary::configure_playlist(const iptv::Catalog *playlist)
     key_.clear();
     drop_list();
     loaded_ = false;
-    status_ = tr("Choose Movies or TV shows.");
+    status_ = {VodStatus::choose_kind};
     ++revision_;
 }
 void VodLibrary::playlist_updated()
@@ -1180,8 +1171,7 @@ void VodLibrary::select(VodKind kind, std::string series, bool force)
         }
         loaded_ = true;
         note_scripts();
-        status_ = catalog_.empty() ? tr("The playlist has no titles in this list.")
-                                   : tr("On-demand titles from the playlist");
+        status_ = {catalog_.empty() ? VodStatus::playlist_empty : VodStatus::playlist_titles};
         ++revision_;
         return;
     }
@@ -1265,7 +1255,7 @@ void VodLibrary::settle_status(bool force)
         saved_ < catalog_saved_ || (interrupted_ && interrupted_->contains(file())))
         requested_ = true;
     const bool empty = light_ ? summary_.titles == 0 : catalog_.empty();
-    status_ = empty ? tr("The provider has no titles in this list.") : tr("Saved on-demand list");
+    status_ = {empty ? VodStatus::provider_empty : VodStatus::saved_list};
 }
 void VodLibrary::select_counts(VodKind kind, bool force)
 {
@@ -1365,7 +1355,7 @@ bool VodLibrary::drop_unstarted(std::shared_ptr<VodJob> &slot)
     if (!slot || !slot->ended() || slot->ran())
         return false;
     if (slot->prepared)
-        status_ = tr("The on-demand download could not start.");
+        status_ = {VodStatus::not_started};
     ++revision_;
     put_away(std::move(slot));
     return true;
@@ -1631,7 +1621,7 @@ void VodLibrary::stop()
         return;
     if (!loaded_ && !playlist_)
         key_.clear(); // chosen again, the saved list is read before anything is downloaded
-    status_ = loaded_ ? tr("Showing the saved titles.") : "";
+    status_ = {loaded_ ? VodStatus::showing_saved : VodStatus::none};
     ++revision_;
 }
 void VodLibrary::interrupt(const std::string &prefix)
@@ -1759,7 +1749,7 @@ void VodLibrary::finish_read(VodJob &job)
     {
         download_failed_ = false;
         if (loaded_)
-            status_ += " " + std::string(tr("Showing the saved titles."));
+            status_.then.push_back(VodStatus::showing_saved);
         return;
     }
     settle_status(force_after_load_);
@@ -1772,9 +1762,10 @@ void VodLibrary::finish_details(VodJob &job)
     if (job.what == VodJob::What::flush)
         return;
     apply_details(job);
-    status_ = !job.ok                        ? job.error + " " + tr("Showing the saved titles.")
-              : job.saved_ok || job.deferred ? tr("On-demand list up to date")
-                                             : tr("List loaded, but it could not be saved.");
+    status_ = !job.ok
+                  ? StatusLine<VodStatus>{job.error, Level::ready, {}, {VodStatus::showing_saved}}
+              : job.saved_ok || job.deferred ? StatusLine<VodStatus>{VodStatus::up_to_date}
+                                             : StatusLine<VodStatus>{VodStatus::not_saved};
 }
 void VodLibrary::finish_download(VodJob &job)
 {
@@ -1783,7 +1774,9 @@ void VodLibrary::finish_download(VodJob &job)
     if (!job.ok)
     {
         download_failed_ = loading(); // the saved list is still on its way
-        status_ = job.error + (loaded_ ? " " + std::string(tr("Showing the saved titles.")) : "");
+        status_ = {job.error};
+        if (loaded_)
+            status_.then.push_back(VodStatus::showing_saved);
     }
     else
     {
@@ -1793,19 +1786,16 @@ void VodLibrary::finish_download(VodJob &job)
         adopt(job);
         if (truncated_ && !light_ && !catalog_.empty())
         {
-            char text[160];
-            std::snprintf(text, sizeof(text), tr("The first %u titles of a longer list"),
-                          static_cast<unsigned>(catalog_.size()));
-            status_ = text;
+            status_ = {VodStatus::first_titles, Level::ready, {std::to_string(catalog_.size())}};
         }
         else
-            status_ = summary_.titles == 0 ? tr("The provider has no titles in this list.")
-                      : job.saved_ok       ? tr("On-demand list up to date")
-                                           : tr("List loaded, but it could not be saved.");
+            status_ = {summary_.titles == 0 ? VodStatus::provider_empty
+                       : job.saved_ok       ? VodStatus::up_to_date
+                                            : VodStatus::not_saved};
     }
     dispose(std::make_shared<const VodMetadata>(std::move(job.metadata)));
-    diag::event("on-demand download finished: %s; %u titles; heap %zu MB", status_.c_str(),
-                summary_.titles, platform::heap_live_bytes() >> 20);
+    diag::event("on-demand download finished: status %d; %u titles; heap %zu MB",
+                static_cast<int>(status_.code), summary_.titles, platform::heap_live_bytes() >> 20);
 }
 // The saved list and its details; false when missing, too old, or another source's.
 static bool read_vod_cache(const std::string &path, std::uint64_t source_id, iptv::Catalog *catalog,
@@ -1866,8 +1856,12 @@ void VodJob::read()
 }
 void VodJob::download(const iptv::http::RequestControl &control, iptv::http::RequestHeaders headers)
 {
-    ok = load_vod(account, kind, series, &catalog, &control, &error, &metadata, &headers,
+    std::string reason; // load_vod's English; the line shown is a code
+    ok = load_vod(account, kind, series, &catalog, &control, &reason, &metadata, &headers,
                   &truncated, 0, source_id, routes, source_row, &titles);
+    if (!ok) // as load_vod tells them apart
+        error = iptv::ValidateXtreamCredentials(account) ? VodStatus::list_failed
+                                                         : VodStatus::no_account;
 }
 void VodJob::save_list(std::uint64_t turn)
 {
@@ -1951,14 +1945,14 @@ void VodJob::fetch_details(const iptv::http::RequestControl &control,
     }
     if (!ok)
     {
-        error = tr("Title details could not be downloaded.");
+        error = VodStatus::details_failed;
         return;
     }
     detail.complete = true;
     if (other_bytes + detail_id.size() + detail_bytes(detail) > kMaxDetailBytes)
     {
         ok = false;
-        error = tr("The provider metadata cache is full.");
+        error = VodStatus::details_full;
         return;
     }
     note_details(detail);
@@ -2028,7 +2022,7 @@ void VodJob::run()
             platform::network_shutdown();
         }
         else
-            error = "The on-demand connection could not start.";
+            error = VodStatus::no_connection;
         // In the queue for the file first: details fetched from now on wait for this list.
         std::uint64_t turn = 0;
         if (ok && what == What::download && gate)

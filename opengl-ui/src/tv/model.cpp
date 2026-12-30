@@ -299,12 +299,25 @@ void Model::notify(Level level, std::string title, std::string body)
     // The interface shows a few at a time; a burst keeps its newest.
     if (notices_.size() >= 8)
         notices_.erase(notices_.begin());
-    notices_.push_back({level, std::move(title), std::move(body), 0.0f});
+    notices_.push_back({level, NoticeCode::text, {}, std::move(title), std::move(body), 0.0f});
+}
+
+void Model::notify(Level level, NoticeCode code, std::vector<std::string> args)
+{
+    notify(level, std::string{});
+    notices_.back().code = code;
+    notices_.back().args = std::move(args);
 }
 
 void Model::announce(Level level, std::string title, std::string body, float seconds)
 {
     notify(level, std::move(title), std::move(body));
+    notices_.back().seconds = seconds;
+}
+
+void Model::announce(Level level, NoticeCode code, std::vector<std::string> args, float seconds)
+{
+    notify(level, code, std::move(args));
     notices_.back().seconds = seconds;
 }
 
@@ -1636,7 +1649,7 @@ void Model::apply_account_password(const char *password)
 void Model::refresh()
 {
     stop_probe();
-    cancel_source_check("Check stopped for source refresh");
+    cancel_source_check(ModelStatus::check_stopped_refresh);
     cancel_home_play();
     stop_search_lists();
     vod_.stop();

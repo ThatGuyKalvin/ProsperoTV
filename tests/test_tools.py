@@ -117,6 +117,19 @@ model -> store
                                    forbid + "allow store_a.cpp -> tr( x3  # 2d\nallow store_a.cpp -> iptv_ime_ x1  # 2d\n")
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_forbidden_symbol_in_one_module(self):
+        files = {"model_a.cpp": 'auto t = tr("A");\n', "model_b.cpp": 'auto t = tr("B");\n'}
+        result = self.check_layers(files, "forbid tr( model_a\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("model_a.cpp -> tr( not allowed: model_a.cpp:1 ('tr(' in model_a)", result.stderr)
+        self.assertNotIn("model_b.cpp", result.stderr)
+        result = self.check_layers(files, "model_* model\nforbid tr( model_c\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("forbid names module 'model_c', which has no files", result.stderr)
+        result = self.check_layers(files, "forbid tr( other\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("neither a layer nor a listed module", result.stderr)
+
     def test_three_module_cycle_and_sibling_include(self):
         files = {"store_a.hpp": '#include "store_b.hpp"\n', "store_b.hpp": '#include "store_c.cpp"\n',
                  "store_c.cpp": '#include "tv/store_a.hpp"\n'}

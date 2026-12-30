@@ -75,7 +75,7 @@ void Model::stop_guide()
         if (job->ran())
             apply_guide(*job);
         else if (job->prepared)
-            guide_status_ = tr("The guide download could not start.");
+            guide_status_ = ModelStatus::guide_not_started;
         put_away(std::move(job));
         return;
     }
@@ -94,7 +94,7 @@ bool Model::reap_guide()
     if (guide_job_ && guide_job_->ended() && !guide_job_->ran()) // dropped, or no thread
     {
         if (guide_job_->prepared)
-            guide_status_ = tr("The guide download could not start.");
+            guide_status_ = ModelStatus::guide_not_started;
         put_away(std::exchange(guide_job_, {}));
     }
     std::vector<std::shared_ptr<GuideJob>> ended;
@@ -116,12 +116,12 @@ bool Model::reap_guide()
     }
     return guide_retired_.empty();
 }
-std::string Model::guide_ready_status(bool saved) const
+ModelStatus Model::guide_ready_status(bool saved) const
 {
-    return guide_.count() == 0 ? tr("No programmes matched this source's channels.")
-           : guide_.truncated  ? tr("Guide loaded; this provider exceeded the programme limit.")
-           : saved             ? tr("Guide up to date")
-                               : tr("Guide loaded, but could not be saved.");
+    return guide_.count() == 0 ? ModelStatus::guide_no_matches
+           : guide_.truncated  ? ModelStatus::guide_truncated
+           : saved             ? ModelStatus::guide_up_to_date
+                               : ModelStatus::guide_not_saved;
 }
 // Only the guide of the source and guide settings chosen now; nothing else surfaces.
 void Model::apply_guide(GuideJob &job)
@@ -168,9 +168,8 @@ void Model::poll_guide()
         auto job = std::exchange(guide_job_, {});
         apply_guide(*job);
         if (!job->ok)
-            guide_status_ = guide_.count()
-                                ? tr("Guide update failed. Showing the saved programmes.")
-                                : tr("The programme guide could not be downloaded.");
+            guide_status_ =
+                guide_.count() ? ModelStatus::guide_failed_saved : ModelStatus::guide_failed;
         put_away(std::move(job)); // its guide was moved out, or freed on its thread
     }
     if (now / 60 != guide_minute_)
@@ -219,7 +218,7 @@ bool Model::prepare_guide(GuideJob &job)
     next_guide_check_ = platform::unix_time() + 3600;
     if (job.urls.empty())
     {
-        guide_status_ = tr("This source has not supplied a programme guide.");
+        guide_status_ = ModelStatus::guide_none;
         return false;
     }
     job.mapping = library_.guide_mapping(selected_source_id_);
@@ -237,7 +236,7 @@ bool Model::prepare_guide(GuideJob &job)
     job.routes = &routes_;
     job.gate = &cache_gate_;
     job.prepared = true;
-    guide_status_ = tr("Downloading the programme guide");
+    guide_status_ = ModelStatus::guide_downloading;
     return true;
 }
 void Model::GuideJob::run()
@@ -310,9 +309,8 @@ bool Model::play_programme(unsigned index, const Programme &programme)
     const auto url = programme_url(channel, programme, now);
     if (url.empty())
     {
-        notify(Level::warning, programme.start > now
-                                   ? tr("This programme has not started")
-                                   : tr("Catch-up is not available for this programme"));
+        notify(Level::warning,
+               programme.start > now ? NoticeCode::programme_not_started : NoticeCode::no_catch_up);
         return false;
     }
     play_request_ = {};
@@ -393,8 +391,7 @@ void Model::on_guide_url(const char *text, void *self)
         return;
     auto &model = *static_cast<Model *>(self);
     if (!model.set_guide_url(model.guide_edit_source_, text))
-        model.notify(Level::error, tr("The guide address could not be saved"),
-                     tr("Use an HTTP or HTTPS XMLTV address, or leave it empty."));
+        model.notify(Level::error, NoticeCode::guide_url_not_saved);
 }
 void Model::edit_guide_mapping(unsigned channel)
 {
@@ -414,6 +411,6 @@ void Model::on_guide_mapping(const char *text, void *self)
     auto &model = *static_cast<Model *>(self);
     if (model.guide_edit_source_ != model.selected_source_id_ ||
         !model.set_guide_mapping(model.guide_edit_channel_, text))
-        model.notify(Level::error, tr("The guide match could not be saved"));
+        model.notify(Level::error, NoticeCode::guide_match_not_saved);
 }
 } // namespace ptv

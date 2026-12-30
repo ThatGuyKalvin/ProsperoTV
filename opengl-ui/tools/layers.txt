@@ -6,7 +6,7 @@
 # Lines: "scan <dir> [prefix]", "pair <dir> <dir>", "include-path <dir>", "layers ...",
 # "<module or glob> <layer>" (exact names before globs), "<layer> -> <layer>...",
 # "allow <file> -> <file or symbol> x<count>  # reason",
-# "cycle-allowed <module>...  # reason", "forbid <symbol> <layer>...".
+# "cycle-allowed <module>...  # reason", "forbid <symbol> <layer or module>...".
 # Includes inside one layer are always allowed. The allow list is exact: when
 # an include goes, lower its count or drop the line. See opengl-ui/README.md.
 
@@ -58,6 +58,8 @@ images              ui      # ImageCache uploads textures
 preview             ui      # LivePreview draws into a texture
 preview_decode      ui      # the decoder port and its RGBA conversion into ImagePixels
 
+status_text         presenter   # status and notice codes, worded
+
 i18n                i18n
 translations        i18n
 translations_rtl    i18n
@@ -90,6 +92,7 @@ sleep_timer         domain
 stream_sniff        domain
 source_identity     domain
 source_record       domain  # SavedSource and its plain records: no store or net includes
+status_codes        domain  # VodStatus, ModelStatus, NoticeCode, StatusLine
 guide               domain  # whole file: programmes, with their SQLite file for now
 
 platform            infra
@@ -117,7 +120,7 @@ bitmap_font_engine  common      # the legacy app's font engine
 # player, input, IME and catalog headers are the shared code's only interface
 # and there is no app-side copy to go through. The shared code is split in
 # two: shared_io (SQLite and HTTP) is reached only from model (by allowance),
-# store, net and infra. presenter is empty until it gets its first files.
+# store, net and infra.
 
 entry      -> ui presenter i18n model net store domain infra common shared_io
 ui         -> presenter model domain infra i18n common
@@ -138,14 +141,10 @@ allow share_sheet.hpp -> share_tls.hpp x1  # share sheet owns the TLS server thr
 allow sources_screen.cpp -> usb_playlist.hpp x1  # USB scan while building rows (audit 1.4)
 
 allow model.cpp -> i18n.hpp x1  # status text; codes in 2d
-allow model_check.cpp -> i18n.hpp x1  # status text; codes in 2d
-allow model_guide.cpp -> i18n.hpp x1  # status text; codes in 2d
-allow model_home.cpp -> i18n.hpp x1  # status text; codes in 2d
+allow model_guide.cpp -> i18n.hpp x1  # keyboard prompts; the IME leaves Model in L3/L5
+allow model_home.cpp -> i18n.hpp x1  # a Home row's "No programme information"
 allow model_library.cpp -> i18n.hpp x1  # status text; codes in 2d
 allow model_parental.cpp -> i18n.hpp x1  # status text; codes in 2d
-allow model_recording.cpp -> i18n.hpp x1  # status text; codes in 2d
-allow model_search.cpp -> i18n.hpp x1  # status text; codes in 2d
-allow vod.cpp -> i18n.hpp x1  # VOD status text; codes in 2d
 allow model_library.cpp -> settings.hpp x1  # interface settings in Model (audit 1.4)
 allow source_check.cpp -> preview_decode.hpp x1  # the probe runs the preview decoder
 
@@ -181,5 +180,6 @@ cycle-allowed ps5/elevation/elevation ps5/elevation/protocol  # the storage help
 
 # --- Forbidden symbols -----------------------------------------------------
 
-forbid tr( store net domain  # text is a presenter's job; tr( in model once 2d removes it
+forbid tr( store net domain  # text is a presenter's job
+forbid tr( vod model_check model_recording model_search  # codes since 2d; the rest of model in 2d's second part
 forbid iptv_ime_ store net domain  # the keyboard belongs to the interface
