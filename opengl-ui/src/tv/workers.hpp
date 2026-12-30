@@ -170,7 +170,7 @@ namespace point
 inline constexpr const char start[] = "start", end[] = "end", network_left[] = "network.left",
                             save_begin[] = "save.begin", file_wait[] = "file.wait",
                             read_open[] = "read.open", read_rows[] = "read.rows", parse[] = "parse",
-                            save_swap[] = "save.swap", batch[] = "batch";
+                            save_swap[] = "save.swap", batch[] = "batch", frame[] = "frame";
 }
 
 class Scheduler;

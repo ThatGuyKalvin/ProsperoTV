@@ -6,6 +6,7 @@
 #include "iptv_http.h"
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -57,36 +58,39 @@ class PortalClient
     std::string cookie_, authorization_, referrer_, error_;
 };
 
+namespace jobs
+{
+class Scheduler;
+}
 // The menu closes its catalog/guide workers before starting this job. Its
 // tuning screen and controller keep running while create_link answers.
+// A portal_link job, run at once: cancel() lets it go and returns.
 class PortalResolveJob
 {
   public:
+    // Null: a scheduler of its own (tests), which ~PortalResolveJob waits for.
+    explicit PortalResolveJob(jobs::Scheduler *jobs = nullptr);
     ~PortalResolveJob();
+    PortalResolveJob(const PortalResolveJob &) = delete;
+    PortalResolveJob &operator=(const PortalResolveJob &) = delete;
     bool start(PortalCredentials credentials, std::string command);
+    // Takes the result in once the job has ended; before that, gives it up.
     void cancel();
-    bool done() const
-    {
-        return done_.load();
-    }
+    bool done() const;
     bool succeeded() const
     {
-        return done() && !url_.empty();
+        return done() && !url().empty();
     }
-    const std::string &url() const
-    {
-        return url_;
-    }
-    const std::string &error() const
-    {
-        return error_;
-    }
+    const std::string &url() const;
+    const std::string &error() const;
+    struct Job;
 
   private:
-    static void *work(void *self);
-    void *thread_ = nullptr;
-    std::atomic<bool> stop_{false}, done_{false};
-    PortalCredentials credentials_;
-    std::string command_, url_, error_;
+    jobs::Scheduler &jobs();
+    jobs::Scheduler *jobs_;
+    std::unique_ptr<jobs::Scheduler> own_;
+    std::shared_ptr<Job> job_;
+    bool done_ = false;
+    std::string url_, error_;
 };
 } // namespace ptv

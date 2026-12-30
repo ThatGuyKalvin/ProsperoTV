@@ -119,7 +119,7 @@ TEST(PreviewPixels, BoundsTheWorkForLargeAndPortraitPictures)
     EXPECT_EQ(pixels.height, 360);
 }
 
-TEST(LivePreview, WaitsForFocusDiscardsOldFramesAndJoinsBeforeClosing)
+TEST(LivePreview, WaitsForFocusDiscardsOldFramesAndStopsWhenCleared)
 {
     host::set_preview(true);
     ptv::LivePreview preview;
@@ -168,9 +168,15 @@ TEST(LivePreview, WaitsForFocusDiscardsOldFramesAndJoinsBeforeClosing)
         preview.update(first, 0.005f);
     }
     preview.update(first, 1.2f);
+    // The next one starts once the job let go has ended, which may come just after its stop.
     for (int i = 0; i < 100 && host::preview_starts() != 2; ++i)
+    {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    preview.clear();
+        preview.update(first, 0.005f);
+    }
+    preview.clear(); // lets it go: it stops on its own thread
+    for (int i = 0; i < 100 && host::preview_stops() != 2; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     EXPECT_EQ(host::preview_starts(), 2u);
     EXPECT_EQ(host::preview_stops(), 2u);
     EXPECT_EQ(preview.find("first").id, 0u);

@@ -385,7 +385,9 @@ TEST_F(AppTest, MultiviewReleasesRemovedTilesAndSwitchesOneAudioOwner)
     EXPECT_EQ(host::preview_stops(), 2u);
     EXPECT_EQ(view.count(), 2u);
     EXPECT_TRUE(view.channel(2).empty());
-    view.stop();
+    view.stop(); // lets them go: each stops on its own thread
+    for (int i = 0; i < 200 && host::preview_stops() != 4u; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     EXPECT_EQ(host::preview_stops(), 4u);
     EXPECT_EQ(released, created);
     EXPECT_EQ(view.audible_count(), 0u);
@@ -405,7 +407,9 @@ TEST_F(AppTest, MultiviewChannelPickerDoesNotStartForegroundPlayback)
     press(Action::confirm);
     ASSERT_TRUE(model_->take_play_request(&request));
     EXPECT_EQ(request.channel_id, model_->channel(0).id);
-    app_->stop_preview();
+    app_->stop_preview(); // lets it go: it stops on its own thread
+    for (int i = 0; i < 200 && host::preview_starts() != host::preview_stops(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     EXPECT_EQ(host::preview_starts(), host::preview_stops());
     host::set_preview(false);
 }
@@ -3103,6 +3107,8 @@ TEST_F(AppTest, PictureInPictureKeepsSelectedStreamAndReleasesOtherTiles)
     EXPECT_FALSE(list.empty());
     view.stop();
     EXPECT_FALSE(view.pinned());
+    for (int i = 0; i < 200 && host::preview_stops() != 2u; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     EXPECT_EQ(host::preview_stops(), 2u);
     EXPECT_EQ(created, released);
     EXPECT_EQ(view.audible_count(), 0u);
@@ -3126,7 +3132,9 @@ TEST_F(AppTest, PictureInPictureAllowsBrowsingAndGuideWithoutForegroundPlayback)
     press(Action::l3);
     move(Direction::right);
     EXPECT_EQ(position(), 2);
-    app_->stop_preview();
+    app_->stop_preview(); // lets it go: it stops on its own thread
+    for (int i = 0; i < 200 && host::preview_starts() != host::preview_stops(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     EXPECT_EQ(host::preview_starts(), host::preview_stops());
     host::set_preview(false);
 }

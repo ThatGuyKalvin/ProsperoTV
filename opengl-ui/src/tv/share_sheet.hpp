@@ -10,7 +10,7 @@ namespace ptv
 class ShareSheet
 {
   public:
-    explicit ShareSheet(Shared &shared) : shared_(shared)
+    explicit ShareSheet(Shared &shared) : shared_(shared), tls_(&shared.model.jobs())
     {
     }
     ~ShareSheet();

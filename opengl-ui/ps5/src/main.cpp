@@ -515,7 +515,7 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
         std::uint64_t frames = 0;
         std::int64_t previous = sys::monotonic_us();
         std::int64_t last_frame_start = previous;
-        ptv::PortalResolveJob portal_link;
+        ptv::PortalResolveJob portal_link(&model.jobs());
         StorageJob storage;
         bool storage_waiting = false; // the Model's jobs end first (Model::poll_storage)
         bool resolving_portal = false;
@@ -972,10 +972,12 @@ void append_autotest_receipt(const char *archive_path, const char *receipt_path)
     std::fclose(archive);
 }
 
-// Plays the channel's addresses in order until one opens.
+// Plays the channel's addresses in order until one opens. With a model, an address that fails
+// while a decoder the menu let go was still open is tried once more, after it.
 PlaybackOutcome play_candidates(const ptv::PlayRequest &request, unsigned stop_after_ms,
                                 const char *archive_path,
-                                const ptv::PlaybackResume *resume = nullptr)
+                                const ptv::PlaybackResume *resume = nullptr,
+                                ptv::Model *model = nullptr)
 {
     PlaybackOutcome outcome{};
     // A reconnect after playback started may move along the source's addresses.
@@ -983,7 +985,7 @@ PlaybackOutcome play_candidates(const ptv::PlayRequest &request, unsigned stop_a
     for (const auto &base : request.host_bases)
         bases.push_back(base.c_str());
     iptv_player_set_origin_aliases(bases.data(), static_cast<unsigned>(bases.size()));
-    for (std::size_t candidate = 0; candidate < request.urls.size(); ++candidate)
+    for (std::size_t candidate = 0; candidate < request.urls.size();)
     {
         ++outcome.attempts;
         char marker[128]{};
@@ -1020,6 +1022,8 @@ PlaybackOutcome play_candidates(const ptv::PlayRequest &request, unsigned stop_a
             outcome.selected = static_cast<unsigned>(candidate + 1u);
             break;
         }
+        if (model == nullptr || !model->retry_decoder_open())
+            ++candidate;
     }
     return outcome;
 }
@@ -1694,7 +1698,7 @@ int main()
             iptv_input_schedule_start(); // "during" steps count from here
         ptv::crash::phase(ptv::crash::Phase::playback);
         const PlaybackOutcome outcome =
-            play_candidates(request, script.watch_ms(), nullptr, resume ? &*resume : nullptr);
+            play_candidates(request, script.watch_ms(), nullptr, resume ? &*resume : nullptr, &model);
         if (outcome.result >= 0)
         {
             std::string hop(4096, '\0');

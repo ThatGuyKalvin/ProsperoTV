@@ -12,9 +12,12 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <memory>
+#include <mutex>
+#include <utility>
 
 #ifdef __PROSPERO__
 extern "C"
@@ -146,99 +149,141 @@ bool share_fingerprint(std::string_view input, std::string &normalized)
     }
     return normalized.size() == 64;
 }
+struct ShareTls::Job final : jobs::Job
+{
+    Job() : jobs::Job(jobs::JobClass::share)
+    {
+    }
+    mutable std::mutex mutex_;
+    ShareStatus status_; // mutex_
+    std::string address_, expected_, payload_; // payload_: mutex_ once started
+    unsigned port_ = 0;
+    bool receiving_ = false;
+    std::atomic<bool> approved_{false};
+    std::uint64_t deadline_ = 0;
+    void run() override
+    {
+        if (share())
+            return;
+        std::lock_guard lock(mutex_);
+        payload_.clear();
+        status_.phase = cancelled() ? SharePhase::cancelled : SharePhase::failed;
+        status_.error =
+            "Sharing failed or expired. Check the address and full fingerprint, then retry.";
+    }
+    void release_results() override
+    {
+        std::lock_guard lock(mutex_);
+        payload_ = {};
+    }
+    bool share();
+    bool alive() const
+    {
+        return !cancelled() && platform::monotonic_us() < deadline_;
+    }
+    void phase(SharePhase value)
+    {
+        std::lock_guard lock(mutex_);
+        status_.phase = value;
+    }
+};
+
+ShareTls::ShareTls(jobs::Scheduler *jobs) : jobs_(jobs)
+{
+}
 ShareTls::~ShareTls()
 {
     cancel();
+    if (own_)
+    {
+        const jobs::AllowBlocking teardown("~ShareTls");
+        own_.reset();
+    }
 }
+jobs::Scheduler &ShareTls::jobs()
+{
+    if (jobs_)
+        return *jobs_;
+    if (!own_)
+        own_ = std::make_unique<jobs::Scheduler>(nullptr);
+    return *own_;
+}
+// Its payload is freed on its own thread, or the free worker: never here.
 void ShareTls::cancel()
 {
-    cancel_.store(true);
-    if (thread_)
+    if (job_)
     {
-        const jobs::KnownStall known("ShareTls::cancel");
-        platform::thread_join(thread_);
+        auto job = std::exchange(job_, {});
+        {
+            std::lock_guard lock(job->mutex_);
+            status_ = job->status_;
+        }
+        jobs().cancel(job);
+        jobs().dispose(std::move(job));
     }
-    thread_ = nullptr;
-    std::lock_guard lock(mutex_);
-    payload_.clear();
     if (status_.phase != SharePhase::idle)
         status_.phase = SharePhase::cancelled;
 }
 ShareStatus ShareTls::status() const
 {
-    std::lock_guard lock(mutex_);
-    return status_;
-}
-void ShareTls::phase(SharePhase value)
-{
-    std::lock_guard lock(mutex_);
-    status_.phase = value;
+    if (!job_)
+        return status_;
+    std::lock_guard lock(job_->mutex_);
+    return job_->status_;
 }
 void ShareTls::approve()
 {
-    approved_.store(true);
-}
-bool ShareTls::alive() const
-{
-    return !cancel_.load() && platform::monotonic_us() < deadline_;
+    if (job_)
+        job_->approved_.store(true);
 }
 std::string ShareTls::take_payload()
 {
-    std::lock_guard lock(mutex_);
-    if (status_.phase != SharePhase::ready || !receiving_)
+    if (!job_)
         return {};
-    return std::move(payload_);
+    std::lock_guard lock(job_->mutex_);
+    if (job_->status_.phase != SharePhase::ready || !job_->receiving_)
+        return {};
+    return std::move(job_->payload_);
+}
+bool ShareTls::start(std::shared_ptr<Job> job)
+{
+    job->status_ = {SharePhase::starting, {}, {}, {}, 0};
+    job->deadline_ = platform::monotonic_us() + 180000000;
+    jobs().run_now(job);
+    if (job->ended() && !job->ran())
+    {
+        status_ = {SharePhase::failed, {}, {}, {}, 0};
+        jobs().dispose(std::move(job));
+        return false;
+    }
+    job_ = std::move(job);
+    return true;
 }
 bool ShareTls::receive(unsigned port)
 {
     cancel();
     if (port > 65535)
         return false;
-    receiving_ = true;
-    port_ = port;
-    cancel_.store(false);
-    approved_.store(false);
-    status_ = {SharePhase::starting, {}, {}, {}, 0};
-    deadline_ = platform::monotonic_us() + 180000000;
-    thread_ = platform::thread_start(entry, this, 2u * 1024u * 1024u, "ptv-share");
-    if (!thread_)
-        phase(SharePhase::failed);
-    return thread_ != nullptr;
+    auto job = std::make_shared<Job>();
+    job->receiving_ = true;
+    job->port_ = port;
+    return start(std::move(job));
 }
 bool ShareTls::transmit(std::string address, unsigned port, std::string pin, std::string payload)
 {
     cancel();
+    auto job = std::make_shared<Job>();
     sockaddr_in check{};
     if (!port || port > 65535 || !local_address(address, check) ||
-        !share_fingerprint(pin, expected_) || payload.empty() || payload.size() > share_byte_limit)
+        !share_fingerprint(pin, job->expected_) || payload.empty() ||
+        payload.size() > share_byte_limit)
         return false;
-    receiving_ = false;
-    address_ = std::move(address);
-    payload_ = std::move(payload);
-    port_ = port;
-    cancel_.store(false);
-    approved_.store(false);
-    status_ = {SharePhase::starting, {}, {}, {}, 0};
-    deadline_ = platform::monotonic_us() + 180000000;
-    thread_ = platform::thread_start(entry, this, 2u * 1024u * 1024u, "ptv-share");
-    if (!thread_)
-        phase(SharePhase::failed);
-    return thread_ != nullptr;
+    job->address_ = std::move(address);
+    job->payload_ = std::move(payload);
+    job->port_ = port;
+    return start(std::move(job));
 }
-void *ShareTls::entry(void *context)
-{
-    auto &self = *static_cast<ShareTls *>(context);
-    if (!self.run())
-    {
-        std::lock_guard lock(self.mutex_);
-        self.payload_.clear();
-        self.status_.phase = self.cancel_.load() ? SharePhase::cancelled : SharePhase::failed;
-        self.status_.error =
-            "Sharing failed or expired. Check the address and full fingerprint, then retry.";
-    }
-    return nullptr;
-}
-bool ShareTls::run()
+bool ShareTls::Job::share()
 {
 #ifdef __PROSPERO__
     (void)sceNetInit();

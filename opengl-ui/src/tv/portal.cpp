@@ -422,53 +422,97 @@ bool PortalClient::resolve(std::string_view command, std::string *url)
     }
     return true;
 }
+struct PortalResolveJob::Job final : jobs::Job
+{
+    Job(PortalCredentials credentials, std::string command)
+        : jobs::Job(jobs::JobClass::portal_link), credentials(std::move(credentials)),
+          command(std::move(command))
+    {
+    }
+    const PortalCredentials credentials;
+    const std::string command;
+    std::string url, error; // read once ended
+    void run() override;
+};
+void PortalResolveJob::Job::run()
+{
+    if (platform::network_init() == iptv::http::Status::ok)
+    {
+        PortalClient client(credentials, &request());
+        if (!client.resolve(command, &url))
+            error = client.error();
+        platform::network_shutdown();
+    }
+    else
+        error = "The portal connection could not start.";
+    if (cancelled())
+        url.clear();
+}
+
+PortalResolveJob::PortalResolveJob(jobs::Scheduler *jobs) : jobs_(jobs)
+{
+}
 PortalResolveJob::~PortalResolveJob()
 {
     cancel();
+    if (own_)
+    {
+        const jobs::AllowBlocking teardown("~PortalResolveJob");
+        own_.reset();
+    }
+}
+jobs::Scheduler &PortalResolveJob::jobs()
+{
+    if (jobs_)
+        return *jobs_;
+    if (!own_)
+        own_ = std::make_unique<jobs::Scheduler>(nullptr);
+    return *own_;
 }
 bool PortalResolveJob::start(PortalCredentials credentials, std::string command)
 {
     cancel();
-    credentials_ = std::move(credentials);
-    command_ = std::move(command);
     url_.clear();
     error_.clear();
-    stop_.store(false);
-    done_.store(false);
-    thread_ = platform::thread_start(work, this, 2u * 1024u * 1024u, "ptv-portal-link");
-    return thread_ != nullptr;
+    done_ = false;
+    auto job = std::make_shared<Job>(std::move(credentials), std::move(command));
+    jobs().run_now(job);
+    if (job->ended() && !job->ran())
+    {
+        jobs().dispose(std::move(job));
+        return false;
+    }
+    job_ = std::move(job);
+    return true;
+}
+bool PortalResolveJob::done() const
+{
+    return done_ || (job_ && job_->ended());
+}
+const std::string &PortalResolveJob::url() const
+{
+    return job_ && job_->ended() ? job_->url : url_;
+}
+const std::string &PortalResolveJob::error() const
+{
+    return job_ && job_->ended() ? job_->error : error_;
 }
 void PortalResolveJob::cancel()
 {
-    if (!thread_)
+    if (!job_)
         return;
-    const jobs::KnownStall known("PortalResolveJob::cancel");
-    stop_.store(true);
-    while (!done_.load())
+    auto job = std::exchange(job_, {});
+    done_ = true;
+    if (job->ended())
     {
-        platform::network_cancel(this);
-        platform::sleep_ms(5);
-    }
-    platform::thread_join(thread_);
-    thread_ = nullptr;
-}
-void *PortalResolveJob::work(void *self)
-{
-    auto &job = *static_cast<PortalResolveJob *>(self);
-    const iptv::http::RequestControl control{
-        [](void *self) { return static_cast<PortalResolveJob *>(self)->stop_.load(); }, &job, &job};
-    if (platform::network_init() == iptv::http::Status::ok)
-    {
-        PortalClient client(job.credentials_, &control);
-        if (!client.resolve(job.command_, &job.url_))
-            job.error_ = client.error();
-        platform::network_shutdown();
+        url_ = std::move(job->url);
+        error_ = std::move(job->error);
     }
     else
-        job.error_ = "The portal connection could not start.";
-    if (job.stop_.load())
-        job.url_.clear();
-    job.done_.store(true);
-    return nullptr;
+    {
+        jobs().cancel(job);
+        platform::network_cancel(job.get()); // no network turn: the scheduler sends none
+    }
+    jobs().dispose(std::move(job));
 }
 } // namespace ptv

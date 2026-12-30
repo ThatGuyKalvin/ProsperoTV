@@ -9,6 +9,9 @@
 #include "host_platform.hpp"
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 
@@ -170,6 +173,34 @@ TEST(Sharing, WrongPinSendsNoPayloadAndCancelEndsPendingReceiver)
     EXPECT_TRUE(receiver.take_payload().empty());
     receiver.cancel();
     EXPECT_EQ(receiver.status().phase, ptv::SharePhase::cancelled);
+}
+// 1h: a share job run at once; dismissing the sheet lets it go.
+TEST(Sharing, DismissDoesNotWaitForTheTransfer)
+{
+    ptv::ShareTls receiver;
+    const auto held = host::hold({"ptv-share", "start"});
+    ASSERT_TRUE(receiver.receive(0));
+    for (unsigned i = 0; i < 600 && !host::held(held); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(host::held(held));
+    EXPECT_EQ(receiver.status().phase, ptv::SharePhase::starting);
+    std::atomic<bool> returned{false};
+    std::thread watchdog(
+        [&]
+        {
+            for (unsigned i = 0; i < 200 && !returned.load(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            host::release(held); // a cancel that waits is let go, so the test fails, not hangs
+        });
+    receiver.cancel();
+    EXPECT_TRUE(host::held(held)); // returned with the job still held
+    returned.store(true);
+    watchdog.join();
+    EXPECT_EQ(receiver.status().phase, ptv::SharePhase::cancelled);
+    EXPECT_TRUE(receiver.take_payload().empty());
+    // A new one listens at once, beside the one let go.
+    ASSERT_TRUE(receiver.receive(0));
+    ASSERT_TRUE(wait_for(receiver, ptv::SharePhase::listening));
 }
 TEST(Sharing, ImportSkipsAnAccountWhoseAddressWasEditedHere)
 {

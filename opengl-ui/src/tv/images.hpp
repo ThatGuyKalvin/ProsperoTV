@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -29,18 +30,29 @@ struct ImageTexture
     int width = 0, height = 0;
 };
 
+namespace jobs
+{
+class Scheduler;
+}
+// One fetch at a time, as an image job: nothing here waits for it. A picture is uploaded only
+// in update(), and only from the job of this generation.
 class ImageCache
 {
   public:
     using Upload = std::function<std::uint32_t(const ImagePixels &)>;
     using Release = std::function<void(std::uint32_t)>;
+    ImageCache();
     ~ImageCache();
-    void configure(Upload upload, Release release);
+    ImageCache(const ImageCache &) = delete;
+    ImageCache &operator=(const ImageCache &) = delete;
+    // Null jobs: a scheduler of its own (tests), which ~ImageCache waits for.
+    void configure(Upload upload, Release release, jobs::Scheduler *jobs = nullptr);
     // Called on the renderer thread. Only these visible pictures are fetched;
     // the first URL is the focused channel, so its large picture comes first.
     void update(const std::vector<std::string> &urls);
     ImageTexture find(std::string_view url) const;
     void clear();
+    struct Job;
 
   private:
     struct Entry
@@ -48,14 +60,14 @@ class ImageCache
         ImageTexture texture;
         std::uint64_t used = 0, retry = 0;
     };
-    static void *work(void *self);
+    jobs::Scheduler &jobs();
+    jobs::Scheduler *jobs_ = nullptr;
+    std::unique_ptr<jobs::Scheduler> own_;
     Upload upload_;
     Release release_;
     std::unordered_map<std::string, Entry> entries_;
-    std::uint64_t tick_ = 0;
-    void *thread_ = nullptr;
-    std::atomic<bool> done_{false}, stop_{false};
-    std::string fetching_;
-    ImagePixels pending_;
+    std::uint64_t tick_ = 0, generation_ = 0;
+    // Let go but not ended: the next fetch waits for it.
+    std::shared_ptr<Job> job_;
 };
 } // namespace ptv
