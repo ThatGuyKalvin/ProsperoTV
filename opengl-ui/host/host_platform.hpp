@@ -60,6 +60,20 @@ void serve_encoding(const std::string &base, Encoding encoding, std::size_t afte
 void mirror_responses(const std::string &from, const std::string &to);
 // How many downloads were asked for.
 int fetch_count();
+// Artwork connections (platform::art_connection_open) since reset(): how many were opened and
+// closed, the transfers each one made, the connect timeout last asked for, every URL, and the
+// body bytes handed over.
+struct ArtConnections
+{
+    unsigned opened = 0, closed = 0;
+    std::vector<unsigned> transfers;
+    unsigned connect_timeout_ms = 0;
+    std::vector<std::string> urls;
+    std::size_t delivered = 0;
+};
+ArtConnections art_connections();
+// Artwork answers come without a Content-Length (true) or with one (the default).
+void serve_art_unsized(bool unsized);
 // The app comes with no list of its own: this gives a data folder the
 // playlist a person would add, at kPlaylistUrl, and makes it the one in use.
 inline constexpr char kPlaylistUrl[] = "https://playlist.example.invalid/list.m3u";

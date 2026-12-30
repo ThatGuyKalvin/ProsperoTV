@@ -530,9 +530,9 @@ void VodScreen::handle(const InputFrame &input, ui::Feedback &feedback)
     view.vod_focus = 0;
     sync();
 }
-std::vector<std::string> VodScreen::image_urls() const
+std::vector<ArtWant> VodScreen::image_urls() const
 {
-    std::vector<std::string> urls;
+    std::vector<ArtWant> urls;
     const auto add = [&](const Row &row)
     {
         if (!shows_a_title(row))
@@ -542,8 +542,9 @@ std::vector<std::string> VodScreen::image_urls() const
         auto image = details.poster.empty() ? std::string(item.tvg_logo) : details.poster;
         if (image.empty())
             image = shared_.model.view.vod_series_cover;
-        if (!image.empty() && std::find(urls.begin(), urls.end(), image) == urls.end())
-            urls.push_back(std::move(image));
+        if (!image.empty() && std::none_of(urls.begin(), urls.end(),
+                                           [&](const ArtWant &want) { return want.url == image; }))
+            urls.emplace_back(std::move(image), ArtRole::poster);
     };
     if (const auto *row = focused())
         add(*row);
@@ -915,7 +916,7 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
     ui::text(list, summary_face, summary_face.font->fit(readable(summary_face, summary), 24, 1560),
              140, 230, 24, tone::accent);
     const auto urls = image_urls();
-    const auto image = urls.empty() ? ImageTexture{} : shared_.images.find(urls.front());
+    const auto image = urls.empty() ? ImageTexture{} : shared_.images.find(urls.front().url);
     const Rect cover{140, 270, 320, 480};
     if (image.id)
     {

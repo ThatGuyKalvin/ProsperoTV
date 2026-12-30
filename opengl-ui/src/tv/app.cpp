@@ -1271,7 +1271,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     shared_.images.update(browsing()                ? browse_.image_urls()
                           : tabs_.active() == kVod  ? vod_.image_urls()
                           : tabs_.active() == kHome ? home_.image_urls()
-                                                    : std::vector<std::string>{});
+                                                    : std::vector<ArtWant>{});
     sources_.update(dt);
     search_.update(dt);
     library_sheet_.update(dt);

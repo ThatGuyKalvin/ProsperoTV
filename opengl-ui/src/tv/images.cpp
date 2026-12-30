@@ -163,21 +163,32 @@ bool decode_image(std::span<const std::uint8_t> bytes, ImagePixels *image)
 
 struct ImageCache::Job final : jobs::Job
 {
-    Job(std::string url, std::uint64_t generation)
-        : jobs::Job(jobs::JobClass::image), url(std::move(url)), generation(generation)
+    Job(std::string url, std::string fetch_url, bool skip_rewrite,
+        std::shared_ptr<ArtFetcher> fetcher, std::uint64_t generation)
+        : jobs::Job(jobs::JobClass::image), url(std::move(url)), fetch_url(std::move(fetch_url)),
+          skip_rewrite(skip_rewrite), fetcher(std::move(fetcher)), generation(generation)
     {
     }
-    const std::string url;
+    const std::string url, fetch_url; // asked for; fetched first
+    const bool skip_rewrite;
+    const std::shared_ptr<ArtFetcher> fetcher;
     const std::uint64_t generation;
-    ImagePixels pixels; // read once ended
+    // Read once ended.
+    std::vector<ArtAttempt> attempts;
+    FetchClass decoded = FetchClass::cancelled;
+    ImagePixels pixels;
     void run() override
     {
         std::vector<std::uint8_t> bytes;
-        if (platform::fetch_image(url.c_str(), &bytes, &request()) && !cancelled())
-            (void)decode_image(bytes, &pixels);
+        // decode_image takes at most 2 MiB, so no more is downloaded until the scaled decode.
+        attempts = fetch_art(*fetcher, url, fetch_url, skip_rewrite, &bytes, kMaxBytes, &request());
+        if (attempts.back().fetch.cls != FetchClass::ok || cancelled())
+            return;
+        decoded = decode_image(bytes, &pixels) ? FetchClass::ok : FetchClass::decode_failed;
     }
     void release_results() override
     {
+        attempts = {};
         pixels = {};
     }
 };
@@ -228,7 +239,42 @@ ImageTexture ImageCache::find(std::string_view url) const
     const auto found = entries_.find(std::string(url));
     return found == entries_.end() ? ImageTexture{} : found->second.texture;
 }
-void ImageCache::update(const std::vector<std::string> &urls)
+void ImageCache::finish(Job &job, std::uint64_t now)
+{
+    if (job.attempts.empty())
+        return;
+    for (const auto &attempt : job.attempts)
+        failures_.record(attempt.url, attempt.fetch, now);
+    const auto &last = job.attempts.back();
+    if (last.fetch.cls != FetchClass::ok)
+        return;
+    if (job.decoded != FetchClass::ok || job.pixels.rgba.empty())
+    {
+        // With no Content-Length a cut-short body looks the same: once, that is transient.
+        const auto *before = failures_.find(last.url);
+        const bool again = before && before->cls == FetchClass::transient;
+        failures_.record(
+            last.url, last.fetch.sized || again ? FetchClass::decode_failed : FetchClass::transient,
+            now);
+        return;
+    }
+    failures_.forget(last.url);
+    if (!entries_.contains(job.url) && entries_.size() >= kCacheSize)
+    {
+        // Only a picture out of view makes room; with none, this one waits for its next turn.
+        const auto oldest =
+            std::min_element(entries_.begin(), entries_.end(), [](const auto &a, const auto &b)
+                             { return a.second.used < b.second.used; });
+        if (oldest->second.used == tick_)
+            return;
+        release_(oldest->second.texture.id);
+        entries_.erase(oldest);
+    }
+    auto &entry = entries_[job.url];
+    entry.texture = {upload_(job.pixels), job.pixels.width, job.pixels.height};
+    entry.used = tick_;
+}
+void ImageCache::update(const std::vector<ArtWant> &wants)
 {
     if (!upload_ || !release_)
         return;
@@ -237,56 +283,62 @@ void ImageCache::update(const std::vector<std::string> &urls)
     {
         auto job = std::exchange(job_, {});
         if (job->generation == generation_)
-        {
-            auto &entry = entries_[job->url];
-            if (!job->pixels.rgba.empty())
-                entry.texture = {upload_(job->pixels), job->pixels.width, job->pixels.height};
-            entry.retry = now + 60;
-        }
+            finish(*job, now);
         jobs().dispose(std::move(job));
     }
     ++tick_;
-    for (const auto &url : urls)
-        if (const auto found = entries_.find(url); found != entries_.end())
+    for (const auto &want : wants)
+        if (const auto found = entries_.find(want.url); found != entries_.end())
             found->second.used = tick_;
     if (job_)
     {
         if (job_->generation == generation_ &&
-            std::find(urls.begin(), urls.end(), job_->url) == urls.end())
+            std::none_of(wants.begin(), wants.end(),
+                         [&](const ArtWant &want) { return want.url == job_->url; }))
         {
             ++generation_;
             jobs().cancel(job_);
         }
         return;
     }
-    for (const auto &url : urls)
+    if (now < held_until_)
+        return;
+    for (const auto &want : wants)
     {
+        const auto &url = want.url;
         if (url.empty() || url.size() > iptv::http::kMaxUrlBytes ||
             !iptv::http::IsSupportedPlaylistUrl(url.c_str()))
             continue;
         const auto found = entries_.find(url);
-        if (found != entries_.end() && (found->second.texture.id != 0 || found->second.retry > now))
+        if (found != entries_.end() && found->second.texture.id != 0)
             continue;
-        if (found == entries_.end() && entries_.size() >= kCacheSize)
+        // A rewrite known to be missing goes straight to the original's own entry.
+        auto fetch_url = art_fetch_url(url, want.role);
+        bool skip_rewrite = false;
+        if (fetch_url != url)
         {
-            const auto oldest =
-                std::min_element(entries_.begin(), entries_.end(), [](const auto &a, const auto &b)
-                                 { return a.second.used < b.second.used; });
-            if (oldest->second.used == tick_)
-                return;
-            if (oldest->second.texture.id != 0)
-                release_(oldest->second.texture.id);
-            entries_.erase(oldest);
+            const auto rewrite = failures_.blocked(fetch_url, now);
+            if (rewrite && *rewrite != FetchClass::not_found)
+                continue;
+            skip_rewrite = rewrite.has_value();
         }
-        auto &entry = entries_[url];
-        entry.used = tick_;
-        entry.retry = now + 60;
-        auto job = std::make_shared<Job>(url, generation_);
+        if ((skip_rewrite || fetch_url == url) && failures_.blocked(url, now))
+            continue;
+        // Full with every picture in view: nothing could make room for this one.
+        if (found == entries_.end() && entries_.size() >= kCacheSize &&
+            std::all_of(entries_.begin(), entries_.end(),
+                        [&](const auto &entry) { return entry.second.used == tick_; }))
+            return;
+        auto job =
+            std::make_shared<Job>(url, std::move(fetch_url), skip_rewrite, fetcher_, generation_);
         auto &scheduler = jobs();
         scheduler.submit(job);
         scheduler.admit_now(job);
         if (!job->running() && !job->ended())
-            scheduler.cancel(job); // held back (storage): tried again after the retry
+        {
+            scheduler.cancel(job); // held back (storage): nothing starts for a second
+            held_until_ = now + 1;
+        }
         if (job->ended() && !job->ran())
             scheduler.dispose(std::move(job));
         else

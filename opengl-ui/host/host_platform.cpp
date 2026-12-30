@@ -88,6 +88,8 @@ struct Update
 
 Keyboard g_keyboard;
 Network g_network;
+host::ArtConnections g_art; // under g_network.mutex
+bool g_art_unsized = false; // under g_network.mutex
 Update g_update;
 // 0: the PC's own clock. The catalog store stamps its files with that clock,
 // so a test moves this one forward from it.
@@ -454,6 +456,18 @@ int fetch_count()
     return g_network.fetches.load();
 }
 
+void serve_art_unsized(bool unsized)
+{
+    const std::lock_guard<std::mutex> lock(g_network.mutex);
+    g_art_unsized = unsized;
+}
+
+ArtConnections art_connections()
+{
+    const std::lock_guard<std::mutex> lock(g_network.mutex);
+    return g_art;
+}
+
 std::vector<RequestRecord> requests()
 {
     const std::lock_guard<std::mutex> lock(g_network.mutex);
@@ -663,6 +677,8 @@ void reset()
         g_network.statuses.clear();
         g_network.mirrors.clear();
         g_network.encodings.clear();
+        g_art = {};
+        g_art_unsized = false;
     }
     set_network_piece(0);
     g_network.fetches.store(0);
@@ -905,33 +921,95 @@ void network_cancel(const void *owner)
             request->aborted.store(true);
 }
 
-bool fetch_image(const char *url, std::vector<std::uint8_t> *bytes,
-                 const iptv::http::RequestControl *control)
+struct ArtConnection
 {
-    std::string path;
+    unsigned number = 0;
+};
+
+ArtConnection *art_connection_open()
+{
+    const std::lock_guard<std::mutex> lock(g_network.mutex);
+    g_art.transfers.push_back(0);
+    return new ArtConnection{g_art.opened++};
+}
+
+void art_connection_close(ArtConnection *connection)
+{
+    if (!connection)
+        return;
+    {
+        const std::lock_guard<std::mutex> lock(g_network.mutex);
+        ++g_art.closed;
+    }
+    delete connection;
+}
+
+// As the console's curl would end: an unreachable network or a down address cannot connect
+// (-10028 times out), a status set for the address answers with it (and the URL's file, if it
+// has one, as the body), an unknown URL is a 404 with no body.
+ArtTransfer art_transfer(ArtConnection *connection, const char *url, unsigned connect_timeout_ms,
+                         unsigned, ArtSink sink, void *sink_context,
+                         const iptv::http::RequestControl *control)
+{
+    using End = ArtTransfer::End;
+    if (!connection || !url)
+        return {End::failed, 0};
+    Answer answer;
+    bool reachable = false, known = false, sized = true;
     unsigned delay = 0;
     {
         const std::lock_guard<std::mutex> lock(g_network.mutex);
-        if (!url || !g_network.reachable || !g_network.responses.contains(url))
-            return false;
-        path = g_network.responses.at(url);
+        // A connection opened before reset() counts again from there.
+        if (connection->number >= g_art.transfers.size())
+            g_art.transfers.resize(connection->number + 1);
+        ++g_art.transfers[connection->number];
+        g_art.connect_timeout_ms = connect_timeout_ms;
+        g_art.urls.emplace_back(url);
+        reachable = g_network.reachable;
+        answer = answer_for(url);
+        known = g_network.responses.contains(url);
         delay = g_network.delay_ms;
+        sized = !g_art_unsized;
     }
+    const auto cancelled = [&]
+    { return control && control->cancelled && control->cancelled(control->context); };
     for (unsigned waited = 0; waited < delay; waited += 5)
     {
-        if (control && control->cancelled && control->cancelled(control->context))
-            return false;
+        if (cancelled())
+            return {End::cancelled, 0};
         sleep_ms(5);
     }
-    auto *file = std::fopen(path.c_str(), "rb");
+    if (!reachable || answer.native_error == -10006 || answer.native_error == -10007)
+        return {End::connect_failed, 0};
+    if (answer.native_error != 0)
+        return {answer.native_error == -10028 ? End::timed_out : End::failed, 0};
+    const int status = answer.http_status != 0 ? answer.http_status : known ? 200 : 404;
+    if (!known)
+        return {End::done, status};
+    auto *file = std::fopen(answer.path.c_str(), "rb");
     if (!file)
-        return false;
-    bytes->resize(2u * 1024u * 1024u);
-    const auto size = std::fread(bytes->data(), 1, bytes->size(), file);
-    const bool ok = std::fgetc(file) == EOF && !std::ferror(file);
+        return {End::failed, 0};
+    std::vector<std::uint8_t> piece(64u * 1024u);
+    ArtTransfer result{End::done, status, sized};
+    while (const auto size = std::fread(piece.data(), 1, piece.size(), file))
+    {
+        if (cancelled())
+        {
+            result = {End::cancelled, 0};
+            break;
+        }
+        if (!sink(sink_context, piece.data(), size))
+        {
+            result = {End::stopped, status, sized};
+            break;
+        }
+        const std::lock_guard<std::mutex> lock(g_network.mutex);
+        g_art.delivered += size;
+    }
+    if (result.end == End::done && std::ferror(file))
+        result = {End::failed, 0};
     std::fclose(file);
-    bytes->resize(size);
-    return ok;
+    return result;
 }
 
 iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacity,

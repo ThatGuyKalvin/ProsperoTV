@@ -94,11 +94,13 @@ source_identity     domain
 source_record       domain  # SavedSource and its plain records: no store or net includes
 status_codes        domain  # VodStatus, ModelStatus, NoticeCode, StatusLine
 guide               domain  # whole file: programmes, with their SQLite file for now
+art_url             domain  # which address to fetch for a picture's role
 
 platform            infra
 workers             infra   # jobs, CacheGate
 diag                infra
 crash_report        infra
+art_fetch           infra   # artwork downloads: the connection pool and failure classes
 
 iptv_store          shared_io   # SQLite
 iptv_user_state     shared_io
