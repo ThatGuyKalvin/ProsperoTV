@@ -2,7 +2,7 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/source_check.hpp"
-#include "tv/preview.hpp"
+#include "tv/preview_decode.hpp"
 #include "tv/platform.hpp"
 #include "tv/workers.hpp"
 #include <sqlite3.h>

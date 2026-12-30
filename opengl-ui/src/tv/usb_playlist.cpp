@@ -2,7 +2,6 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/usb_playlist.hpp"
-#include "tv/backup.hpp"
 #include "tv/workers.hpp"
 #include <algorithm>
 #include <array>
@@ -13,6 +12,39 @@
 #include <unistd.h>
 namespace ptv
 {
+std::vector<std::string> usb_drives(const std::string &mount_root)
+{
+    const jobs::DiskScope disk(jobs::Disk::bulk, "usb_drives");
+    std::vector<std::string> result;
+#ifdef __PROSPERO__
+    // The console keeps /mnt/usb0 to usb7 as folders whether or not anything
+    // is plugged in. With nothing mounted a folder belongs to the same
+    // filesystem as the one that holds it: offering it as a drive would put
+    // a "backup" on the console's own storage and call it saved.
+    struct stat parent
+    {
+    };
+    const bool parent_known = stat(mount_root.empty() ? "/" : mount_root.c_str(), &parent) == 0;
+#endif
+    for (unsigned i = 0; i < 8; ++i)
+    {
+        const auto path = mount_root + "/usb" + std::to_string(i);
+        struct stat status
+        {
+        };
+        // The actual operation checks read/write access and reports failures.
+        // access() is not a reliable availability probe in the console sandbox.
+        if (lstat(path.c_str(), &status) != 0 || !S_ISDIR(status.st_mode))
+            continue;
+#ifdef __PROSPERO__
+        if (parent_known && status.st_dev == parent.st_dev)
+            continue;
+#endif
+        result.push_back(path);
+    }
+    return result;
+}
+
 bool usb_playlist_path(std::string_view path)
 {
     if (path.size() < 15 || path.size() > 138 || path.substr(0, 8) != "/mnt/usb" || path[8] < '0' ||

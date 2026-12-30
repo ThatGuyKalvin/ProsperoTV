@@ -56,6 +56,7 @@ remote_input        ui      # phone buttons as menu input
 tv_remote_input     ui      # HDMI remote as menu input
 images              ui      # ImageCache uploads textures
 preview             ui      # LivePreview draws into a texture
+preview_decode      ui      # the decoder port and its RGBA conversion into ImagePixels
 
 i18n                i18n
 translations        i18n
@@ -63,6 +64,7 @@ translations_rtl    i18n
 translations_share  i18n
 
 model*              model   # model.hpp and every model_*.cpp
+play_request        model   # PlayRequest carries PortalCredentials (net), so not domain
 vod                 model   # whole file: VodLibrary state with its fetch and save
 source_check        model   # whole file: SourceCheck job with its CheckStore
 
@@ -87,6 +89,7 @@ parental            domain
 sleep_timer         domain
 stream_sniff        domain
 source_identity     domain
+source_record       domain  # SavedSource and its plain records: no store or net includes
 guide               domain  # whole file: programmes, with their SQLite file for now
 
 platform            infra
@@ -144,7 +147,7 @@ allow model_recording.cpp -> i18n.hpp x1  # status text; codes in 2d
 allow model_search.cpp -> i18n.hpp x1  # status text; codes in 2d
 allow vod.cpp -> i18n.hpp x1  # VOD status text; codes in 2d
 allow model_library.cpp -> settings.hpp x1  # interface settings in Model (audit 1.4)
-allow source_check.cpp -> preview.hpp x1  # 2c: preview_decode.hpp breaks model-preview-source_check
+allow source_check.cpp -> preview_decode.hpp x1  # the probe runs the preview decoder
 
 allow model.cpp -> iptv_origin.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
 allow model.cpp -> iptv_store.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
@@ -164,10 +167,7 @@ allow vod.hpp -> iptv_xtream.h x1  # model reaches SQLite/HTTP directly; L4 move
 
 allow recording.cpp -> portal.hpp x1  # Recorder resolves portal links itself
 allow vod_details.cpp -> vod.hpp x1  # defines VodLibrary's metadata members
-allow local_tv.hpp -> library.hpp x1  # SavedSource lives in library.hpp
-allow source_hosts.hpp -> library.hpp x1  # SavedSource lives in library.hpp
 allow share_tls.cpp -> share_bundle.hpp x1  # serves the bundle it was given
-allow source_identity.hpp -> library.hpp x1  # 2c: source_record.hpp breaks library-source_identity
 
 allow guide.hpp -> iptv_store.h x1  # Guide saves itself (audit 1.4)
 allow source_identity.cpp -> iptv_source_state.h x1  # identity reads saved source state (audit 1.4)
@@ -177,8 +177,6 @@ allow source_identity.cpp -> iptv_xtream.h x1  # identity parses Xtream addresse
 
 cycle-allowed iptv_ime iptv_input iptv_remote  # kept: controller input polls the phone remote (2c)
 cycle-allowed iptv_http iptv_network_users  # header-only user count beside iptv_http (1a)
-cycle-allowed backup library share_bundle source_identity usb_playlist  # 2c breaks the library knot
-cycle-allowed model preview source_check  # 2c moves PlayRequest and the preview decoder out
 cycle-allowed ps5/elevation/elevation ps5/elevation/protocol  # the storage helper, out of scope
 
 # --- Forbidden symbols -----------------------------------------------------

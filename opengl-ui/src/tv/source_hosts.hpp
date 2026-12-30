@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "iptv_http.h"
-#include "tv/library.hpp"
+#include "tv/source_record.hpp"
 #include <cstdint>
 #include <map>
 #include <mutex>

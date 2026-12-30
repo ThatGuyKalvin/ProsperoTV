@@ -2,6 +2,7 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "tv/usb_playlist.hpp" // usb_drives(), for the backup dialog
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -25,7 +26,6 @@ struct StorageRequest
     std::string drive;
     std::shared_ptr<SharedLibrary> shared_library{};
 };
-std::vector<std::string> usb_drives(const std::string &mount_root = "/mnt");
 // The caller closes its model and database before either operation. A rollback journal
 // restores the previous files if the process exits partway through a restore.
 bool backup_settings(const std::string &directory, const std::string &archive, std::string &error);

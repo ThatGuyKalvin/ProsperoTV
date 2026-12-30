@@ -21,6 +21,7 @@
 #include "tv/recording.hpp"
 #include "tv/source_check.hpp"
 #include "tv/portal.hpp"
+#include "tv/play_request.hpp"
 #include "tv/vod.hpp"
 #include "tv/parental.hpp"
 #include "tv/sleep_timer.hpp"
@@ -55,35 +56,6 @@ struct RemoteBrowseView
     std::string source, current_channel, selected;
     int handle(std::string_view input, std::string &output);
     std::string selection_request() const;
-};
-
-// What the player is asked to open: the channel's addresses, best first.
-struct PlayRequest
-{
-    std::string channel_id;
-    std::string channel_name;
-    std::vector<std::string> urls;
-    std::string user_agent;
-    std::string referrer;
-    std::string authorization, credential_origin, extra_headers;
-    std::uint64_t source_id = 0;
-    bool reconnect_live = false;
-    bool live = false;
-    bool record_channel_result = true;
-    bool on_demand = false;
-    std::uint64_t start_position_us = 0;
-    std::string series_id;
-    PortalCredentials portal;
-    std::string portal_command;
-    // Multi-address source: its row, per-candidate credential origins, addresses in order.
-    std::int64_t source_row = 0;
-    std::vector<std::string> candidate_origins, host_bases;
-    const std::string &origin_for(std::size_t candidate) const
-    {
-        return candidate < candidate_origins.size() && !candidate_origins[candidate].empty()
-                   ? candidate_origins[candidate]
-                   : credential_origin;
-    }
 };
 
 // The lists a catalog is browsed by.
