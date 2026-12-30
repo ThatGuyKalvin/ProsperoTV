@@ -219,11 +219,11 @@ TEST_F(SourceIdTest, LegacyLibraryKeepsEveryRecordAndIsSeededWithTodaysFingerpri
     }
     for (std::size_t i = 0; i < std::size(tables); ++i)
         EXPECT_EQ(number(std::string("SELECT count(*) FROM ") + tables[i]), before[i]) << tables[i];
-    EXPECT_EQ(number("PRAGMA user_version"), 1);
-    // Series track preferences follow the same address rules as the five existing triggers.
+    EXPECT_EQ(number("PRAGMA user_version"), 2);
+    // Series tracks and library v2 follow the same address rules as the five existing triggers.
     EXPECT_EQ(number("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND sql LIKE "
                      "'%NEW.kind<>2 AND OLD.url<>NEW.url%'"),
-              6);
+              7);
     EXPECT_EQ(number("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND "
                      "name='series_tracks_source_changed' AND tbl_name='sources'"),
               1);
@@ -236,7 +236,7 @@ TEST_F(SourceIdTest, LegacyLibraryKeepsEveryRecordAndIsSeededWithTodaysFingerpri
         EXPECT_EQ(row(library.sources(), 3).fingerprint, legacy::xtream_id());
     }
     EXPECT_EQ(number("PRAGMA schema_version"), schema);
-    EXPECT_EQ(number("PRAGMA user_version"), 1);
+    EXPECT_EQ(number("PRAGMA user_version"), 2);
 }
 
 // The migration also keeps history, favourites, names, folders and the selection.

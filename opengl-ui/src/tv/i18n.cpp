@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <map>
+#include <cstring>
 #include <string_view>
 
 namespace ptv
@@ -95,5 +96,13 @@ const char *tr(const char *english)
         return english;
     const auto text = found->second[index - 1];
     return text && *text ? text : english;
+}
+const char *tr_in(const char *keyed)
+{
+    const char *text = tr(keyed);
+    if (text != keyed)
+        return text;
+    const char *bar = keyed ? std::strchr(keyed, '|') : nullptr;
+    return bar ? bar + 1 : text;
 }
 } // namespace ptv

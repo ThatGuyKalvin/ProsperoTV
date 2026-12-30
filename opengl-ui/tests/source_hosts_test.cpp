@@ -542,6 +542,43 @@ TEST_F(SourceHostsTest, OnDemandAndTheGuideMoveOnToo)
     EXPECT_EQ(routes.hosts(3)[1].failures, 0u);
 }
 
+// An Off account's addresses are not probed, due or asked for, until it is on again.
+TEST(HostRoutesResting, AnOffAccountIsNeverProbed)
+{
+    ptv::HostRoutes routes;
+    std::vector<ptv::SourceHost> hosts(2);
+    hosts[0].url = "http://a.example.invalid:8080";
+    hosts[1].url = "http://b.example.invalid:8080";
+    hosts[0].health = ptv::HostHealth::unhealthy;
+    routes.configure(3, hosts);
+    routes.report_fail(3, hosts[0].url, 100, "down");
+    ASSERT_TRUE(routes.check(3));
+    ASSERT_TRUE(routes.has_due_probe(1000000));
+    routes.set_resting(3, true);
+    EXPECT_FALSE(routes.has_due_probe(1000000));
+    EXPECT_FALSE(routes.next_probe(1000000));
+    routes.set_resting(3, false);
+    EXPECT_TRUE(routes.has_due_probe(1000000));
+    EXPECT_TRUE(routes.next_probe(1000000));
+}
+
+// Resting drops the checks asked for; turned on again, nothing of them is left to run.
+TEST(HostRoutesResting, RestingDropsQueuedChecks)
+{
+    ptv::HostRoutes routes;
+    std::vector<ptv::SourceHost> hosts(2);
+    hosts[0].url = "http://a.example.invalid:8080";
+    hosts[1].url = "http://b.example.invalid:8080";
+    routes.configure(3, hosts);
+    ASSERT_TRUE(routes.check(3));
+    ASSERT_EQ(routes.check_progress(3).total, 2u);
+    routes.set_resting(3, true);
+    EXPECT_EQ(routes.check_progress(3).total, 0u);
+    routes.set_resting(3, false);
+    const auto probe = routes.next_probe(0);
+    EXPECT_FALSE(probe && probe->check);
+}
+
 bool keep_text(void *context, const char *data, std::size_t bytes)
 {
     static_cast<std::string *>(context)->append(data, bytes);

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/recording.hpp"
 #include "tv/model.hpp"
+#include "tv/status_text.hpp"
 #include "host_platform.hpp"
 #include "iptv_store.h"
 #include "iptv_xtream.h"
@@ -288,6 +289,67 @@ TEST_F(RecordingTest, ChangedInactiveSourceCannotRecordItsOldCachedAccount)
     EXPECT_TRUE(fs::is_empty(dir + "/usb0"));
     model.close();
 }
+// An Off source makes no requests: its recording is skipped, its reminder says to turn it on.
+TEST_F(RecordingTest, AnOffSourceRecordsNothingAndItsReminderSaysToTurnItOn)
+{
+    const std::string url = "https://off.invalid/list.m3u";
+    const auto catalog = iptv::ParseExtendedM3u(
+        "#EXTM3U\n#EXTINF:-1,Channel\nhttps://off.invalid/live.ts\n", iptv::CustomSourceId(url));
+    ASSERT_EQ(iptv::SaveCatalog(dir + "/prosperotv-source-6.sqlite3", catalog),
+              iptv::StoreStatus::ok);
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source{
+            6, 1, "Weekend list", url, {}, {}, {}, ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&source));
+        ASSERT_TRUE(library.set_source_enabled(6, false));
+        ptv::ProgrammeJobs jobs;
+        ASSERT_TRUE(jobs.open(dir + "/prosperotv-programmes.sqlite3"));
+        ptv::ProgrammeJob job;
+        job.source = 6;
+        job.channel = catalog[0].id;
+        job.title = "Match";
+        job.start = 1000;
+        job.end = 1100;
+        job.recording = true;
+        job.drive = dir + "/usb0";
+        ASSERT_TRUE(jobs.save(job));
+        job.recording = false;
+        job.title = "Film";
+        ASSERT_TRUE(jobs.save(job));
+    }
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    (void)model.take_notices();
+    model.poll_programme_jobs();
+    const auto jobs = model.programme_jobs();
+    ASSERT_EQ(jobs.size(), 2u);
+    for (const auto &job : jobs)
+        if (job.recording)
+        {
+            EXPECT_EQ(job.state, 3);
+            EXPECT_EQ(job.result, "The source is turned off");
+        }
+        else
+            EXPECT_EQ(job.state, 2);
+    bool skipped = false, reminded = false;
+    for (const auto &notice : model.take_notices())
+    {
+        const auto text = ptv::notice_text(notice);
+        skipped = skipped ||
+                  (notice.code == ptv::NoticeCode::recording_skipped_off &&
+                   text.title == "Recording skipped" && text.body == "Weekend list is turned off.");
+        reminded = reminded || (notice.code == ptv::NoticeCode::programme_starting_off &&
+                                text.body == "Film. Turn on Weekend list to watch.");
+    }
+    EXPECT_TRUE(skipped);
+    EXPECT_TRUE(reminded);
+    EXPECT_FALSE(model.recording());
+    EXPECT_TRUE(fs::is_empty(dir + "/usb0"));
+    model.close();
+}
+
 TEST_F(RecordingTest, AnAccountsNewAddressStillRecordsButANewPasswordDoesNot)
 {
     const iptv::XtreamCredentials account{"https://old.example.invalid", "viewer", "secret"};

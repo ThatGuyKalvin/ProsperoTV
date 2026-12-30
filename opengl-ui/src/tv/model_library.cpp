@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <cstdio>
 
 namespace ptv
@@ -46,8 +47,9 @@ bool Model::export_shared_library(SharedLibrary &out)
         if (source.kind == 1 && usb_playlist_path(source.url))
             ++out.skipped_local;
         else if (portable_source(source))
-            out.sources.push_back(
-                {source, library_.guide_url(source.id), library_.guide_mapping(source.id)});
+            out.sources.push_back({source, library_.guide_url(source.id),
+                                   library_.guide_mapping(source.id),
+                                   !source_prefs(source.id).enabled});
     }
     out.favorites = user_.favorite_ids;
     for (const auto &folder : library_.folders())
@@ -93,21 +95,36 @@ void Model::load_library()
     const auto saved = library_.selected_source();
     if (saved != 0 && saved_source(saved) != nullptr && saved_source(saved)->kind <= 5)
         selected_source_id_ = saved;
+    // A last channel from a source that is Off is ignored; the saved choice stands.
     const auto last = library_.last_channel();
     if (const auto *previous = saved_source(last.first);
         settings.resume_last && previous != nullptr && previous->kind <= 5 &&
-        !previous->url.empty())
+        !previous->url.empty() && source_prefs(last.first).enabled)
         selected_source_id_ = last.first;
-    // With no source chosen, or the third-party list an earlier version chose,
-    // the first source set up is used instead.
+    // With no source chosen, or the third-party list an earlier version chose, the first source
+    // set up is used instead, in the user's order. A chosen source that is Off gives way to one
+    // that is on; when none is, the chosen one is turned back on (an older build chose it), so
+    // the source in use never reads Off. With no source chosen and all Off, none is used.
     if (const auto *chosen = saved_source(selected_source_id_);
-        chosen == nullptr || chosen->kind == 0)
+        chosen == nullptr || chosen->kind == 0 || !source_prefs(chosen->id).enabled)
+    {
+        const bool off = chosen != nullptr && chosen->kind != 0;
+        bool found = false;
         for (const auto &source : sources_)
-            if (source.kind >= 1 && source.kind <= 5 && !source.url.empty())
+            if (source.kind >= 1 && source.kind <= 5 && !source.url.empty() &&
+                source_prefs(source.id).enabled)
             {
                 selected_source_id_ = source.id;
+                found = true;
                 break;
             }
+        if (off && !found)
+        {
+            const bool on = library_.set_source_enabled(selected_source_id_, true);
+            diag::event("source in use was off and no other is on: turned on=%d", on ? 1 : 0);
+            reload_sources();
+        }
+    }
     if (const auto *source = saved_source(selected_source_id_))
         select_source_record(*source);
     else
@@ -118,8 +135,156 @@ void Model::load_library()
 // The library's rows, and their addresses in the failover table.
 void Model::reload_sources()
 {
-    (void)library_.read_sources(&sources_); // an error keeps the rows read before
+    // An error keeps the rows read before.
+    (void)library_.read_sources(&sources_);
+    (void)library_.read_source_prefs(&prefs_);
+    std::erase_if(list_unix_, [&](const auto &row) { return saved_source(row.first) == nullptr; });
     sync_routes();
+}
+
+// A row never refreshed in this build: its saved list's time, from the file. Read with the
+// source switch's reads (load_cache); a refresh records its own time.
+void Model::read_list_times()
+{
+    list_unix_.clear();
+    for (const auto &source : sources_)
+        if (source.kind >= 1 && source.kind <= 5 && !source.url.empty() &&
+            !source_prefs(source.id).ok_unix)
+        {
+            struct stat file
+            {
+            };
+            const auto catalog =
+                SourcePaths::of(cache_dir_, source.id, static_cast<iptv::SourceKind>(source.kind))
+                    .catalog;
+            if (stat(catalog.c_str(), &file) == 0 && file.st_mtime > 0)
+                list_unix_[source.id] = static_cast<std::int64_t>(file.st_mtime);
+        }
+}
+
+bool Model::all_sources_off() const
+{
+    if (const auto *in_use = saved_source(selected_source_id_);
+        in_use != nullptr && in_use->kind >= 1 && in_use->kind <= 5 && !in_use->url.empty() &&
+        source_prefs(in_use->id).enabled)
+        return false;
+    bool any = false;
+    for (const auto &source : sources_)
+        if (source.kind >= 1 && source.kind <= 5 && !source.url.empty())
+        {
+            if (source_prefs(source.id).enabled)
+                return false;
+            any = true;
+        }
+    return any;
+}
+
+std::optional<ModelStatus> Model::last_failure() const
+{
+    switch (source_prefs(selected_source_id_).outcome)
+    {
+    case SourceOutcome::failed:
+        return ModelStatus::last_refresh_failed;
+    case SourceOutcome::sign_in:
+        return ModelStatus::last_sign_in_failed;
+    case SourceOutcome::offline:
+        return ModelStatus::last_refresh_offline;
+    case SourceOutcome::none:
+    case SourceOutcome::ok:
+        break;
+    }
+    return std::nullopt;
+}
+
+SourcePrefs Model::source_prefs(std::int64_t id) const
+{
+    for (const auto &prefs : prefs_)
+        if (prefs.source == id)
+            return prefs;
+    SourcePrefs prefs;
+    prefs.source = id;
+    prefs.position = id;
+    return prefs;
+}
+
+std::int64_t Model::source_list_unix(std::int64_t id) const
+{
+    if (const auto ok = source_prefs(id).ok_unix)
+        return ok;
+    if (id == selected_source_id_ && catalog_loaded_ && saved_unix_)
+        return static_cast<std::int64_t>(saved_unix_);
+    const auto file = list_unix_.find(id);
+    return file != list_unix_.end() ? file->second : 0;
+}
+
+bool Model::move_source(std::int64_t id, int step)
+{
+    if (step != -1 && step != 1)
+        return false;
+    // The rows Sources shows: not the empty first slot.
+    std::vector<std::int64_t> order, shown;
+    for (const auto &source : sources_)
+    {
+        order.push_back(source.id);
+        if (source.kind >= 1 && source.kind <= 5)
+            shown.push_back(source.id);
+    }
+    const auto at = std::find(shown.begin(), shown.end(), id);
+    if (at == shown.end() || (step < 0 && at == shown.begin()) ||
+        (step > 0 && at + 1 == shown.end()) || !require_parent())
+        return false;
+    const auto other = *(at + step);
+    std::iter_swap(std::find(order.begin(), order.end(), id),
+                   std::find(order.begin(), order.end(), other));
+    if (!library_.set_source_order(order))
+    {
+        notify(Level::error, NoticeCode::source_not_saved);
+        return false;
+    }
+    reload_sources();
+    ++revision_;
+    return true;
+}
+
+bool Model::set_source_enabled(std::int64_t id, bool enabled)
+{
+    const auto *source = saved_source(id);
+    if (source == nullptr || id <= 1 || source->kind == 0 ||
+        (!enabled && id == selected_source_id_) || !require_parent())
+        return false;
+    if (!enabled && recording_from(id))
+    {
+        notify(Level::warning, NoticeCode::source_recording);
+        return false;
+    }
+    if (!library_.set_source_enabled(id, enabled))
+    {
+        notify(Level::error, NoticeCode::source_not_saved);
+        return false;
+    }
+    reload_sources(); // an Off row rests: its queued checks go
+    if (!enabled && probe_ && probe_->taken && probe_->probe.row == id)
+        stop_probe();
+    ++revision_;
+    return true;
+}
+
+bool Model::use_turning_on(std::int64_t id)
+{
+    // Not turned on for a choice that would be refused; set_source_enabled asks for the PIN.
+    if (refresh_running())
+    {
+        notify(Level::warning, NoticeCode::update_running_choose);
+        return false;
+    }
+    if (!source_prefs(id).enabled)
+    {
+        if (!set_source_enabled(id, true))
+            return false;
+        diag::event("source %lld turned on to be used", static_cast<long long>(id));
+    }
+    use_saved_source(id);
+    return selected_source_id_ == id;
 }
 
 void Model::sync_routes()
@@ -129,6 +294,7 @@ void Model::sync_routes()
         if (source.kind == 2 && !source.hosts.empty())
         {
             routes_.configure(source.id, source.hosts);
+            routes_.set_resting(source.id, !source_prefs(source.id).enabled); // no checks
             rows.push_back(source.id);
         }
     routes_.keep_only(rows);
@@ -146,6 +312,12 @@ std::vector<SourceHost> Model::source_hosts(std::int64_t id) const
 
 bool Model::check_source_hosts(std::int64_t id, std::string_view url)
 {
+    // An Off source makes no network requests.
+    if (!source_prefs(id).enabled)
+    {
+        notify(Level::warning, NoticeCode::source_off_no_check);
+        return false;
+    }
     return routes_.check(id, url);
 }
 
@@ -266,7 +438,12 @@ bool Model::replace_source_host(std::int64_t id, std::string_view url, std::stri
     else
         return true;
     live.insert(live.end(), removed.begin(), removed.end());
-    return save_hosts(id, live);
+    if (!save_hosts(id, live))
+        return false;
+    // Saved, but an Off source checks nothing until it is turned on.
+    if (!source_prefs(id).enabled)
+        notify(Level::ready, NoticeCode::address_saved_off);
+    return true;
 }
 
 bool Model::move_source_host(std::int64_t id, std::string_view url, int step)
@@ -628,7 +805,7 @@ void Model::use_saved_source(std::int64_t id)
         return;
     }
     const auto *source = saved_source(id);
-    if (source == nullptr || source->kind > 5)
+    if (source == nullptr || source->kind > 5 || !source_prefs(id).enabled)
         return;
     const bool no_source = source->kind == 0;
     if (!no_source && source->url.empty())
@@ -659,13 +836,16 @@ void Model::use_saved_source(std::int64_t id)
         set_source_text(say(ModelStatus::no_channels_yet), say(ModelStatus::add_source));
         return;
     }
-    set_source_text(
-        say(ModelStatus::verbatim, {source->name}),
-        say(catalog_loaded_ ? ModelStatus::showing_saved_list : ModelStatus::downloading_first));
+    // After a refresh that did not work, the panel says so, as the row's state line does.
+    const auto failure = catalog_loaded_ ? last_failure() : std::nullopt;
+    set_source_text(say(ModelStatus::verbatim, {source->name}),
+                    say(failure           ? *failure
+                        : catalog_loaded_ ? ModelStatus::showing_saved_list
+                                          : ModelStatus::downloading_first));
     if (refresh_needed())
         refresh();
     else
-        set_status(ModelStatus::saved_copy, Level::ready);
+        set_status(ModelStatus::saved_copy, failure ? Level::warning : Level::ready);
     warn_account_expiry();
 }
 
@@ -825,7 +1005,13 @@ bool Model::commit_source(SavedSource source, bool activate)
         select_source_record(stored ? SavedSource(*stored) : source);
         load_cache();
     }
-    if (activate || source.id == selected_source_id_)
+    // Saved, but an Off source is not used until it is turned on.
+    if (source.id != selected_source_id_ && !source_prefs(source.id).enabled)
+    {
+        notify(Level::ready, NoticeCode::source_saved_off);
+        ++revision_;
+    }
+    else if (activate || source.id == selected_source_id_)
         use_saved_source(source.id);
     else
         ++revision_;
@@ -947,6 +1133,8 @@ bool Model::remove_source(std::int64_t id)
         auto empty = original_source(id);
         if (!library_.save_source(&empty))
             return false;
+        // The trigger turns a reset slot on; again here in case it was dropped.
+        (void)library_.set_source_enabled(id, true);
         // The slot stays, so its history goes here; the delete trigger covers other ids.
         (void)library_.clear_channel_history(id);
         observed_set_ = observed_order_ = 0;
@@ -970,6 +1158,7 @@ bool Model::remove_source(std::int64_t id)
         std::erase_if(interrupted_saves_,
                       [&](const auto &list) { return list.first.starts_with(files); });
     }
+    health_.erase(id);
     reload_sources();
     if (selected_source_id_ == id)
     {
@@ -1562,7 +1751,9 @@ bool Model::import_found(const std::string &file)
     for (const auto &source : sources_)
         if (source.kind == 1 && source.url == file)
         {
-            use_saved_source(source.id);
+            // Off: turned on to be used. Another source is never refreshed in its place.
+            if (!use_turning_on(source.id))
+                return false;
             refresh();
             return true;
         }

@@ -131,6 +131,31 @@ TEST_F(UsbPlaylistTest, ControllerImportsMixedPlaylistAndRefreshRetainsCacheWith
     EXPECT_EQ(reopened.channel(0).name, "Changed");
     reopened.close();
 }
+// Importing a playlist saved but Off turns it on and uses it; no other source is refreshed.
+TEST_F(UsbPlaylistTest, ImportingAPlaylistThatIsOffTurnsItOn)
+{
+    ptv::Model model(dir);
+    model.set_usb_root(mount);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(settle(model));
+    ASSERT_TRUE(model.import_usb_playlist("/mnt/usb0/list.m3u"));
+    ASSERT_TRUE(settle(model));
+    const auto imported = model.selected_source_id();
+    ASSERT_GT(imported, 4);
+    const auto count = model.saved_sources().size();
+    model.use_saved_source(1);
+    ASSERT_EQ(model.selected_source_id(), 1);
+    ASSERT_TRUE(model.set_source_enabled(imported, false));
+    write("Again");
+    ASSERT_TRUE(model.import_usb_playlist("/mnt/usb0/list.m3u")); // once the scan answers
+    ASSERT_TRUE(settle(model));
+    EXPECT_EQ(model.selected_source_id(), imported);
+    EXPECT_TRUE(model.source_prefs(imported).enabled);
+    EXPECT_EQ(model.saved_sources().size(), count);
+    ASSERT_EQ(model.channel_count(), 2u);
+    EXPECT_EQ(model.channel(0).name, "Again");
+    model.close();
+}
 TEST_F(UsbPlaylistTest, CustomHeadersUseInitialStreamOriginForLocalPlaylist)
 {
     ptv::Model model(dir);

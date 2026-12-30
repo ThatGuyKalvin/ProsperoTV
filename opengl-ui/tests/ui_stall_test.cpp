@@ -3170,6 +3170,46 @@ TEST_F(UiRetired, StorageWaitsForARecordingToEnd)
     EXPECT_EQ(jobs.list()[0].state, 3); // it was stopped, and its end written down
 }
 
+// A source a recording runs from is not turned off, even once another source is in use.
+TEST_F(UiRetired, ASourceRecordingIsNotTurnedOff)
+{
+    const auto drive = usb_drive();
+    small_lists();
+    const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+    host::set_unix_time(now);
+    schedule_recording(drive, now, 100, 600);
+    ptv::Model model(dir);
+    model.set_usb_root(dir + "/mnt");
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto recording = host::hold({"iptv-record", "start"});
+    struct Release // a failed ASSERT must not leave the recording held for close()
+    {
+        ~Release()
+        {
+            host::release_workers();
+        }
+    } release;
+    host::set_unix_time(now + 101);
+    ASSERT_TRUE(poll_until(model, [&] { return model.recording() && host::held(recording); }));
+    model.use_saved_source(1);
+    ASSERT_EQ(model.selected_source_id(), 1);
+    ASSERT_TRUE(model.recording_from(3));
+    (void)model.take_notices();
+    EXPECT_FALSE(model.set_source_enabled(3, false));
+    EXPECT_TRUE(model.source_prefs(3).enabled);
+    const auto notices = model.take_notices();
+    ASSERT_EQ(notices.size(), 1u);
+    EXPECT_EQ(notices[0].code, ptv::NoticeCode::source_recording);
+    model.cancel_programme_job(model.programme_jobs().front().id);
+    host::release(recording);
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; }));
+    host::set_unix_time(now + 102);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.recording(); }));
+    EXPECT_TRUE(model.set_source_enabled(3, false));
+    model.close();
+}
+
 // S3: Back after a backup stopped a recording: it records on, into a new file.
 TEST_F(UiRetired, StorageGivenUpRestartsTheRecordingItStopped)
 {

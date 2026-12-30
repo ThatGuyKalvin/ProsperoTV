@@ -142,7 +142,6 @@ class Model final : private jobs::Policy
 {
   public:
     static constexpr unsigned kFacetMax = CatalogIndex::kFacetMax;
-    static constexpr unsigned kSourceCount = 6;
 
     // data_dir is where the app keeps its files: the title's own storage or
     // /data/prosperotv/config on the console, any folder on a PC. cache_dir
@@ -325,6 +324,11 @@ class Model final : private jobs::Policy
     {
         return routes_.check_progress(id);
     }
+    // An Off source's addresses get no probe.
+    bool source_hosts_resting(std::int64_t id) const
+    {
+        return routes_.resting(id);
+    }
     // The server the provider names in its sign-in reply, when it is none of the source's.
     std::string suggested_host(std::int64_t id) const;
     // Address list edits; `url` names a stored address. They never reload the channel list.
@@ -406,6 +410,18 @@ class Model final : private jobs::Policy
     bool set_source_user_agent(std::int64_t id, const std::string &user_agent);
     bool remove_source(std::int64_t id);
     bool set_schedule(std::int64_t id, RefreshSchedule schedule);
+    // Order and on/off; defaults (on, by id) when the library has no preferences.
+    SourcePrefs source_prefs(std::int64_t id) const;
+    // One place among the rows Sources shows; step -1 is up.
+    bool move_source(std::int64_t id, int step);
+    // The source in use is never turned off.
+    bool set_source_enabled(std::int64_t id, bool enabled);
+    // Uses a source the user chose, turning it on first when it is Off; false when not in use.
+    bool use_turning_on(std::int64_t id);
+    // When the list shown for a row was saved: its last good refresh, else the open copy's.
+    std::int64_t source_list_unix(std::int64_t id) const;
+    // Sources are set up and every one is Off, with none in use: Live TV says so.
+    bool all_sources_off() const;
     // Called on the menu thread by the authenticated phone remote.
     int remote_sources(std::string_view input, std::string &output);
     int remote_browse(std::string_view input, std::string &output);
@@ -695,6 +711,11 @@ class Model final : private jobs::Policy
     {
         return recorder_.active();
     }
+    // A recording runs from this source: it cannot be turned off.
+    bool recording_from(std::int64_t id) const
+    {
+        return recorder_.active() && recording_source_ == id;
+    }
     // The guide in use: while a save-only job writes it, it is shared with that job.
     const Guide &guide() const
     {
@@ -748,10 +769,8 @@ class Model final : private jobs::Policy
     {
         return active_source_;
     }
-    SourceHealth health(iptv::SourceKind source) const
-    {
-        return health_[static_cast<unsigned>(source)];
-    }
+    // By library row: two sources of one kind each have their own.
+    SourceHealth health(std::int64_t row) const;
     const std::string &custom_url() const
     {
         return custom_url_;
@@ -1022,9 +1041,16 @@ class Model final : private jobs::Policy
     Library library_;
     ProgrammeJobs programme_jobs_;
     std::int64_t recording_job_ = 0;
+    std::int64_t recording_source_ = 0; // of recording_job_
     std::uint64_t next_job_check_ = 0;
     std::optional<Notice> programme_notice_;
     std::vector<SavedSource> sources_;
+    std::vector<SourcePrefs> prefs_;
+    // When each row's saved list was written, for rows with no refresh on record yet.
+    std::map<std::int64_t, std::int64_t> list_unix_;
+    void read_list_times();
+    // The saved-list line for the source in use after a refresh that did not work; none: none.
+    std::optional<ModelStatus> last_failure() const;
     std::int64_t selected_source_id_ = 1;
     std::int64_t editing_source_id_ = 2;
     RefreshSchedule schedule_ = RefreshSchedule::daily;
@@ -1299,7 +1325,7 @@ class Model final : private jobs::Policy
 
     // ---- sources ----
     iptv::SourceKind active_source_ = iptv::SourceKind::BuiltIn;
-    std::array<SourceHealth, kSourceCount> health_{};
+    std::map<std::int64_t, SourceHealth> health_; // rows without one: saved or empty
     std::int64_t guide_edit_source_ = 0;
     // The address the keyboard is editing; empty adds one.
     std::int64_t host_edit_source_ = 0;

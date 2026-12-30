@@ -15,6 +15,7 @@ struct SharedSource
     SavedSource source;
     std::string guide;
     std::map<std::string, std::string> mapping;
+    bool off = false; // turned off where it was shared from; it arrives off
 };
 struct SharedLibrary
 {

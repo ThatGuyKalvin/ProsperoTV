@@ -339,7 +339,7 @@ void Model::poll_discovery()
     for (const auto &source : sources_)
     {
         if (source.id == selected_source_id_ || source.url.empty() || source.kind < 1 ||
-            source.kind > 5)
+            source.kind > 5 || !source_prefs(source.id).enabled)
             continue;
         DiscoverySource saved;
         saved.id = source.id;

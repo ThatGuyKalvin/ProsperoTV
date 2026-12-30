@@ -678,7 +678,14 @@ void BrowseScreen::update(float dt)
 
     // ---- what an empty screen says ----
     empty_.action_button = ui::Button::cross;
-    if (!model.has_catalog() && !model.is_set_up(model.active_source()))
+    if (!model.has_catalog() && model.all_sources_off())
+    {
+        empty_.title = tr("All sources are turned off");
+        empty_.body = tr("Turn one on in Sources.");
+        empty_.action = tr("Open Sources");
+        empty_.set_bounds({420.0f, 300.0f, 1080.0f, 480.0f});
+    }
+    else if (!model.has_catalog() && !model.is_set_up(model.active_source()))
     {
         empty_.title = tr("No channels yet");
         empty_.body = tr("Add a playlist or account on the Sources tab.");

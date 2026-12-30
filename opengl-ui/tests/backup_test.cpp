@@ -5,6 +5,7 @@
 #include "tv/recording.hpp"
 #include "tv/library.hpp"
 #include "legacy_library.hpp"
+#include "library_140.hpp"
 #include "tv/settings.hpp"
 #include <gtest/gtest.h>
 #include <sqlite3.h>
@@ -204,7 +205,46 @@ TEST_F(BackupTest, ABackupFromBeforeStoredIdentitiesRestoresWithItsRecords)
     for (const char *table :
          {"resume_items", "playback_progress", "guide_timing", "source_guide", "guide_mapping"})
         EXPECT_EQ(legacy::number(path, std::string("SELECT count(*) FROM ") + table), 4) << table;
+    EXPECT_EQ(legacy::number(path, "PRAGMA user_version"), 2);
+}
+
+// Library v2 adds no file to a backup; a v1 library restored over a v2 one is migrated again.
+TEST_F(BackupTest, FileListUnchangedAndV1ArchivesRestore)
+{
+    const auto path = config + "/prosperotv-library.sqlite3";
+    {
+        release140::Library old(path);
+        ASSERT_TRUE(old.ok());
+        ASSERT_TRUE(old.save(1, 0, "No source", ""));
+        for (const std::int64_t id : {2, 3, 4})
+            ASSERT_TRUE(old.save(id, static_cast<int>(id - 1), "Slot", ""));
+        ASSERT_TRUE(old.save(5, 1, "Playlist #5", "https://lists.example.invalid/five.m3u"));
+    }
+    ASSERT_EQ(legacy::number(path, "PRAGMA user_version"), 1);
+    ASSERT_TRUE(ptv::backup_settings(config, archive, error)) << error;
+    EXPECT_EQ(legacy::number(archive, "SELECT count(*) FROM files"), 10);
+    EXPECT_EQ(legacy::number(archive, "SELECT count(*) FROM files WHERE name LIKE '%.lists%' OR "
+                                      "name LIKE '%groups%' OR name LIKE '%art%'"),
+              0);
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(path));
+        ASSERT_TRUE(library.set_source_enabled(5, false));
+    }
+    ASSERT_EQ(legacy::number(path, "PRAGMA user_version"), 2);
+    // A v2 library backs up the same files.
+    const auto second = drive + "/second.sqlite3";
+    ASSERT_TRUE(ptv::backup_settings(config, second, error)) << error;
+    EXPECT_EQ(legacy::number(second, "SELECT count(*) FROM files"), 10);
+    ASSERT_TRUE(ptv::restore_settings(config, archive, error)) << error;
     EXPECT_EQ(legacy::number(path, "PRAGMA user_version"), 1);
+    ptv::Library library;
+    ASSERT_TRUE(library.open(path));
+    EXPECT_EQ(legacy::number(path, "PRAGMA user_version"), 2);
+    const auto prefs = library.source_prefs();
+    ASSERT_EQ(prefs.size(), 5u);
+    EXPECT_TRUE(
+        std::all_of(prefs.begin(), prefs.end(), [](const auto &row) { return row.enabled; }));
 }
 
 TEST_F(BackupTest, RejectsIncompleteOrChangedArchivesBeforeAlteringSettings)

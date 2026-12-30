@@ -15,6 +15,9 @@ namespace
 constexpr std::string_view magic = "PTVSHARE1";
 // Adds each source's stored identity and its server addresses.
 constexpr std::string_view magic_v2 = "PTVSHARE2";
+// Adds each source's on/off. Builds before it refuse the whole bundle, so it is written only
+// when a source is off.
+constexpr std::string_view magic_v3 = "PTVSHARE3";
 constexpr std::uint32_t kSharedHosts = 16;
 // Addresses a bundle carries: the live ones, Xtream only.
 std::vector<const SourceHost *> shared_hosts(const SavedSource &source)
@@ -103,7 +106,7 @@ bool valid(const SharedLibrary &library)
         for (const auto *value : {&s.name, &s.url, &s.username, &s.password, &s.mac, &s.user_agent,
                                   &s.referrer, &s.extra_headers, &item.guide})
             bytes += 4 + value->size();
-        bytes += 24;
+        bytes += 28;
         for (const auto *host : shared_hosts(s))
         {
             if (!text(host->url, 4096))
@@ -158,9 +161,11 @@ bool encode_shared_library(const SharedLibrary &library, std::string &bytes)
     if (!valid(library))
         return false;
     Writer out;
-    const bool v2 = std::any_of(library.sources.begin(), library.sources.end(),
-                                [](const SharedSource &item) { return !plain(item.source); });
-    out.bytes = v2 ? magic_v2 : magic;
+    const bool v3 = std::any_of(library.sources.begin(), library.sources.end(),
+                                [](const SharedSource &item) { return item.off; });
+    const bool v2 = v3 || std::any_of(library.sources.begin(), library.sources.end(),
+                                      [](const SharedSource &item) { return !plain(item.source); });
+    out.bytes = v3 ? magic_v3 : v2 ? magic_v2 : magic;
     out.number(library.skipped_local);
     out.number(static_cast<std::uint32_t>(library.sources.size()));
     for (const auto &item : library.sources)
@@ -188,6 +193,8 @@ bool encode_shared_library(const SharedLibrary &library, std::string &bytes)
             out.string(host->url);
             out.number(host->enabled ? 1 : 0);
         }
+        if (v3)
+            out.number(item.off ? 1 : 0);
     }
     out.number(static_cast<std::uint32_t>(library.favorites.size()));
     for (const auto &id : library.favorites)
@@ -208,7 +215,8 @@ bool encode_shared_library(const SharedLibrary &library, std::string &bytes)
 bool decode_shared_library(std::string_view bytes, SharedLibrary &library)
 {
     library = {};
-    const bool v2 = bytes.starts_with(magic_v2);
+    const bool v3 = bytes.starts_with(magic_v3);
+    const bool v2 = v3 || bytes.starts_with(magic_v2);
     if (bytes.size() > share_byte_limit || (!v2 && !bytes.starts_with(magic)))
         return false;
     Reader in{bytes.substr(magic.size())};
@@ -244,6 +252,8 @@ bool decode_shared_library(std::string_view bytes, SharedLibrary &library)
                 host.enabled = in.number(1) != 0;
                 s.hosts.push_back(std::move(host));
             }
+            if (v3)
+                item.off = in.number(1) != 0;
         }
         next.sources.push_back(std::move(item));
     }

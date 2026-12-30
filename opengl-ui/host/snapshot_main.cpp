@@ -232,9 +232,13 @@ const Step kWalk[] = {
     // ---- Sources ----
     press(Action::page_next, 1.1f, "19-sources"),
     look(0.7f, "20-sources-playlist"),
-    press(Action::north, 0.3f), // the source's menu, down to its guide timing
+    // The source's menu: Edit, Turn off, Move up, Move down, schedule, guide timing (same time).
+    press(Action::north, 0.1f),
+    move(Direction::down, 0.1f),
+    move(Direction::down, 0.1f),
     move(Direction::down, 0.2f),
-    move(Direction::down, 0.2f),
+    move(Direction::down, 0.1f),
+    move(Direction::down, 0.1f),
     press(Action::confirm, 0.6f, "20a-guide-timing"),
     move(Direction::right, 0.4f, "20b-guide-plus-30"),
     move(Direction::down, 0.2f),
@@ -244,9 +248,11 @@ const Step kWalk[] = {
     press(Action::confirm, 0.2f),
     press(Action::back, 0.4f),
     move(Direction::down, 0.7f, "21-sources-account"),
-    press(Action::north, 0.3f), // its menu, down to the HTTP settings
-    move(Direction::down, 0.2f),
-    move(Direction::down, 0.2f),
+    press(Action::north, 0.3f), // its menu, past the order, to the HTTP settings (same time)
+    move(Direction::down, 0.1f),
+    move(Direction::down, 0.1f),
+    move(Direction::down, 0.1f),
+    move(Direction::down, 0.1f),
     move(Direction::down, 0.2f),
     move(Direction::down, 0.2f),
     press(Action::confirm, 0.7f, "21a-user-agent-presets"),
@@ -620,14 +626,64 @@ int main(int argc, char **argv)
         };
         for (unsigned i = 0; app.tab() != 4 && i < 7; ++i)
             tick(Action::page_next);
-        tick(Action::north); // the source's menu, down to its guide timing
-        tick(Action::down, Direction::down);
-        tick(Action::down, Direction::down);
+        tick(Action::north); // the source's menu: Edit, Turn off, Move up/down, schedule, timing
+        for (int i = 0; i < 5; ++i)
+            tick(Action::down, Direction::down);
         tick(Action::confirm);
         tick(Action::right, Direction::right);
         tick(Action::down, Direction::down);
         tick(Action::left, Direction::left);
         render("guide-timing");
+        app.stop_preview();
+        app.release_images();
+        model.close();
+        return ok ? 0 : 1;
+    }
+    // A long name in the middle of the list, its panel and its full menu: run with
+    // TV_LANGUAGE_OVERRIDE=4 (de) and 8 (ar) to check the layout.
+    if (std::getenv("TV_SOURCES_REVIEW"))
+    {
+        const auto tick = [&](hui::Action action, hui::Direction direction = hui::Direction::none)
+        {
+            hui::InputFrame input;
+            input.pressed = direction == hui::Direction::none ? hui::action_bit(action) : 0;
+            input.nav = direction;
+            app.update(input, kDt, feedback);
+            for (unsigned i = 0; i < 20; ++i)
+                app.update({}, kDt, feedback);
+        };
+        const auto settle = [&]
+        {
+            for (unsigned i = 0; model.refreshing() && i < 2000; ++i)
+            {
+                app.update({}, kDt, feedback);
+                clock.advance_us(5000);
+            }
+        };
+        const auto add = [&](const char *name, const char *file)
+        {
+            settle(); // a save waits for no refresh
+            std::string response;
+            (void)model.remote_sources(
+                std::string(R"({"operation":"save","id":0,"kind":1,"schedule":2,"url":")") +
+                    "https://lists.example.invalid/" + file + R"(","name":")" + name + "\"}",
+                response);
+            settle();
+        };
+        add("Familienpaket Sport, Filme und Unterhaltung Premium HD (Wohnzimmer)", "long.m3u");
+        add("Second list", "second.m3u");
+        for (unsigned i = 0; app.tab() != 4 && i < 7; ++i)
+            tick(Action::page_next);
+        for (unsigned i = 0; i < 8; ++i)
+            tick(Action::up, Direction::up);
+        for (unsigned i = 0; i < 4; ++i) // the slots, then the long name
+            tick(Action::down, Direction::down);
+        render("sources-long-name");
+        tick(Action::north);
+        render("sources-long-menu");
+        for (unsigned i = 0; i < 5; ++i)
+            tick(Action::down, Direction::down);
+        render("sources-long-menu-scrolled");
         app.stop_preview();
         app.release_images();
         model.close();

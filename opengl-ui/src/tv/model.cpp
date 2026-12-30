@@ -152,7 +152,6 @@ Model::Model(std::string data_dir, std::string cache_dir)
 {
     if (cache_dir_.empty())
         cache_dir_ = data_dir_;
-    health_.fill(SourceHealth::empty);
     for (auto *library : {&vod_, &home_series_, &search_movies_, &search_shows_})
         library->set_shared(&routes_, &cache_gate_, &jobs_, &interrupted_saves_);
     home_series_.set_job_class(jobs::JobClass::home_episode);
@@ -264,6 +263,15 @@ bool Model::xtream_ready() const
     return iptv::ValidateXtreamCredentials(xtream_);
 }
 
+SourceHealth Model::health(std::int64_t row) const
+{
+    if (const auto found = health_.find(row); found != health_.end())
+        return found->second;
+    const auto *source = saved_source(row);
+    return source != nullptr && source->kind != 0 && !source->url.empty() ? SourceHealth::saved
+                                                                          : SourceHealth::empty;
+}
+
 bool Model::is_set_up(iptv::SourceKind source) const
 {
     switch (source)
@@ -348,17 +356,17 @@ bool Model::open()
     {
         if (!parental_.load(path("prosperotv-parental-v1.txt")))
             notify(Level::error, NoticeCode::parental_unreadable);
-        health_.fill(SourceHealth::empty);
+        health_.clear();
         std::string saved_url;
         if (iptv::LoadCustomSourceUrl(path("iptv-custom-source-v1.txt"), &saved_url) ==
             iptv::SourceStateStatus::ok)
         {
             custom_url_ = std::move(saved_url);
-            health_[kCustom] = SourceHealth::saved;
+            health_[kCustom + 1] = SourceHealth::saved;
         }
         if (iptv::LoadXtreamCredentials(path("prosperotv-xtream-v1.txt"), &xtream_) ==
             iptv::XtreamStatus::ok)
-            health_[kXtream] = SourceHealth::saved;
+            health_[kXtream + 1] = SourceHealth::saved;
         else
             xtream_ = {};
 
@@ -410,9 +418,13 @@ bool Model::open()
     const bool fresh = !refresh_needed();
     if (catalog_loaded_)
     {
-        set_status(ModelStatus::saved_copy, Level::ready);
+        // A refresh that did not work before the restart still shows, as the row's line does.
+        const auto failure = fresh ? last_failure() : std::nullopt;
+        set_status(ModelStatus::saved_copy, failure ? Level::warning : Level::ready);
         set_source_text(say(ModelStatus::showing_saved_copy),
-                        say(fresh ? ModelStatus::copy_fresh : ModelStatus::copy_stale));
+                        say(failure ? *failure
+                            : fresh ? ModelStatus::copy_fresh
+                                    : ModelStatus::copy_stale));
     }
     else
     {
@@ -456,9 +468,8 @@ void Model::close()
         iptv_ime_shutdown();
         keyboard_ready_ = false;
     }
-    if (health_[static_cast<unsigned>(active_source_)] == SourceHealth::refreshing)
-        health_[static_cast<unsigned>(active_source_)] =
-            catalog_loaded_ ? SourceHealth::cached : SourceHealth::saved;
+    if (health(selected_source_id_) == SourceHealth::refreshing)
+        health_[selected_source_id_] = catalog_loaded_ ? SourceHealth::cached : SourceHealth::saved;
     refresh_again_ = false;
     account_step_ = AccountStep::none;
     account_prompt_pending_ = false;
@@ -881,6 +892,7 @@ void Model::load_cache()
     {
         // The source switch's reads, until L4 gives it a loading state.
         const jobs::KnownStall known("load_cache");
+        read_list_times();
         iptv::Catalog cached;
         iptv::StoreReport report;
         const iptv::StoreStatus status = [&]
@@ -905,9 +917,10 @@ void Model::load_cache()
         load_source_checks("load_cache");
     }
     const bool own = active_source_ != iptv::SourceKind::BuiltIn;
-    health_[static_cast<unsigned>(active_source_)] = catalog_loaded_ ? SourceHealth::cached
-                                                     : own           ? SourceHealth::saved
-                                                                     : SourceHealth::empty;
+    health_[selected_source_id_] =
+        catalog_loaded_ ? (last_failure() ? SourceHealth::stale : SourceHealth::cached)
+        : own           ? SourceHealth::saved
+                        : SourceHealth::empty;
     index_.build(catalog_);
     if (catalog_loaded_)
     {
@@ -1603,16 +1616,20 @@ void Model::use_source(iptv::SourceKind source)
     {
         if (source == iptv::SourceKind::HDHomeRun || source == iptv::SourceKind::Tvheadend)
         {
-            const auto found =
-                std::find_if(sources_.begin(), sources_.end(), [source](const SavedSource &s)
-                             { return s.kind == static_cast<int>(source); });
+            // The first in the user's order that is on, else the first, turned on.
+            const auto of_kind = [source](const SavedSource &s)
+            { return s.kind == static_cast<int>(source); };
+            auto found = std::find_if(sources_.begin(), sources_.end(), [&](const SavedSource &s)
+                                      { return of_kind(s) && source_prefs(s.id).enabled; });
+            if (found == sources_.end())
+                found = std::find_if(sources_.begin(), sources_.end(), of_kind);
             if (found != sources_.end())
-                use_saved_source(found->id);
+                (void)use_turning_on(found->id);
             else
                 add_source(source);
             return;
         }
-        use_saved_source(static_cast<int>(source) + 1);
+        (void)use_turning_on(static_cast<int>(source) + 1);
         return;
     }
     diag::event("source chosen: %d (set up=%d, an update running=%d)", static_cast<int>(source),
@@ -1883,8 +1900,8 @@ void Model::refresh()
         return;
     }
 
-    refresh_before_ = health_[static_cast<unsigned>(active_source_)];
-    health_[static_cast<unsigned>(active_source_)] = SourceHealth::refreshing;
+    refresh_before_ = health(selected_source_id_);
+    health_[selected_source_id_] = SourceHealth::refreshing;
     set_status(ModelStatus::updating, Level::busy);
     say_downloading();
     catalog_failed_ = false;
@@ -1906,7 +1923,7 @@ void Model::drop_queued_refresh()
     if (!refresh_job_ || !refresh_job_->queued())
         return;
     put_away(std::exchange(refresh_job_, {}));
-    health_[static_cast<unsigned>(active_source_)] =
+    health_[selected_source_id_] =
         refresh_before_ == SourceHealth::refreshing ? SourceHealth::saved : refresh_before_;
     ++revision_;
 }
@@ -2343,13 +2360,13 @@ void Model::consume_refresh()
     if (!job.ran())
     {
         refresh_again_ = false; // asked while it failed to start: the text below asks again
-        health_[static_cast<unsigned>(active_source_)] =
+        health_[selected_source_id_] =
             refresh_before_ == SourceHealth::refreshing ? SourceHealth::error : refresh_before_;
         set_status(ModelStatus::update_failed, Level::error);
         set_source_text(say(ModelStatus::update_not_started), say(ModelStatus::try_again));
         if (!catalog_loaded_)
         {
-            health_[static_cast<unsigned>(active_source_)] = SourceHealth::error;
+            health_[selected_source_id_] = SourceHealth::error;
             catalog_failed_ = true;
             catalog_error_ = say(ModelStatus::update_not_started_retry);
         }
@@ -2418,7 +2435,7 @@ void Model::consume_refresh()
         next_guide_check_ = 0;
         if (has_failure_)
             failure_.can_retry = catalog_.Find(failure_.channel_id) != iptv::Catalog::npos;
-        health_[source] = job.saved ? SourceHealth::ready : SourceHealth::stale;
+        health_[job.saved_source_id] = job.saved ? SourceHealth::ready : SourceHealth::stale;
         const std::string count = group_digits(counts_.channels);
         set_status(job.saved ? ModelStatus::up_to_date : ModelStatus::not_saved,
                    job.saved ? Level::ready : Level::warning);
@@ -2441,7 +2458,7 @@ void Model::consume_refresh()
                                 job.account_message, job.report.skipped);
         if (catalog_loaded_)
         {
-            health_[source] = SourceHealth::stale;
+            health_[job.saved_source_id] = SourceHealth::stale;
             set_status(ModelStatus::saved_copy, Level::warning);
             set_source_text(say(ModelStatus::update_failed_title),
                             say(ModelStatus::update_failed_detail, {group_digits(counts_.channels)},
@@ -2450,12 +2467,34 @@ void Model::consume_refresh()
         }
         else
         {
-            health_[source] = SourceHealth::error;
+            health_[job.saved_source_id] = SourceHealth::error;
             set_status(ModelStatus::no_channels, Level::error);
             set_source_text(say(ModelStatus::list_not_downloaded), problem);
             catalog_failed_ = true;
             catalog_error_ = problem;
         }
+    }
+    // The row's state line, while the row still has this account; a stopped one says nothing.
+    if (const auto *row = saved_source(job.saved_source_id);
+        row != nullptr && row->fingerprint == job.source_id &&
+        job.fetched.status != iptv::http::Status::cancelled)
+    {
+        using iptv::XtreamStatus;
+        // No connection: the network did not start, or no address could be reached at all.
+        const auto outcome =
+            success ? SourceOutcome::ok
+            : job.network != iptv::http::Status::ok || offline_failure(job.fetched)
+                ? SourceOutcome::offline
+            : account && (job.account_status == XtreamStatus::authentication_failed ||
+                          job.account_status == XtreamStatus::account_inactive)
+                ? SourceOutcome::sign_in
+                : SourceOutcome::failed;
+        // Taking in a refresh, until 4e2's library writer takes it.
+        const jobs::KnownStall known("refresh adopt reads");
+        if (library_.save_source_outcome(job.saved_source_id, outcome,
+                                         static_cast<std::int64_t>(platform::unix_time())))
+            (void)library_.read_source_prefs(&prefs_);
+        ++revision_;
     }
     if (account_info_ready)
         warn_account_expiry();

@@ -184,14 +184,14 @@ TEST_F(ModelTest, FirstOpenDownloadsSavesAndSaysSo)
     EXPECT_FALSE(model.has_catalog());
     EXPECT_TRUE(model.refreshing());
     EXPECT_EQ(model.level(), ptv::Level::busy);
-    EXPECT_EQ(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::refreshing);
+    EXPECT_EQ(model.health(model.selected_source_id()), ptv::SourceHealth::refreshing);
 
     ASSERT_TRUE(settle(model));
     EXPECT_TRUE(model.has_catalog());
     EXPECT_EQ(model.channel_count(), 12u);
     EXPECT_EQ(model.visible_count(), 12u);
     EXPECT_EQ(model.level(), ptv::Level::ready);
-    EXPECT_EQ(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::ready);
+    EXPECT_EQ(model.health(model.selected_source_id()), ptv::SourceHealth::ready);
     EXPECT_FALSE(model.catalog_failed());
     EXPECT_TRUE(fs::exists(dir_ + "/prosperotv-custom-catalog.sqlite3"));
     const std::vector<ptv::Notice> notices = model.take_notices();
@@ -217,7 +217,7 @@ TEST_F(ModelTest, AFreshSavedCopyIsNotDownloadedAgain)
     EXPECT_EQ(model.channel_count(), 12u);
     EXPECT_FALSE(model.refreshing());
     EXPECT_EQ(host::fetch_count(), before);
-    EXPECT_EQ(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::cached);
+    EXPECT_EQ(model.health(model.selected_source_id()), ptv::SourceHealth::cached);
     model.close();
 }
 
@@ -234,7 +234,7 @@ TEST_F(ModelTest, AnOldSavedCopyShowsAtOnceAndIsDownloadedAgain)
     EXPECT_TRUE(model.has_catalog());
     EXPECT_TRUE(model.refreshing());
     ASSERT_TRUE(settle(model));
-    EXPECT_EQ(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::ready);
+    EXPECT_EQ(model.health(model.selected_source_id()), ptv::SourceHealth::ready);
     model.close();
 }
 
@@ -253,7 +253,7 @@ TEST_F(ModelTest, OfflineWithASavedCopyKeepsBrowsing)
     EXPECT_TRUE(model.has_catalog());
     EXPECT_FALSE(model.catalog_failed());
     EXPECT_EQ(model.level(), ptv::Level::warning);
-    EXPECT_EQ(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::stale);
+    EXPECT_EQ(model.health(model.selected_source_id()), ptv::SourceHealth::stale);
     const std::vector<ptv::Notice> notices = model.take_notices();
     ASSERT_EQ(notices.size(), 1u);
     EXPECT_EQ(notices[0].level, ptv::Level::warning);
@@ -270,7 +270,7 @@ TEST_F(ModelTest, OfflineWithNothingSavedSaysWhyAndCanRetry)
     EXPECT_TRUE(model.catalog_failed());
     EXPECT_FALSE(model.catalog_error().empty());
     EXPECT_EQ(model.level(), ptv::Level::error);
-    EXPECT_EQ(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::error);
+    EXPECT_EQ(model.health(model.selected_source_id()), ptv::SourceHealth::error);
 
     host::set_network(true, playlist_);
     model.refresh();
@@ -444,7 +444,7 @@ TEST_F(ModelTest, APlaylistAddressIsTypedSavedAndUsed)
     EXPECT_FALSE(model.is_set_up(iptv::SourceKind::BuiltIn));
     model.take_notices();
     EXPECT_FALSE(model.is_set_up(iptv::SourceKind::Custom));
-    EXPECT_EQ(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::empty);
+    EXPECT_EQ(model.health(model.selected_source_id()), ptv::SourceHealth::empty);
 
     // Choosing a source that is not set up opens its form.
     model.use_source(iptv::SourceKind::Custom);
@@ -466,7 +466,7 @@ TEST_F(ModelTest, APlaylistAddressIsTypedSavedAndUsed)
     EXPECT_FALSE(model.has_catalog());
     ASSERT_TRUE(settle(model));
     EXPECT_TRUE(model.has_catalog());
-    EXPECT_EQ(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::ready);
+    EXPECT_EQ(model.health(model.selected_source_id()), ptv::SourceHealth::ready);
     EXPECT_TRUE(fs::exists(fresh + "/prosperotv-custom-catalog.sqlite3"));
     model.close();
 
@@ -699,7 +699,7 @@ TEST_F(ModelTest, ClosingStopsADownloadInProgress)
     EXPECT_FALSE(model.refreshing());
     EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(took).count(), 1500);
     EXPECT_FALSE(model.has_catalog());
-    EXPECT_NE(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::refreshing);
+    EXPECT_NE(model.health(model.selected_source_id()), ptv::SourceHealth::refreshing);
 
     // And the next session starts it again.
     host::set_network(true, playlist_, 0);
@@ -745,7 +745,7 @@ TEST_F(ModelTest, AListOfMoreThanAHundredThousandChannelsIsBrowsedLikeAnyOther)
         EXPECT_LE(most, kChannels);
         EXPECT_EQ(model.refresh_progress(), 0u);
         EXPECT_EQ(host::delivered_bytes(), file_bytes);
-        EXPECT_EQ(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::ready);
+        EXPECT_EQ(model.health(model.selected_source_id()), ptv::SourceHealth::ready);
         std::vector<ptv::Notice> notices = model.take_notices();
         // A list this long says it saves the channel history first, once.
         EXPECT_EQ(std::erase_if(notices, [](const ptv::Notice &notice)
@@ -856,7 +856,7 @@ TEST_F(ModelTest, ASourceWithMoreChannelsThanTheAppHoldsKeepsItsFirstOnesAndSays
     ASSERT_TRUE(settle_large(model));
     ASSERT_TRUE(model.has_catalog());
     EXPECT_EQ(model.channel_count(), held);
-    EXPECT_EQ(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::ready);
+    EXPECT_EQ(model.health(model.selected_source_id()), ptv::SourceHealth::ready);
     // The download stopped where the catalog was full.
     EXPECT_LT(host::delivered_bytes(), fs::file_size(playlist_));
     std::vector<ptv::Notice> notices = model.take_notices();

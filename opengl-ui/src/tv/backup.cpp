@@ -387,6 +387,9 @@ bool import_shared_library(const std::string &directory, const SharedLibrary &li
         if (source.id != 0 && item.source.hosts.size() > 1)
             (void)destination.save_hosts(source.id, item.source.hosts);
         ok = source.id != 0 && destination.set_guide_url(source.id, item.guide);
+        // Off where it came from; a library without v2 takes it on.
+        if (ok && item.off)
+            (void)destination.set_source_enabled(source.id, false);
         for (const auto &[channel, guide] : item.mapping)
             ok = ok && destination.set_guide_mapping(source.id, channel, guide);
         existing.push_back(std::move(source));

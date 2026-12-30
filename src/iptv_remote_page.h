@@ -153,7 +153,7 @@ function editSource(){
 }
 async function loadSources(id){
  sourceRows=JSON.parse(await request('sources'));$('source-list').replaceChildren(new Option('Add a source','0'));
- for(const s of sourceRows)$('source-list').add(new Option(s.name+(s.selected?' (in use)':''),String(s.id)));
+ for(const s of sourceRows)$('source-list').add(new Option(s.name+(s.selected?' (in use)':'')+(s.off?' (off)':''),String(s.id)));
  $('source-list').value=String(id===undefined?(sourceRows.find(s=>s.selected)?.id||0):id);editSource();
 }
 $('manage-sources').onclick=async()=>{
