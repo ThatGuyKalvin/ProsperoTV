@@ -9,6 +9,7 @@
 #include "tv/draw.hpp"
 #include "tv/workers.hpp"
 #include "tv/status_text.hpp"
+#include "tv/widgets/focus.hpp"
 #include "iptv_ime.h"
 #include "ui/components/overlay.hpp"
 #include "qrcodegen.h"
@@ -22,6 +23,19 @@ namespace ptv
 
 namespace
 {
+
+// True when the cues played since `before` show the focus went somewhere: any cue, none a refusal.
+bool moved(const ui::Feedback &feedback, std::size_t before)
+{
+    bool any = false;
+    for (std::size_t i = before; i < feedback.cues.size(); ++i)
+    {
+        if (feedback.cues[i].cue == audio::Cue::error)
+            return false;
+        any = true;
+    }
+    return any;
+}
 
 constexpr Rect kSettingsPanel{kMargin, 250.0f, 1010.0f, 640.0f};
 constexpr Rect kGlancePanel{1144.0f, 250.0f, kWidth - kMargin - 1144.0f, 640.0f};
@@ -200,11 +214,13 @@ App::App(Model &model, UiSession &session, const ui::Fonts &fonts, std::uint32_t
     tabs_.set_bounds({514.0f, kHeaderY - 28.0f, 1300.0f, 56.0f});
     tabs_.set_focused(false);
     tabs_.set_active(std::clamp(model.view.tab, 0, kTabCount - 1), true);
+    tabs_.update(1.0f); // the kit starts its ring shown and fades it: settle it hidden now
 
     form_.style.theme = theme;
     form_.style.on_page = false;
     form_.style.label_ratio = 0.56f;
     form_.style.control_width = 380.0f;
+    form_.style.highlight.kind = ui::HighlightKind::ring; // the one focus ring
     form_.style.on_text = tr("On");
     form_.style.off_text = tr("Off");
     form_.add_header(tr("INTERFACE"));
@@ -568,6 +584,7 @@ bool App::screen_at_top() const
 
 void App::focus_tabs(bool focused, ui::Feedback &feedback)
 {
+    tabs_forced_ = false;
     tabs_focused_ = focused;
     search_focused_ = false;
     tabs_.set_focused(focused);
@@ -583,6 +600,15 @@ void App::open_search(ui::Feedback &feedback)
 // The TV remote has no L1, R1 or Triangle: arrows reach the tabs and search.
 void App::handle_tabs(const InputFrame &input, ui::Feedback &feedback)
 {
+    // Over a Favorites list with nothing in it, however the tab bar was reached, Triangle
+    // still opens the search, as the screen's own Triangle would.
+    if (searchable_from_tabs() && input.is_pressed(Action::north))
+    {
+        open_search(feedback);
+        return;
+    }
+    if (input.nav != Direction::none || input.is_pressed(Action::confirm))
+        tabs_forced_ = false; // the viewer is on the tab bar now
     if (search_focused_)
     {
         if (input.is_pressed(Action::confirm))
@@ -593,7 +619,7 @@ void App::handle_tabs(const InputFrame &input, ui::Feedback &feedback)
             tabs_.set_focused(true);
             feedback.play(audio::Cue::focus);
         }
-        else if (input.nav == Direction::down || input.is_pressed(Action::back))
+        else if (input.nav == Direction::down)
             focus_tabs(false, feedback);
         else if (input.nav == Direction::left && !input.nav_repeat)
             feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
@@ -616,9 +642,27 @@ void App::handle_tabs(const InputFrame &input, ui::Feedback &feedback)
             tab_changed();
         return;
     }
-    if (input.nav == Direction::down || input.is_pressed(Action::confirm) ||
-        input.is_pressed(Action::back))
-        focus_tabs(false, feedback);
+    // Back on the tab bar does nothing: there is no level above it. Nor does Down onto a
+    // screen with nothing to focus.
+    if (input.nav == Direction::down || input.is_pressed(Action::confirm))
+    {
+        if (screen_takes_focus())
+            focus_tabs(false, feedback);
+        else if (!input.nav_repeat)
+            feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
+    }
+}
+
+bool App::searchable_from_tabs() const
+{
+    return tabs_.active() == kFavorites && !screen_takes_focus();
+}
+
+bool App::screen_takes_focus() const
+{
+    if (tabs_.active() == kAbout)
+        return false;
+    return tabs_.active() != kFavorites || browse_.takes_focus();
 }
 
 void App::refresh(ui::Feedback &feedback)
@@ -792,11 +836,11 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
             feedback.play(audio::Cue::back);
             return;
         }
-        // Back undoes the nearest thing: a search, then a place in the
-        // screen, then the tab.
-        if (browsing() && model.filtering())
+        // Back goes up one level, keeping the focus: a search is cleared, then the screen's
+        // own levels, then the tab bar. The category chip stays: Back never undoes a choice.
+        if (browsing() && model.narrowed())
         {
-            model.clear_filters();
+            model.clear_narrowing();
             feedback.play(audio::Cue::back);
             shared_.toasts.push(ui::StatusKind::info, tr("Search cleared"));
         }
@@ -806,11 +850,6 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
         else if (tabs_.active() == kVod && vod_.back())
         {
             feedback.play(audio::Cue::back);
-        }
-        else if (tabs_.active() != kLive)
-        {
-            feedback.play(audio::Cue::back);
-            show_tab(kLive, true);
         }
         else if (!multiview_.choosing())
             focus_tabs(true, feedback);
@@ -833,9 +872,6 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
         }
         case BrowseScreen::Result::search:
             search_.open(feedback);
-            break;
-        case BrowseScreen::Result::go_live:
-            show_tab(kLive, true);
             break;
         case BrowseScreen::Result::sources:
             show_tab(kSources, true);
@@ -1023,6 +1059,37 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
         }
         return;
     }
+    // Any press ends a running pop; an arrow that moved the focus starts the next
+    // one. A blocked arrow plays the refusal cue instead and leaves the ring still.
+    if (motion::pressed(input))
+        shared_.focus_pop.cut();
+    struct Arrival
+    {
+        FocusPop &pop;
+        const ui::Feedback &feedback;
+        std::size_t before;
+        bool arrow;
+        float dt;
+        bool reduce;
+        bool settled = false;
+        void settle()
+        {
+            if (std::exchange(settled, true))
+                return;
+            if (arrow && moved(feedback, before))
+                pop.arrive();
+            pop.update(dt, reduce);
+        }
+        ~Arrival()
+        {
+            settle();
+        }
+    } arrival{shared_.focus_pop,
+              feedback,
+              feedback.cues.size(),
+              input.nav != Direction::none && !input.nav_repeat,
+              dt,
+              shared_.settings.reduced_motion};
     Model &model = shared_.model;
     if (!model.pin_prompt() && diag::enabled() &&
         (input.pressed != 0 || (input.nav != Direction::none && !input.nav_repeat)))
@@ -1107,7 +1174,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     }
     else if (share_sheet_.is_open())
     {
-        share_sheet_.handle(input);
+        share_sheet_.handle(input, feedback);
         auto request = share_sheet_.take_request();
         if (request.action != StorageAction::none)
         {
@@ -1180,8 +1247,8 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
                 show_tab(kVod, true);
             else
             {
+                model.set_group(Group::all); // first: from Favorites, the chip goes too
                 model.clear_filters();
-                model.set_group(Group::all);
                 guide_sheet_.open(navigation->id, feedback, navigation->programme_start);
             }
         }
@@ -1245,11 +1312,45 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
                                                            : tr("None yet"));
     form_.set_value_text(kRowMovies, title_count(model.counts().movies));
     form_.set_value_text(kRowShows, title_count(model.counts().shows));
+    // The input is handled: its cues say whether the arrow moved the focus. Read before
+    // toasts add theirs and before muted sounds are cleared.
+    arrival.settle();
     follow_channel(dt);
 
-    tabs_.update(dt);
+    // A screen with nothing to focus leaves the focus on the tab bar.
+    // Choosing for multiview keeps to the screen: it is never forced onto the tab bar.
+    if (!tabs_focused_ && !screen_takes_focus() && !multiview_.choosing())
+    {
+        tabs_focused_ = tabs_forced_ = true;
+        search_focused_ = false;
+        tabs_.set_focused(true);
+    }
+    else if (tabs_forced_ && tabs_focused_ && screen_takes_focus())
+    {
+        tabs_focused_ = tabs_forced_ = false;
+        tabs_.set_focused(false);
+    }
+    // The kit's tab bar and form glide and fade whatever their style says: with Reduce
+    // motion they are settled at once (their springs are exact, so a long step lands).
+    const float settle = reduced ? 1.0f : dt;
+    // The tab bar's ring only while nothing above it has the focus (the search drawer, a
+    // sheet, a dialog).
+    tabs_.set_focused(tabs_focused_ && !search_focused_ && !search_.is_open() &&
+                      !library_sheet_.is_open() && !guide_sheet_.is_open() && !failure_.is_open() &&
+                      !update_.is_open() && !storage_dialog_.is_open() && !share_sheet_.is_open() &&
+                      !pairing_open_);
+    tabs_.update(settle);
     search_focus_.target = search_focused_ ? 1.0f : 0.0f;
     search_focus_.update(dt, 18.0f);
+    // One ring: the screen's only while nothing above it has the focus.
+    shared_.sheet_focused = !failure_.is_open() && !update_.is_open() &&
+                            !storage_dialog_.is_open() && !share_sheet_.is_open() &&
+                            !storage_busy_ && !pairing_open_;
+    shared_.screen_focused = shared_.sheet_focused && !tabs_focused_ && !search_focused_ &&
+                             !search_.is_open() && !library_sheet_.is_open() &&
+                             !guide_sheet_.is_open();
+    form_.set_active(shared_.screen_focused);
+    form_.style.highlight.kind = kit_highlight(shared_.screen_focused);
     browse_.update(dt);
     const bool preview_allowed =
         !sleeping_ && !multiview_.active() && browsing() && shared_.settings.live_preview &&
@@ -1282,7 +1383,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     search_.update(dt);
     library_sheet_.update(dt);
     guide_sheet_.update();
-    form_.update(dt);
+    form_.update(settle);
     failure_.update(dt);
     storage_dialog_.style.reduced_motion = reduced;
     storage_dialog_.update(dt);
@@ -1366,8 +1467,7 @@ void App::draw_header(ui::Canvas &canvas) const
     const Rect first = tabs_.tab_rect(fonts, 0);
     const Rect last = tabs_.tab_rect(fonts, kTabCount - 1);
     const Rect lens{first.x - 62.0f, kHeaderY - 22.0f, 44.0f, 44.0f};
-    ui::Painter paint(list, fonts, shared_.theme, canvas.glass);
-    paint.focus_ring(lens, lens.h * 0.5f, search_focus_.value);
+    draw_focus(list, lens, lens.h * 0.5f, FocusKind::small, search_focus_.value);
     const gfx::Color ink = search_focused_ ? shared_.theme.text : shared_.theme.text_muted;
     list.ring(lens.cx() - 3.0f, lens.cy() - 3.0f, 9.0f, 2.5f, ink);
     list.line(lens.cx() + 4.0f, lens.cy() + 4.0f, lens.cx() + 11.0f, lens.cy() + 11.0f, 3.0f, ink);
@@ -1386,8 +1486,8 @@ void App::draw_settings(ui::Canvas &canvas) const
     ui::Painter paint(list, fonts, theme, canvas.glass);
 
     list.push_opacity(tween::stagger(page_age_, 0, 0.06f, 0.45f));
-    ui::text(list, fonts.semibold, tr("HOW THE MENUS BEHAVE"), kMargin, 162.0f, 18.0f, tone::accent,
-             gfx::Align::left, 4.0f);
+    ui::text(list, fonts.semibold, tr("HOW THE MENUS BEHAVE"), kMargin, 162.0f, 18.0f,
+             tone::accent_text, gfx::Align::left, 4.0f);
     paint.heading(tr("Settings"), kMargin - 3.0f, 224.0f, 60.0f);
     list.pop_opacity();
 
@@ -1405,8 +1505,8 @@ void App::draw_settings(ui::Canvas &canvas) const
     const float x = kGlancePanel.x + 40.0f;
     const float right = kGlancePanel.x + kGlancePanel.w - 40.0f;
     float y = kGlancePanel.y + 56.0f;
-    ui::text(list, fonts.semibold, tr("AT A GLANCE"), x, y, 16.0f, tone::accent, gfx::Align::left,
-             3.0f);
+    ui::text(list, fonts.semibold, tr("AT A GLANCE"), x, y, 16.0f, tone::accent_text,
+             gfx::Align::left, 3.0f);
     y += 22.0f;
     const auto fact = [&](const char *label, const std::string &value)
     {
@@ -1451,7 +1551,8 @@ void App::draw_about(ui::Canvas &canvas) const
     float y = 0.0f;
     const auto kicker = [&](const char *words)
     {
-        ui::text(list, fonts.semibold, words, x, y, 16.0f, tone::accent, gfx::Align::left, 3.0f);
+        ui::text(list, fonts.semibold, words, x, y, 16.0f, tone::accent_text, gfx::Align::left,
+                 3.0f);
         y += 36.0f;
     };
     const auto words = [&](const char *value, Color color, int lines, float size = 22.0f) {
@@ -1492,7 +1593,7 @@ void App::draw_about(ui::Canvas &canvas) const
     x = kCreditsPanel.x + 40.0f;
     width = kCreditsPanel.w - 80.0f;
     y = kCreditsPanel.y + 56.0f;
-    ui::text(list, fonts.semibold, tr("PROJECT CREDITS"), x, y, 16.0f, tone::accent,
+    ui::text(list, fonts.semibold, tr("PROJECT CREDITS"), x, y, 16.0f, tone::accent_text,
              gfx::Align::left, 3.0f);
     // The mark, name and version sit top right, level with the kicker; the
     // paragraph starts beside them and widens once past.
@@ -1530,7 +1631,7 @@ void App::draw_about(ui::Canvas &canvas) const
     x = kGuidePanel.x + 40.0f;
     width = kGuidePanel.w - 80.0f;
     y = kGuidePanel.y + 56.0f;
-    ui::text(list, fonts.semibold, tr("GETTING STARTED"), x, y, 16.0f, tone::accent,
+    ui::text(list, fonts.semibold, tr("GETTING STARTED"), x, y, 16.0f, tone::accent_text,
              gfx::Align::left, 3.0f);
     paint.heading(tr("Sources for your TV"), x - 2.0f, y + 66.0f, 40.0f);
     y += 126.0f;
@@ -1603,8 +1704,8 @@ void App::draw_tuning(Frame &frame, const std::string &channel_id, float t,
 
     // What is opening.
     const float cx = kWidth * 0.5f;
-    ui::text(list, fonts.semibold, tr("TUNING IN"), cx, 662.0f + lift * 0.5f, 18.0f, tone::accent,
-             gfx::Align::center, 5.0f);
+    ui::text(list, fonts.semibold, tr("TUNING IN"), cx, 662.0f + lift * 0.5f, 18.0f,
+             tone::accent_text, gfx::Align::center, 5.0f);
     if (channel)
     {
         const std::string name = shown_name(fonts, *channel);
@@ -1643,7 +1744,10 @@ void App::draw_hints(ui::Canvas &canvas) const
     else if (tabs_focused_)
     {
         hints[count++] = {ui::Button::dpad, tr("Switch tab")};
-        hints[count++] = {ui::Button::cross, tr("Open")};
+        if (screen_takes_focus())
+            hints[count++] = {ui::Button::cross, tr("Open")};
+        if (searchable_from_tabs())
+            hints[count++] = {ui::Button::triangle, tr("Search")};
     }
     else
     {
@@ -1685,9 +1789,6 @@ void App::draw_hints(ui::Canvas &canvas) const
         (tabs_.active() == kSources && sources_.owns_input());
     if (!own_hints && tabs_.active() < kSettings && tabs_.active() != kVod)
         hints[count++] = {ui::Button::options, tr("Update")};
-    if (!own_hints && tabs_.active() != kLive && tabs_.active() != kVod &&
-        !(browsing() && shared_.model.filtering()))
-        hints[count++] = {ui::Button::circle, tr("Live TV")};
     ui::HintLayout layout;
     layout.size = 36.0f;
     layout.text_size = 23.0f;
@@ -1718,8 +1819,8 @@ void App::draw_hints(ui::Canvas &canvas) const
         const float width = canvas.fonts.semibold.measure(kSign, 20.0f);
         const float right = kWidth - kMargin;
         canvas.list.circle(right - width - 16.0f, 1055.0f, 5.0f, tone::ember);
-        ui::text(canvas.list, canvas.fonts.semibold, kSign, right, 1062.0f, 20.0f, tone::accent,
-                 gfx::Align::right);
+        ui::text(canvas.list, canvas.fonts.semibold, kSign, right, 1062.0f, 20.0f,
+                 tone::accent_text, gfx::Align::right);
     }
 }
 

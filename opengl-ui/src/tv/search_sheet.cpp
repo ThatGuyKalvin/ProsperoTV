@@ -6,6 +6,7 @@
 #include "tv/search_sheet.hpp"
 
 #include "tv/draw.hpp"
+#include "tv/widgets/focus.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -54,6 +55,7 @@ void style_select(ui::Select &select, const ui::Theme &theme, const char *label)
     select.style.value_size = 24.0f;
     select.style.max_rows = 6;
     select.style.scrim = 0.25f;
+    select.style.highlight.kind = ui::HighlightKind::ring; // the one focus ring
     select.set_label(label);
     select.set_limits({kMargin, 110.0f, kWidth - kMargin - 20.0f, 870.0f});
 }
@@ -416,6 +418,9 @@ void SearchSheet::update(float dt)
     country_.set_active(open && zone_ == Zone::country);
     category_.set_active(open && zone_ == Zone::category);
     language_.set_active(open && zone_ == Zone::language);
+    // An open list holds the one ring; its field gives its own up meanwhile.
+    for (ui::Select *select : {&country_, &category_, &language_})
+        select->style.focus_ring = !select->is_open();
     quality_.set_focused(open && zone_ == Zone::quality);
     show_focus_.target = open && zone_ == Zone::show ? 1.0f : 0.0f;
     reset_focus_.target = open && zone_ == Zone::reset ? 1.0f : 0.0f;
@@ -501,13 +506,13 @@ void SearchSheet::draw_content(ui::Canvas &canvas, float) const
     const float show_width = (area.w - gap) * 0.62f;
     const Rect show{area.x, buttons, show_width, 68.0f};
     const Rect reset{area.x + show_width + gap, buttons, area.w - show_width - gap, 68.0f};
+    draw_focus(list, show, paint.control_radius(show), FocusKind::small, show_focus_.value);
+    draw_focus(list, reset, paint.control_radius(reset), FocusKind::small, reset_focus_.value);
     paint.button(show, tr("Show the channels"), ui::ButtonKind::primary,
                  {show_focus_.value, zone_ == Zone::show ? press_.value : 0.0f, false});
     paint.button(
         reset, tr("Reset"), ui::ButtonKind::secondary,
         {reset_focus_.value, zone_ == Zone::reset ? press_.value : 0.0f, !model.filtering()});
-    paint.focus_ring(show, paint.control_radius(show), show_focus_.value);
-    paint.focus_ring(reset, paint.control_radius(reset), reset_focus_.value);
 
     // ---- the drawer's own hints ----
     ui::Hint hints[4];
@@ -609,11 +614,13 @@ void SearchSheet::draw_results(ui::Canvas &canvas) const
         const auto &result = results_[i];
         const float y = 230 + (i - result_top_) * 84;
         const bool focused = zone_ == Zone::results && i == result_focus_;
-        canvas.list.bordered_rect({kMargin + 12, y, 936, 78}, 12,
-                                  kWhite.with_alpha(focused ? .15f : .03f), focused ? 2 : 0,
-                                  theme.text);
+        if (focused)
+            draw_focus(canvas.list, {kMargin + 12, y, 936, 78}, 12, FocusKind::stacked,
+                       shared_.focus_pop.value());
+        canvas.list.rounded_rect({kMargin + 12, y, 936, 78}, 12,
+                                 kWhite.with_alpha(focused ? .15f : .03f));
         ui::text(canvas.list, canvas.fonts.semibold, tr(kinds[unsigned(result.kind)]), kMargin + 26,
-                 y + 32, 18, tone::accent);
+                 y + 32, 18, tone::accent_text);
         const auto &title = face_for(canvas.fonts, canvas.fonts.semibold, result.title);
         const auto description =
             result.source_name.empty() ? result.detail : result.source_name + " · " + result.detail;

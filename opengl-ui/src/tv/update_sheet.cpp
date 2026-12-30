@@ -6,6 +6,7 @@
 #include "tv/update_sheet.hpp"
 
 #include "tv/draw.hpp"
+#include "tv/widgets/focus.hpp"
 #include "ui/components/overlay.hpp"
 #include "ui/glyphs.hpp"
 
@@ -641,7 +642,7 @@ void UpdateSheet::draw_notes(ui::Canvas &canvas, const Rect &panel) const
     const float x = panel.x + 64.0f;
 
     list.push_opacity(mix);
-    ui::text(list, fonts.semibold, tr("WHAT'S NEW"), x, panel.y + 70.0f, 17.0f, tone::accent,
+    ui::text(list, fonts.semibold, tr("WHAT'S NEW"), x, panel.y + 70.0f, 17.0f, tone::accent_text,
              gfx::Align::left, 4.0f);
     paint.heading("ProsperoTV " + spoken(offer_.version), x - 2.0f, panel.y + 122.0f, 44.0f);
 
@@ -899,6 +900,13 @@ void UpdateSheet::draw(ui::Canvas &canvas) const
     const float total = static_cast<float>(count) * kButtonWidth +
                         static_cast<float>(std::max(0, count - 1)) * kButtonGap;
     const float first = right - total;
+    if (count > 0)
+    {
+        // Under the buttons: the ring's light would wash the main one.
+        const Rect ring{first + focus_x_.value * (kButtonWidth + kButtonGap), row_y, kButtonWidth,
+                        kButtonHeight};
+        draw_focus(list, ring, paint.control_radius(ring), FocusKind::small);
+    }
     for (int i = 0; i < count; ++i)
     {
         const Rect r{first + static_cast<float>(i) * (kButtonWidth + kButtonGap), row_y,
@@ -910,13 +918,7 @@ void UpdateSheet::draw(ui::Canvas &canvas) const
         paint.button(r, button_label(i), main ? ui::ButtonKind::primary : ui::ButtonKind::secondary,
                      look);
     }
-    if (count > 0)
-    {
-        const float at = first + focus_x_.value * (kButtonWidth + kButtonGap);
-        paint.focus_ring({at, row_y, kButtonWidth, kButtonHeight},
-                         paint.control_radius({at, row_y, kButtonWidth, kButtonHeight}), 1.0f);
-    }
-    else if (stage_ == Stage::closing)
+    if (count == 0 && stage_ == Stage::closing)
     {
         // Time runs out along the bottom of the panel.
         const float left = 1.0f - tween::clamp01(closing_ / kClosingSeconds);

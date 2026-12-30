@@ -9,6 +9,7 @@
 #include "tv/stream_sniff.hpp"
 #include "tv/platform.hpp"
 #include "tv/workers.hpp"
+#include "tv/widgets/focus.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -105,10 +106,13 @@ std::string host_status(const SourceHost &host, std::int64_t now)
     return text;
 }
 
-// A menu's rows from `top` down: label and right-aligned value; -1 focuses none.
-void draw_menu(ui::Canvas &canvas, const ui::Theme &theme, float left, float width, float top,
-               const std::vector<std::pair<std::string, std::string>> &rows, int focused)
+// A menu's rows from `top` down: label and right-aligned value; -1 focuses none. `states`, when
+// given, are the rows' enabled and busy flags.
+void draw_menu(ui::Canvas &canvas, const Shared &shared, float left, float width, float top,
+               const std::vector<std::pair<std::string, std::string>> &rows, int focused,
+               const std::vector<widgets::Button> *states = nullptr)
 {
+    const ui::Theme &theme = shared.theme;
     auto &draw = canvas.list;
     const auto &fonts = canvas.fonts;
     for (std::size_t i = 0; i < rows.size(); ++i)
@@ -116,8 +120,11 @@ void draw_menu(ui::Canvas &canvas, const ui::Theme &theme, float left, float wid
         const Rect row{left - 16.0f, top + static_cast<float>(i) * kMenuRow, width + 32.0f,
                        kMenuRow - 4.0f};
         const bool focus = static_cast<int>(i) == focused;
+        const bool enabled = !states || i >= states->size() || (*states)[i].enabled;
+        const bool busy = states && i < states->size() && (*states)[i].busy;
         if (focus)
         {
+            draw_focus(draw, row, 10.0f, FocusKind::stacked, shared.focus_pop.value());
             draw.rounded_rect(row, 10.0f, theme.surface_high);
             draw.rounded_rect({row.x + 4.0f, row.y + 9.0f, 4.0f, row.h - 18.0f}, 2.0f,
                               tone::accent);
@@ -125,13 +132,24 @@ void draw_menu(ui::Canvas &canvas, const ui::Theme &theme, float left, float wid
         const auto &[label, value] = rows[i];
         const float baseline = row.cy() + 8.0f;
         float room = width;
+        // A busy row's spinner goes at the end; the value (why a row is dimmed) before it.
+        float end = left + width;
+        if (busy)
+        {
+            widgets::draw_busy(draw, end - 11.0f, row.cy(), 9.0f, tone::wait, shared.clock,
+                               shared.reduce_motion);
+            end -= 38.0f;
+            room -= 38.0f;
+        }
         if (!value.empty())
-            room -= ui::text(draw, fonts.regular, value, left + width, baseline, 22,
-                             theme.text_muted, gfx::Align::right) +
+            room -= ui::text(draw, fonts.regular, value, end, baseline, 22, theme.text_muted,
+                             gfx::Align::right) +
                     16.0f;
         const auto &face = focus ? fonts.semibold : fonts.regular;
         ui::text(draw, face, face.font->fit(label, 24, std::max(room, 40.0f)), left, baseline, 24,
-                 focus ? theme.text : theme.text_muted);
+                 !enabled ? tone::disabled_text
+                 : focus  ? theme.text
+                          : theme.text_muted);
     }
 }
 
@@ -154,6 +172,7 @@ SourcesScreen::SourcesScreen(Shared &shared) : shared_(shared)
     list_.style.cards = true;
     list_.style.title_size = 28;
     list_.style.entrance_step = 0;
+    list_.style.highlight.kind = ui::HighlightKind::ring; // the one focus ring
     list_.set_bounds(kList);
     user_agents_.style = list_.style;
     user_agents_.set_bounds(kList);
@@ -639,7 +658,6 @@ void SourcesScreen::open_addresses(std::int64_t id)
     close_menu();
     hosts_source_ = id;
     host_menu_ = confirm_remove_ = false;
-    host_action_ = 0;
     addresses_.set_focus(0, true);
     sync_hosts();
     addresses_.enter();
@@ -722,18 +740,54 @@ std::vector<SourcesScreen::HostAct> SourcesScreen::host_rows() const
     const auto *host = focused_host();
     if (!host)
         return {};
-    const auto index = static_cast<std::size_t>(host - hosts_.data());
-    std::vector<HostAct> rows{HostAct::edit};
-    if (index > 0)
-        rows.push_back(HostAct::up);
-    if (index + 1 < hosts_.size())
-        rows.push_back(HostAct::down);
-    rows.push_back(HostAct::toggle);
-    // An address that is off is never sent the account.
-    if (host->enabled)
-        rows.push_back(HostAct::check);
-    rows.push_back(HostAct::remove);
-    return rows;
+    // Fixed rows: what does not apply is disabled (sync_host_buttons), never taken away.
+    return {HostAct::edit,   HostAct::up,    HostAct::down,
+            HostAct::toggle, HostAct::check, HostAct::remove};
+}
+
+std::array<unsigned, 6> SourcesScreen::host_buttons_key() const
+{
+    const auto *host = focused_host();
+    const auto progress = shared_.model.source_hosts_check(hosts_source_);
+    return {host ? static_cast<unsigned>(host - hosts_.data()) + 1u : 0u,
+            static_cast<unsigned>(hosts_.size()),
+            host && host->enabled,
+            progress.running,
+            progress.done,
+            progress.total};
+}
+
+void SourcesScreen::sync_host_buttons()
+{
+    host_buttons_seen_ = host_buttons_key();
+    const auto rows = host_rows();
+    const auto *host = focused_host();
+    host_buttons_.buttons.resize(rows.size());
+    const auto progress = shared_.model.source_hosts_check(hosts_source_);
+    for (std::size_t i = 0; i < rows.size() && host; ++i)
+    {
+        const auto index = static_cast<std::size_t>(host - hosts_.data());
+        auto &button = host_buttons_.buttons[i];
+        button.busy = false;
+        switch (rows[i])
+        {
+        case HostAct::up:
+            button.enabled = index > 0;
+            break;
+        case HostAct::down:
+            button.enabled = index + 1 < hosts_.size();
+            break;
+        case HostAct::check:
+            // An address that is off is never sent the account. A check ends later: busy.
+            button.enabled = host->enabled;
+            button.busy = host->enabled && (progress.running || progress.done < progress.total);
+            break;
+        default:
+            button.enabled = true;
+            break;
+        }
+    }
+    host_buttons_.settle();
 }
 
 void SourcesScreen::handle_addresses(const InputFrame &input, ui::Feedback &feedback)
@@ -754,7 +808,8 @@ void SourcesScreen::handle_addresses(const InputFrame &input, ui::Feedback &feed
     if (input.is_pressed(Action::north) && focused_host())
     {
         host_menu_ = true;
-        host_action_ = 0;
+        sync_host_buttons();
+        host_buttons_.set_focus(0);
         confirm_remove_ = false;
         feedback.play(audio::Cue::open);
         return;
@@ -765,7 +820,8 @@ void SourcesScreen::handle_addresses(const InputFrame &input, ui::Feedback &feed
     if (focused_host())
     {
         host_menu_ = true;
-        host_action_ = 0;
+        sync_host_buttons();
+        host_buttons_.set_focus(0);
         confirm_remove_ = false;
         return;
     }
@@ -790,7 +846,7 @@ void SourcesScreen::handle_host_menu(const InputFrame &input, ui::Feedback &feed
         host_menu_ = confirm_remove_ = false;
         return;
     }
-    host_action_ = std::clamp(host_action_, 0, count - 1);
+    sync_host_buttons();
     if (input.is_pressed(Action::back) || input.nav == Direction::left)
     {
         host_menu_ = confirm_remove_ = false;
@@ -799,18 +855,24 @@ void SourcesScreen::handle_host_menu(const InputFrame &input, ui::Feedback &feed
     }
     if (input.nav == Direction::up || input.nav == Direction::down)
     {
-        const int next =
-            std::clamp(host_action_ + (input.nav == Direction::up ? -1 : 1), 0, count - 1);
-        if (next != host_action_)
+        if (host_buttons_.move(input.nav == Direction::up ? -1 : 1))
             feedback.play(audio::Cue::focus);
         else if (!input.nav_repeat)
             feedback.play(audio::Cue::error);
-        host_action_ = next;
         confirm_remove_ = false;
         return;
     }
     if (input.is_pressed(Action::confirm))
-        run_host(rows[static_cast<std::size_t>(host_action_)], feedback);
+    {
+        // A row that disabled itself, or is busy, takes no second press.
+        const int pressed = host_buttons_.press();
+        if (pressed < 0)
+            feedback.play(audio::Cue::error);
+        else
+            run_host(rows[static_cast<std::size_t>(pressed)], feedback);
+        // In the same input event: the rule sees the press that disabled it.
+        sync_host_buttons();
+    }
 }
 
 void SourcesScreen::run_host(HostAct act, ui::Feedback &feedback)
@@ -863,11 +925,6 @@ void SourcesScreen::run_host(HostAct act, ui::Feedback &feedback)
     }
     feedback.play(done ? audio::Cue::select : audio::Cue::error);
     sync_hosts();
-    // The menu stays on the same action where it still applies.
-    const auto rows = host_rows();
-    const auto at = std::find(rows.begin(), rows.end(), act);
-    if (at != rows.end())
-        host_action_ = static_cast<int>(at - rows.begin());
 }
 
 void SourcesScreen::draw_addresses(ui::Canvas &canvas) const
@@ -918,26 +975,37 @@ void SourcesScreen::draw_addresses(ui::Canvas &canvas) const
             labels.emplace_back(tr("Edit address"), "");
             break;
         case HostAct::up:
-            labels.emplace_back(tr("Move up"), "");
+            labels.emplace_back(tr("Move up"), i < host_buttons_.buttons.size() &&
+                                                       !host_buttons_.buttons[i].enabled
+                                                   ? tr("Already at the top")
+                                                   : "");
             break;
         case HostAct::down:
-            labels.emplace_back(tr("Move down"), "");
+            labels.emplace_back(tr("Move down"), i < host_buttons_.buttons.size() &&
+                                                         !host_buttons_.buttons[i].enabled
+                                                     ? tr("Already at the bottom")
+                                                     : "");
             break;
         case HostAct::toggle:
             labels.emplace_back(tr(host->enabled ? "Turn off" : "Turn on"), "");
             break;
         case HostAct::check:
-            labels.emplace_back(tr("Check now"), "");
+            labels.emplace_back(tr("Check now"), i >= host_buttons_.buttons.size() ? ""
+                                                 : host_buttons_.buttons[i].busy ? tr("Checking…")
+                                                 : !host_buttons_.buttons[i].enabled
+                                                     ? tr("The address is off")
+                                                     : "");
             break;
         case HostAct::remove:
             labels.emplace_back(
-                tr(confirm_remove_ && host_menu_ && static_cast<int>(i) == host_action_
+                tr(confirm_remove_ && host_menu_ && static_cast<int>(i) == host_buttons_.focus()
                        ? "Press Cross again to remove"
                        : "Remove address"),
                 "");
             break;
         }
-    draw_menu(canvas, theme, left, width, top, labels, host_menu_ ? host_action_ : -1);
+    draw_menu(canvas, shared_, left, width, top, labels, host_menu_ ? host_buttons_.focus() : -1,
+              &host_buttons_.buttons);
 }
 
 void SourcesScreen::update(float dt)
@@ -968,15 +1036,22 @@ void SourcesScreen::update(float dt)
             host_menu_ = confirm_remove_ = false;
         }
     }
+    // Shown with the menu closed too: the rows always say the focused address's state.
+    if (in_addresses() && host_buttons_key() != host_buttons_seen_)
+        sync_host_buttons(); // a check ending, another address focused, a change elsewhere
     if (in_menu() && (focused_id() != menu_source_ || menu_rows().empty()))
         close_menu();
     model.view.focused_source = list_.focus();
-    list_.set_active(!in_menu());
+    list_.set_active(!in_menu() && shared_.screen_focused);
+    list_.style.highlight.kind = kit_highlight(!in_menu() && shared_.screen_focused);
     list_.style.reduced_motion = shared_.settings.reduced_motion;
     list_.update(dt);
     user_agents_.style.reduced_motion = shared_.settings.reduced_motion;
     user_agents_.update(dt);
-    addresses_.set_active(!host_menu_);
+    addresses_.set_active(!host_menu_ && shared_.screen_focused);
+    addresses_.style.highlight.kind = kit_highlight(!host_menu_ && shared_.screen_focused);
+    user_agents_.set_active(shared_.screen_focused);
+    user_agents_.style.highlight.kind = kit_highlight(shared_.screen_focused);
     addresses_.style.reduced_motion = shared_.settings.reduced_motion;
     addresses_.update(dt);
 }
@@ -1014,7 +1089,7 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
         return;
     }
     ui::text(draw, fonts.semibold, tr("WHERE THE CHANNELS COME FROM"), kMargin, 162, 18,
-             tone::accent, gfx::Align::left, 4);
+             tone::accent_text, gfx::Align::left, 4);
     ui::text(draw, fonts.display, tr("Sources"), kMargin - 3, 224, 60, theme.text);
     list_.draw(canvas);
     const auto focused = list_.row_rect(list_.focus());
@@ -1154,7 +1229,7 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
             labels.emplace_back(tr("Remove source"), "");
             break;
         }
-    draw_menu(canvas, theme, left, width, top, labels, in_menu() ? action_ : -1);
+    draw_menu(canvas, shared_, left, width, top, labels, in_menu() ? action_ : -1);
 }
 
 int SourcesScreen::hints(ui::Hint *out, int capacity) const

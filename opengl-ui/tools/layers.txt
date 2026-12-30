@@ -63,6 +63,7 @@ widgets/tokens      widgets # Dusk extended: colours, sizes, pace
 widgets/*           widgets # components: never a presenter or Model
 
 status_text         presenter   # status and notice codes, worded
+focus_memory        presenter   # keyed by item ids from Model
 
 i18n                i18n
 translations        i18n
@@ -194,3 +195,5 @@ allow model_parental.cpp -> tr( x4  # keyboard prompts; the IME leaves Model in 
 forbid iptv_ime_ store net domain  # the keyboard belongs to the interface
 forbid Color::rgb( ui widgets presenter  # colours are tokens (3e)
 allow widgets/tokens.cpp -> Color::rgb( x1  # the one place a colour is made
+forbid tone::swatch( ui widgets presenter  # a colour from data, never an interface colour (3f)
+allow player_sheet.cpp -> tone::swatch( x1  # the subtitle colours it offers

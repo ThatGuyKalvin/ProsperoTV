@@ -4,6 +4,7 @@
 #include "tv/i18n.hpp"
 #include "tv/multiview.hpp"
 #include "tv/draw.hpp"
+#include "tv/widgets/focus.hpp"
 #include "tv/channel_text.hpp"
 #include "ui/glyphs.hpp"
 #include <algorithm>
@@ -159,8 +160,9 @@ void Multiview::draw(ui::Canvas &canvas) const
     {
         const Rect tile{48 + (width + gap) * (i % 2), top + (height + gap) * (i / 2), width,
                         height};
-        list.bordered_rect(tile, 12, tone::multiview_tile, i == selected_ ? 4 : 1,
-                           i == selected_ ? tone::accent : tone::multiview_line);
+        if (i == selected_)
+            draw_focus(list, tile, 12, FocusKind::large, shared_.focus_pop.value());
+        list.bordered_rect(tile, 12, tone::multiview_tile, 1, tone::multiview_line);
         const Rect picture{tile.x + 8, tile.y + 8, tile.w - 16, tile.h - 65};
         const auto texture = previews_[i].find(channels_[i]);
         if (texture.id)
@@ -186,7 +188,7 @@ void Multiview::draw(ui::Canvas &canvas) const
                              : previews_[i].finished() && texture.id ? tr("Ended")
                                                                      : "";
         ui::text(list, fonts.regular, status, tile.x + tile.w - 18, tile.y + tile.h - 22, 20,
-                 tone::accent, gfx::Align::right);
+                 tone::accent_text, gfx::Align::right);
     }
     const ui::Hint hints[] = {
         {ui::Button::cross, tr("Full screen")},

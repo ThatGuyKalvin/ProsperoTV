@@ -23,6 +23,7 @@ extern const Color panel_lit; // the tile in focus
 extern const Color cream;     // text, and the one main action
 extern const Color ink;       // text on cream and on the accent
 extern const Color accent;    // orange: one per region
+extern const Color accent_text; // accent text under 24 px: AA on the brightest sky
 extern const Color ember;     // the light the focus gives off
 extern const Color wine;      // the dark half of that light
 extern const Color good;
@@ -109,6 +110,7 @@ extern const Color multiview_tile;
 extern const Color multiview_line;
 extern const Color vod_panel;
 // A colour that is data, such as the subtitle colour a row offers; never an interface colour.
+// Only player_sheet.cpp calls it (tools/layers.txt).
 Color swatch(std::uint32_t rgb);
 } // namespace tone
 

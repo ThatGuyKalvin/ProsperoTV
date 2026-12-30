@@ -4,11 +4,13 @@
 
 #pragma once
 
+#include "tv/focus_memory.hpp"
+
 namespace ptv
 {
 
 // Made once beside the Model and given to every App by reference. It never
-// points into an App; focus memory, messages and art move in later.
+// points into an App; messages and art move in later.
 class UiSession
 {
   public:
@@ -17,6 +19,7 @@ class UiSession
     UiSession &operator=(const UiSession &) = delete;
 
     // An App calls these from its constructor and destructor; one at a time.
+    // A second App is logged once (and asserted in debug builds).
     void attach();
     void detach();
     bool attached() const
@@ -28,9 +31,14 @@ class UiSession
     {
         return menus_;
     }
+    // A new Model (main, after a restore): nothing here may name the old one's items.
+    void reset();
+
+    FocusMemory focus;
 
   private:
     bool attached_ = false;
+    bool warned_ = false;
     unsigned menus_ = 0;
 };
 

@@ -20,7 +20,7 @@ class ShareSheet
     {
         return open_;
     }
-    void handle(const InputFrame &input);
+    void handle(const InputFrame &input, ui::Feedback &feedback);
     void draw(ui::Canvas &canvas) const;
     StorageRequest take_request();
 

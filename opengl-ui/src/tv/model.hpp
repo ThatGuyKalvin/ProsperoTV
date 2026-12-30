@@ -590,7 +590,12 @@ class Model final : private jobs::Policy
     void set_quality(unsigned quality);
     // A query or a filter narrows the list.
     bool filtering() const;
+    // In Favorites it keeps Live TV's category chip, as Back does.
     void clear_filters();
+    // A query or a filter other than the category chip: what Back clears. The chip is a
+    // choice, and Back never undoes one.
+    bool narrowed() const;
+    void clear_narrowing();
     // Opens the console keyboard for the search text.
     bool ask_query();
 

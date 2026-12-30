@@ -753,6 +753,7 @@ class Preview
             return false;
         }
         model_ = std::make_unique<ptv::Model>(options_.data);
+        session_.reset();     // as on the console: the restored library has its own items
         model_->view.tab = 5; // back to Settings
         model_->sleep_timer = sleep_timer;
         model_->resume_last(false);

@@ -4,6 +4,7 @@
 #include "tv/i18n.hpp"
 #include "tv/guide_sheet.hpp"
 #include "tv/draw.hpp"
+#include "tv/widgets/focus.hpp"
 #include "tv/platform.hpp"
 #include <algorithm>
 
@@ -68,13 +69,29 @@ void GuideSheet::handle(const InputFrame &input, ui::Feedback &feedback)
         const unsigned count = jobs_ ? static_cast<unsigned>(jobs.size()) : 5u;
         if (input.is_pressed(Action::back) || input.is_pressed(Action::menu))
         {
-            actions_ = jobs_ = false;
+            // Up one level: Scheduled programmes to the actions, on its own row.
+            if (jobs_ && input.is_pressed(Action::back))
+            {
+                jobs_ = false;
+                actions_ = true;
+                action_row_ = 2;
+            }
+            else
+                actions_ = jobs_ = false;
+            feedback.play(audio::Cue::back);
             return;
         }
-        if (input.nav == Direction::up && action_row_)
-            --action_row_;
-        if (input.nav == Direction::down && action_row_ + 1 < count)
-            ++action_row_;
+        if (input.nav == Direction::up || input.nav == Direction::down)
+        {
+            const bool up = input.nav == Direction::up;
+            if (up ? action_row_ > 0 : action_row_ + 1 < count)
+            {
+                action_row_ = up ? action_row_ - 1 : action_row_ + 1;
+                feedback.play(audio::Cue::focus);
+            }
+            else if (!input.nav_repeat)
+                feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
+        }
         action_row_ = std::min(action_row_, count ? count - 1 : 0);
         if (input.is_pressed(Action::confirm))
         {
@@ -178,12 +195,12 @@ void GuideSheet::draw(ui::Canvas &canvas) const
     list.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::night.with_alpha(0.98f));
     ui::text(list, fonts.display, tr("Programme guide"), kMargin, 155, 48, theme.text);
     ui::text(list, fonts.semibold, programme_time(time_, true), kWidth - kMargin, 155, 27,
-             tone::accent, gfx::Align::right);
+             tone::accent_text, gfx::Align::right);
     ui::text(list, fonts.regular, model.guide_status(), kMargin, 205, 22, theme.text_muted);
     if (!model.query().empty())
         ui::text(list, fonts.regular,
                  tr("Search: ") + model.query() + tr(" (channels or programmes on now)"), kMargin,
-                 245, 22, tone::accent);
+                 245, 22, tone::accent_text);
     for (int tick = 0; tick <= 4; ++tick)
     {
         const float x = kTimeX + kTimeWidth * static_cast<float>(tick) / 4;
@@ -203,7 +220,7 @@ void GuideSheet::draw(ui::Canvas &canvas) const
                  22, theme.text);
         list.rounded_rect({kTimeX, y, kTimeWidth, kRowHeight - 5}, 8, kWhite.with_alpha(0.025f));
         const auto programmes = model.guide().programmes(channel.id);
-        bool any = false;
+        bool any = false, ringed = false;
         for (const auto &p : programmes)
         {
             const auto end = p.end > p.start ? p.end : p.start + 1800;
@@ -220,8 +237,12 @@ void GuideSheet::draw(ui::Canvas &canvas) const
                              static_cast<float>(kWindow);
             const Rect cell{x + 1, y, std::max(1.0f, right - x - 3), kRowHeight - 5};
             const bool active = focus && p.start <= time_ && time_ < end;
-            list.bordered_rect(cell, 8, kWhite.with_alpha(active ? 0.2f : 0.08f), active ? 2 : 0,
-                               active ? tone::cream : kClear);
+            if (active && !actions_ && !jobs_ && shared_.sheet_focused)
+            {
+                draw_focus(list, cell, 8, FocusKind::small, shared_.focus_pop.value());
+                ringed = true;
+            }
+            list.rounded_rect(cell, 8, kWhite.with_alpha(active ? 0.2f : 0.08f));
             if (cell.w > 32)
             {
                 const auto &title = face_for(fonts, fonts.regular, p.title);
@@ -229,6 +250,10 @@ void GuideSheet::draw(ui::Canvas &canvas) const
                          theme.text);
             }
         }
+        // Nothing on at the focused time: the ring goes round the row's strip.
+        if (focus && !ringed && !actions_ && !jobs_ && shared_.sheet_focused)
+            draw_focus(list, {kTimeX, y, kTimeWidth, kRowHeight - 5}, 8, FocusKind::small,
+                       shared_.focus_pop.value());
         if (!any)
             ui::text(list, fonts.regular, tr("No programme information"), kTimeX + 14, y + 40, 21,
                      theme.text_muted);
@@ -252,7 +277,7 @@ void GuideSheet::draw(ui::Canvas &canvas) const
                                     : p->start > now                  ? tr("   Upcoming")
                                                      : tr("   Archive unavailable"));
         ui::text(list, fonts.regular, status, kMargin, 890, 22,
-                 available ? tone::accent : theme.text_muted);
+                 available ? tone::accent_text : theme.text_muted);
         const auto &body = face_for(fonts, fonts.regular, p->description);
         ui::text(list, body, body.font->fit(p->description, 21, kWidth - 2 * kMargin), kMargin, 926,
                  21, theme.text_muted);
@@ -293,7 +318,12 @@ void GuideSheet::draw(ui::Canvas &canvas) const
         {
             const float y = 350 + static_cast<float>(i - top) * 68;
             if (i == action_row_)
+            {
+                if (shared_.sheet_focused)
+                    draw_focus(list, {448, y - 33, 1078, 56}, 8, FocusKind::stacked,
+                               shared_.focus_pop.value());
                 list.rounded_rect({448, y - 33, 1078, 56}, 8, kWhite.with_alpha(0.16f));
+            }
             std::string label;
             if (jobs_)
             {

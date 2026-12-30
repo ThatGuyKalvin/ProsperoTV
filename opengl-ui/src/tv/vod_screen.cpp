@@ -5,6 +5,7 @@
 #include "tv/vod_screen.hpp"
 #include "tv/category_path.hpp"
 #include "tv/draw.hpp"
+#include "tv/widgets/focus.hpp"
 #include <chrono>
 #include <algorithm>
 #include <map>
@@ -558,6 +559,9 @@ void VodScreen::draw(ui::Canvas &canvas) const
     const auto &fonts = canvas.fonts;
     auto &draw = canvas.list;
     const auto &theme = shared_.theme;
+    // The one ring: on the list's item unless a panel or the letters have the focus.
+    const bool ringed =
+        shared_.screen_focused && !filters_open_ && !details_open_ && !letters_focused_;
     const auto white = theme.text;
     const auto muted = theme.text_muted;
     const auto accent = tone::accent;
@@ -568,8 +572,8 @@ void VodScreen::draw(ui::Canvas &canvas) const
                                 : view.vod_kind == 1 ? tr("TV shows")
                                                      : view.vod_series_name;
     const auto &face = title_face(fonts, heading);
-    ui::text(draw, fonts.semibold, tr("YOUR LIBRARY"), kMargin, 163, 17, accent, gfx::Align::left,
-             3);
+    ui::text(draw, fonts.semibold, tr("YOUR LIBRARY"), kMargin, 163, 17, tone::accent_text,
+             gfx::Align::left, 3);
     ui::text(draw, face, face.font->fit(readable(face, heading), 46, 1180), kMargin, 219, 46,
              white);
     std::string location = view.vod_category.empty() ? tr("All categories") : view.vod_category;
@@ -588,8 +592,9 @@ void VodScreen::draw(ui::Canvas &canvas) const
     const auto poster = [&](const Row &row, Rect box, bool selected)
     {
         const auto colors = art_colors(row.text);
-        draw.bordered_rect(box, 12, panel, selected ? 3.5f : 1.0f,
-                           selected ? theme.focus : theme.outline);
+        if (selected && ringed)
+            draw_focus(draw, box, 12, FocusKind::large, shared_.focus_pop.value());
+        draw.bordered_rect(box, 12, panel, 1.0f, theme.outline);
         ImageTexture image;
         if (shows_a_title(row))
         {
@@ -631,8 +636,9 @@ void VodScreen::draw(ui::Canvas &canvas) const
             const auto &row = rows_[i];
             const bool selected = view.vod_focus == i;
             const Rect box{kMargin + i * 880.0f, 352, 848, 450};
-            draw.bordered_rect(box, 24, selected ? lit : panel, selected ? 3 : 1,
-                               selected ? theme.focus : theme.outline);
+            if (selected && ringed)
+                draw_focus(draw, box, 24, FocusKind::large, shared_.focus_pop.value());
+            draw.bordered_rect(box, 24, selected ? lit : panel, 1, theme.outline);
             for (int n = 2; n >= 0; --n)
                 draw.bordered_rect({box.x + 518 + n * 37.0f, box.y + 65 + n * 24.0f, 142, 208}, 8,
                                    n == 0 ? tone::wine : tone::panel_lit, 1,
@@ -687,7 +693,8 @@ void VodScreen::draw(ui::Canvas &canvas) const
                 plot = tr("Open this collection to explore its titles.");
             }
             const auto &meta = face_for(fonts, fonts.regular, metadata);
-            ui::paragraph(draw, meta, readable(meta, metadata), 1352, 497, 21, 440, 30, accent, 2);
+            ui::paragraph(draw, meta, readable(meta, metadata), 1352, 497, 21, 440, 30,
+                          tone::accent_text, 2);
             const auto &body = face_for(fonts, fonts.regular, plot);
             ui::paragraph(draw, body, readable(body, plot), 1352, 584, 24, 440, 35, muted, 6);
             ui::text(draw, fonts.semibold,
@@ -707,14 +714,16 @@ void VodScreen::draw(ui::Canvas &canvas) const
             const auto &row = rows_[i];
             const float y = 288 + (i - top_) * 85.0f;
             const bool selected = i == view.vod_focus;
-            draw.bordered_rect({kMargin, y, 1110, 75}, 12, selected ? lit : panel,
-                               selected ? 2 : 0, theme.focus);
+            if (selected && ringed)
+                draw_focus(draw, {kMargin, y, 1110, 75}, 12, FocusKind::stacked,
+                           shared_.focus_pop.value());
+            draw.rounded_rect({kMargin, y, 1110, 75}, 12, selected ? lit : panel);
             const auto &font = face_for(fonts, fonts.semibold, row.text);
             ui::text(draw, font, font.font->fit(readable(font, row.text), 25, 1040), kMargin + 24,
                      y + 46, 25, selected ? white : muted);
         }
         if (const auto *row = focused(); row && shows_a_title(*row))
-            poster(*row, {1350, 300, 350, 470}, true);
+            poster(*row, {1350, 300, 350, 470}, false); // a preview: the focus is on the row
     }
     if (rows_.empty())
         ui::text(draw, fonts.regular,
@@ -743,6 +752,9 @@ void VodScreen::draw_letters(ui::Canvas &canvas) const
         const float y = kLetterTop + letter * kLetterPitch;
         const bool available = letter_starts_[letter] >= 0;
         const bool active = available && letter == selected;
+        if (active && letters_focused_ && shared_.screen_focused)
+            draw_focus(draw, {kLetterX - 17, y - 12, 34, 25}, 8, FocusKind::small,
+                       shared_.focus_pop.value());
         if (active)
             draw.rounded_rect({kLetterX - 15, y - 10, 30, 21}, 7,
                               letters_focused_ ? accent : kWhite.with_alpha(0.16f));
@@ -874,8 +886,9 @@ void VodScreen::draw_filters(ui::Canvas &canvas) const
     for (int i = 0; i < 3; ++i)
     {
         const float y = 310 + i * 105.0f;
-        list.bordered_rect({270, y, 1380, 86}, 12, kWhite.with_alpha(0.05f),
-                           filter_focus_ == i ? 2 : 0, tone::accent);
+        if (filter_focus_ == i && shared_.screen_focused)
+            draw_focus(list, {270, y, 1380, 86}, 12, FocusKind::stacked, shared_.focus_pop.value());
+        list.rounded_rect({270, y, 1380, 86}, 12, kWhite.with_alpha(0.05f));
         const auto &face = face_for(canvas.fonts, canvas.fonts.regular, values[i]);
         ui::text(list, face, face.font->fit(readable(face, values[i]), 28, 1280), 300, y + 54, 28,
                  kWhite);
@@ -913,7 +926,7 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
              : std::string("  /  ") + tr("Rating") + " " + details.rating + " / 10");
     const auto &summary_face = face_for(canvas.fonts, canvas.fonts.regular, summary);
     ui::text(list, summary_face, summary_face.font->fit(readable(summary_face, summary), 24, 1560),
-             140, 230, 24, tone::accent);
+             140, 230, 24, tone::accent_text);
     const auto urls = image_urls();
     const auto image = urls.empty() ? ImageTexture{} : shared_.images.find(urls.front());
     const Rect cover{140, 270, 320, 480};
