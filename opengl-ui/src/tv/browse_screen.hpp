@@ -10,6 +10,7 @@
 #include "ui/components/tabs.hpp"
 #include "ui/glyphs.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -25,7 +26,6 @@ class BrowseScreen
         play,     // a channel was queued in the model
         selected, // a channel was chosen for multiview; no foreground playback
         search,   // open the search sheet
-        go_live,  // the favorites list is empty: go and find some
         sources,  // there is no source yet: go and add one
     };
 
@@ -43,6 +43,11 @@ class BrowseScreen
     bool back(ui::Feedback &feedback);
     // Up here goes to the tab bar.
     bool at_top() const;
+    // False when nothing on the screen can hold the focus (Favorites empty with no search).
+    bool takes_focus() const;
+    std::string search_key() const;
+    // What narrows the list, as the heading writes it after SEARCH.
+    std::string search_summary() const;
     void update(float dt);
     void draw(ui::Canvas &canvas) const;
     int hints(ui::Hint *out, int capacity) const;
@@ -90,6 +95,16 @@ class BrowseScreen
     void draw_hero_art(ui::Canvas &canvas, const iptv::ChannelView &channel, float alpha) const;
     void draw_list_header(ui::Canvas &canvas) const;
     void draw_waiting(ui::Canvas &canvas) const;
+    // FocusMemory (in UiSession): the screen and row the focus is kept under.
+    const char *memory_screen() const;
+    std::string memory_row() const;
+    void remember_focus();
+    // The remembered place in the current row, if any. False when there is none.
+    bool restore_focus();
+    // Rows between the top of the view and the focused one.
+    int view_offset() const;
+    // Focus on index with `offset` rows above it in the view, as far as the list allows.
+    void place(int index, int offset);
 
     Shared &shared_;
     ui::GridView grid_;
@@ -104,8 +119,15 @@ class BrowseScreen
     bool selection_mode_ = false;
     Zone zone_ = Zone::grid;
     unsigned seen_revision_ = 0;
+    // The search the list was last narrowed by: a new one opens at its first result.
+    std::string seen_search_;
     bool keep_place_ = false; // the list is about to lose the focused channel: stay put
     std::string focused_id_;
+    FocusSpot remembered_; // what remember_focus() last wrote
+    // The row it was written for, to skip building the key when nothing moved.
+    std::int64_t remembered_source_ = -1;
+    int remembered_group_ = -1;
+    std::string remembered_category_;
     float age_ = 10.0f;
     // The hero changes hands when the focus moves: the channel that leaves
     // and how far along the hand-over is.

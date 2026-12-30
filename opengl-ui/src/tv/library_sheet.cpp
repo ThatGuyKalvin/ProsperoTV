@@ -6,6 +6,7 @@
 #include "tv/library_sheet.hpp"
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
+#include "tv/widgets/focus.hpp"
 #include "tv/category_path.hpp"
 #include "iptv_ime.h"
 
@@ -34,6 +35,7 @@ LibrarySheet::LibrarySheet(Shared &shared) : shared_(shared)
     list_.style.row_height = 72;
     list_.style.title_size = 24;
     list_.style.entrance_step = 0;
+    list_.style.highlight.kind = ui::HighlightKind::ring; // the one focus ring
     list_.set_bounds({400, 245, 1120, 640});
 }
 
@@ -455,6 +457,8 @@ void LibrarySheet::draw_number_pad(ui::Canvas &canvas) const
     {
         const float x = 630.0f + static_cast<float>(i % 3) * 220.0f;
         const float y = 330.0f + static_cast<float>(i / 3) * 108.0f;
+        if (i == number_key_ && shared_.sheet_focused)
+            draw_focus(draw, {x, y, 200, 88}, 16, FocusKind::small, shared_.focus_pop.value());
         draw.rounded_rect({x, y, 200, 88}, 16,
                           i == number_key_ ? tone::accent : shared_.theme.surface);
         ui::text(draw, fonts.semibold, keys[i], x + 100, y + 56, 30,
@@ -470,6 +474,8 @@ void LibrarySheet::update(float dt)
 {
     if (open_ && (dirty_ || seen_revision_ != shared_.model.revision()))
         sync();
+    list_.set_active(shared_.sheet_focused);
+    list_.style.highlight.kind = kit_highlight(shared_.sheet_focused);
     list_.style.reduced_motion = shared_.settings.reduced_motion;
     list_.update(dt);
 }

@@ -1132,7 +1132,8 @@ void Model::rebuild_visible()
     {
         if ((marks_[index] & 4u) != 0)
             continue;
-        if (!provider_category_.empty())
+        // Live TV's category chip; Favorites is a list of its own, narrowed by a search only.
+        if (!provider_category_.empty() && group_ != Group::favorites)
         {
             const auto channel = catalog_[index];
             bool matches = category_belongs(channel.group_title, provider_category_);
@@ -1322,8 +1323,8 @@ void Model::set_quality(unsigned quality)
 
 bool Model::filtering() const
 {
-    return !provider_category_.empty() || !query_.empty() || !country_.empty() ||
-           !category_.empty() || !language_.empty() || quality_ != kQualityAny;
+    return (!provider_category_.empty() && group_ != Group::favorites) || !query_.empty() ||
+           !country_.empty() || !category_.empty() || !language_.empty() || quality_ != kQualityAny;
 }
 
 void Model::clear_filters()
@@ -1332,7 +1333,27 @@ void Model::clear_filters()
         return;
     iptv_ime_cancel();
     query_.clear();
-    provider_category_.clear();
+    if (group_ != Group::favorites) // Live TV's chip, which Favorites leaves alone
+        provider_category_.clear();
+    country_.clear();
+    category_.clear();
+    language_.clear();
+    quality_ = kQualityAny;
+    rebuild_visible();
+}
+
+bool Model::narrowed() const
+{
+    return !query_.empty() || !country_.empty() || !category_.empty() || !language_.empty() ||
+           quality_ != kQualityAny;
+}
+
+void Model::clear_narrowing()
+{
+    if (!narrowed())
+        return;
+    iptv_ime_cancel();
+    query_.clear();
     country_.clear();
     category_.clear();
     language_.clear();

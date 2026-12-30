@@ -6,6 +6,7 @@
 #include "host_platform.hpp"
 #include "host_preview.hpp"
 #include "large_list.hpp"
+#include "tv/widgets/focus.hpp"
 #include "tv/app.hpp"
 #include "tv/i18n.hpp"
 #include "tv/library.hpp"
@@ -273,6 +274,7 @@ class AppTest : public ::testing::Test
     void use_playlist(const std::string &text)
     {
         app_.reset();
+        session_.focus.clear(); // as a fresh launch would find it
         std::ofstream(playlist_) << text;
         model_->refresh();
         // A large list takes its time: three minutes at most.
@@ -914,7 +916,7 @@ TEST_F(AppTest, TheMenuComesBackWhereItWas)
     EXPECT_EQ(request.channel_id, focused);
 }
 
-TEST_F(AppTest, ShouldersTurnTheTabsAndCircleLeadsLiveTv)
+TEST_F(AppTest, ShouldersTurnTheTabsAndCircleGoesUpToTheTabBar)
 {
     press(Action::page_next);
     EXPECT_EQ(app_->tab(), 2);
@@ -935,9 +937,10 @@ TEST_F(AppTest, ShouldersTurnTheTabsAndCircleLeadsLiveTv)
     press(Action::confirm);
     EXPECT_EQ(app_->tab(), 6);
     EXPECT_FALSE(frame_.scene.empty());
+    // Back goes up to the tab bar, never to another tab.
     press(Action::back);
-    EXPECT_EQ(app_->tab(), 1);
-    EXPECT_EQ(model_->group(), ptv::Group::all);
+    EXPECT_EQ(app_->tab(), 6);
+    EXPECT_TRUE(app_->tabs_focused());
 }
 
 TEST_F(AppTest, ArrowsReachTheTabBarFromTheTopOfEveryScreen)
@@ -954,9 +957,7 @@ TEST_F(AppTest, ArrowsReachTheTabBarFromTheTopOfEveryScreen)
     move(Direction::right);
     EXPECT_EQ(app_->tab(), 3);
     EXPECT_EQ(model_->group(), ptv::Group::favorites);
-    move(Direction::down);
-    EXPECT_FALSE(app_->tabs_focused());
-    move(Direction::up); // an empty Favorites list is its own top
+    move(Direction::down); // an empty Favorites list has nothing to focus
     EXPECT_TRUE(app_->tabs_focused());
     move(Direction::left);
     move(Direction::left);
@@ -966,12 +967,16 @@ TEST_F(AppTest, ArrowsReachTheTabBarFromTheTopOfEveryScreen)
     ptv::PlayRequest request;
     EXPECT_FALSE(model_->take_play_request(&request)); // OK only went back into the list
 
-    // Back on Live TV with nothing left to undo goes to the bar, and back again.
+    // Back goes up a level at a time: the chips, the tab bar, then nothing.
+    press(Action::back);
+    EXPECT_FALSE(app_->tabs_focused());
     press(Action::back);
     EXPECT_TRUE(app_->tabs_focused());
     press(Action::back);
-    EXPECT_FALSE(app_->tabs_focused());
+    EXPECT_TRUE(app_->tabs_focused());
     EXPECT_EQ(app_->tab(), 1);
+    move(Direction::down);
+    EXPECT_FALSE(app_->tabs_focused());
 
     // Settings: only Up from its first row leaves it.
     move(Direction::up);
@@ -1044,9 +1049,11 @@ TEST_F(AppTest, SquareStarsAndTheFavoritesTabListsIt)
     EXPECT_EQ(model_->view.focused_channel, model_->channel(1).id);
     press(Action::west);
     EXPECT_EQ(model_->visible_count(), 0u);
-    // An empty list offers the way back to Live TV.
+    // An empty list has nothing to focus: the tab bar holds it, and Cross stays there.
+    EXPECT_TRUE(app_->tabs_focused());
     press(Action::confirm);
-    EXPECT_EQ(app_->tab(), 1);
+    EXPECT_EQ(app_->tab(), 3);
+    EXPECT_TRUE(app_->tabs_focused());
 }
 
 TEST_F(AppTest, TheListsAreReachedFromTheTopRow)
@@ -1085,7 +1092,9 @@ TEST_F(AppTest, TheListsAreReachedFromTheTopRow)
     EXPECT_EQ(model_->visible_count(), 60u);
 }
 
-TEST_F(AppTest, BackGoesToTheTopThenToTheFirstList)
+// Back keeps the focus (UX: Back returns one layer and keeps the focus where it was): onto the
+// chips, then the tab bar; the chip stays chosen and the list does not jump to its top.
+TEST_F(AppTest, BackGoesToTheChipsThenToTheTabBar)
 {
     move(Direction::up);
     move(Direction::right);
@@ -1097,12 +1106,15 @@ TEST_F(AppTest, BackGoesToTheTopThenToTheFirstList)
     move(Direction::down);
     move(Direction::down);
     move(Direction::right);
-    EXPECT_EQ(model_->view.focused_channel, model_->channel(model_->visible(6)).id);
-    for (int presses = 0; presses < 4 && !model_->provider_category().empty(); ++presses)
-        press(Action::back); // to the top of the list, onto the chips, to All
-    EXPECT_TRUE(model_->provider_category().empty());
-    EXPECT_EQ(model_->group(), ptv::Group::all);
-    EXPECT_EQ(model_->visible_count(), 60u);
+    const std::string deep(model_->channel(model_->visible(6)).id);
+    EXPECT_EQ(model_->view.focused_channel, deep);
+    const std::string category = model_->provider_category();
+    press(Action::back); // onto the chips: the channel stays focused under them
+    EXPECT_EQ(model_->view.focused_channel, deep);
+    press(Action::back);
+    EXPECT_TRUE(app_->tabs_focused());
+    EXPECT_EQ(model_->provider_category(), category);
+    EXPECT_EQ(model_->view.focused_channel, deep);
 }
 
 TEST_F(AppTest, TheSearchDrawerNarrowsTheListBehindIt)
@@ -1383,8 +1395,9 @@ TEST_F(AppTest, TriangleFocusesTheSourceMenuUntilCircleOrLeft)
     press(Action::north);
     move(Direction::left);
     EXPECT_EQ(app_->tab(), 4);
-    press(Action::back); // From the list, Circle leads to Live TV as before.
-    EXPECT_NE(app_->tab(), 4);
+    press(Action::back); // From the list, Circle goes up to the tab bar.
+    EXPECT_EQ(app_->tab(), 4);
+    EXPECT_TRUE(app_->tabs_focused());
 }
 
 TEST_F(AppTest, SourceMenuEditIsTheFirstRow)
@@ -1398,8 +1411,9 @@ TEST_F(AppTest, SourceMenuEditIsTheFirstRow)
     EXPECT_EQ(host::keyboard_title(), "Playlist address");
     host::cancel_keyboard();
     idle();
-    press(Action::back); // The menu closed for the form: Circle leaves the tab.
-    EXPECT_NE(app_->tab(), 4);
+    press(Action::back); // nothing open: Circle goes up to the tab bar
+    EXPECT_EQ(app_->tab(), 4);
+    EXPECT_TRUE(app_->tabs_focused());
 }
 
 TEST_F(AppTest, SourceMenuRemoveTakesOneCross)
@@ -1437,8 +1451,9 @@ TEST_F(AppTest, SourceShortcutsDoNothingOnSources)
     EXPECT_EQ(model_->saved_source(2)->schedule, before.schedule);
     EXPECT_EQ(model_->guide_timing(2), (std::pair{0, 0}));
     EXPECT_EQ(host::keyboard_requests(), 0);
-    press(Action::back); // No panel opened: Circle leads to Live TV.
-    EXPECT_NE(app_->tab(), 4);
+    press(Action::back); // nothing open: Circle goes up to the tab bar
+    EXPECT_EQ(app_->tab(), 4);
+    EXPECT_TRUE(app_->tabs_focused());
 }
 
 TEST_F(AppTest, RowsThatAreNotSourcesKeepTheirCross)
@@ -1690,6 +1705,10 @@ TEST_F(AppTest, ServerAddressSheetEditsTheListWithoutReloadingTheChannels)
     EXPECT_EQ(live(), (std::vector<std::string>{kC, kA, kPanel}));
     EXPECT_EQ(model_->saved_source(3)->url, kC);
     EXPECT_EQ(model_->xtream_server(), kC);
+    // At the top Move up disabled itself and kept the focus: a second Cross moves nothing and
+    // never reaches Move down.
+    press(Action::confirm);
+    EXPECT_EQ(live(), (std::vector<std::string>{kC, kA, kPanel}));
     press(Action::back);
 
     // Off and on again (kC, now first: Edit, Move down, Turn off).
@@ -1754,7 +1773,25 @@ TEST_F(AppTest, ServerAddressSheetEditsTheListWithoutReloadingTheChannels)
     ASSERT_FALSE(hosts.empty());
     EXPECT_EQ(hosts[0].health, ptv::HostHealth::unhealthy);
     EXPECT_EQ(hosts[0].last_error, "server error 503");
+    // The check over, Check now is no longer busy: a second Cross checks again.
+    host::set_host_status(kC, 502);
+    press(Action::confirm);
+    for (int i = 0; i < 400 && (model_->source_hosts_check(3).total || model_->probe_busy()); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_EQ(model_->source_hosts(3)[0].last_error, "server error 502");
     press(Action::back);
+    // With the menu closed its rows still say the focused address's state.
+    const auto &rows = app_->sources_screen().host_buttons().buttons;
+    ASSERT_EQ(rows.size(), 6u);    // Edit, Move up, Move down, Turn off, Check now, Remove
+    EXPECT_FALSE(rows[1].enabled); // kC is first
+    EXPECT_TRUE(rows[2].enabled);
+    move(Direction::down); // kA, the last
+    EXPECT_TRUE(rows[1].enabled);
+    EXPECT_FALSE(rows[2].enabled);
+    move(Direction::up);
     press(Action::back);
     EXPECT_EQ(app_->tab(), 4); // Circle closes the sheet first.
 }
@@ -2301,8 +2338,8 @@ TEST_F(AppTest, ProviderCategoriesAreBrowsableAndCanBeHiddenFromTheController)
     press(Action::confirm);
     EXPECT_EQ(model_->provider_category(), category);
     EXPECT_TRUE(app_->accepts_remote_search());
-    press(Action::back);
-    EXPECT_TRUE(model_->provider_category().empty());
+    press(Action::back); // up to the chips: Back never undoes the choice
+    EXPECT_EQ(model_->provider_category(), category);
 }
 
 TEST_F(AppTest, FavoriteFoldersCanBeCreatedAndAssignedFromTheController)
@@ -2618,6 +2655,7 @@ TEST_F(AppTest, AListOpenedDeepShowsItsTilesAtOnce)
 
     app_.reset();
     model_->view.focused_channel = model_->channel(model_->visible(2990)).id;
+    session_.focus.clear(); // a launch: the view's channel seeds the list
     make_app();
     EXPECT_EQ(position(), 2990);
     EXPECT_GT(frame_.scene.instances().size() * 10, at_the_top * 6);
@@ -2640,6 +2678,7 @@ TEST_F(AppTest, AListOfMoreThanAHundredThousandChannelsIsOneScreenAtATime)
     // Deep in the list at once.
     app_.reset();
     model_->view.focused_channel = model_->channel(model_->visible(100000)).id;
+    session_.focus.clear(); // a launch: the view's channel seeds the list
     make_app();
     EXPECT_EQ(position(), 100000);
     EXPECT_LT(frame_.scene.instances().size(), with_sixty * 2);
@@ -3485,6 +3524,789 @@ TEST_F(UiSession, StateSurvivesAPlaybackRoundTrip)
     EXPECT_EQ(model_->view.focused_channel, request.channel_id);
 }
 
+// 3f: one ring, and the place in a list, after playback too.
+class FocusRing : public AppTest
+{
+  protected:
+    unsigned rings() const
+    {
+        return ptv::count_focus_rings(frame_.scene) + ptv::count_focus_rings(frame_.overlay);
+    }
+    // The brightest ring's outline: 1 once it has fully arrived.
+    float ring_alpha() const
+    {
+        float alpha = 0.0f;
+        for (const auto *list : {&frame_.scene, &frame_.overlay})
+            for (const auto &item : list->instances())
+                if (ptv::is_focus_ring(item))
+                    alpha = std::max(alpha, item.border_color[3]);
+        return alpha;
+    }
+    // Where they are, for a failure's message.
+    std::string where() const
+    {
+        std::string out;
+        for (const auto *list : {&frame_.scene, &frame_.overlay})
+            for (const auto &item : list->instances())
+                if (ptv::is_focus_ring(item))
+                    out += " [" + std::to_string(static_cast<int>(item.rect[0])) + "," +
+                           std::to_string(static_cast<int>(item.rect[1])) + " " +
+                           std::to_string(static_cast<int>(item.rect[2])) + "x" +
+                           std::to_string(static_cast<int>(item.rect[3])) + "]";
+        return out;
+    }
+    // The memory's key for the list on screen: source, group, category.
+    std::string row() const
+    {
+        return std::to_string(model_->selected_source_id()) + "/" +
+               std::to_string(static_cast<int>(model_->group())) + "/" +
+               model_->provider_category();
+    }
+    int offset() const
+    {
+        const ptv::FocusSpot *spot = session_.focus.find("live", row());
+        return spot ? spot->offset : -1;
+    }
+    // The player starts and stops: the App goes, the session stays.
+    void play_and_return()
+    {
+        press(Action::confirm);
+        ptv::PlayRequest request;
+        ASSERT_TRUE(model_->take_play_request(&request));
+        make_app();
+        idle(30);
+    }
+};
+
+TEST_F(FocusRing, ExactlyOneRingPerFrame)
+{
+    // Every tab with its screen focused, then with the tab bar focused. A favorite keeps the
+    // Favorites tab from its empty state, which has nothing to focus (3i2).
+    model_->toggle_favorite(model_->visible(3));
+    for (int tab = 0; tab < 6; ++tab)
+    {
+        model_->view.tab = tab;
+        make_app();
+        idle(40);
+        EXPECT_EQ(rings(), 1u) << "tab " << tab << where();
+        for (int i = 0; i < 6 && !app_->tabs_focused(); ++i)
+            move(Direction::up);
+        idle(40);
+        ASSERT_TRUE(app_->tabs_focused()) << "tab " << tab;
+        EXPECT_EQ(rings(), 1u) << "tab bar over tab " << tab << where();
+    }
+    // A source's menu takes the ring from the list beside it.
+    model_->view.tab = 4;
+    make_app();
+    idle(40);
+    press(Action::north);
+    idle(40);
+    EXPECT_EQ(rings(), 1u) << "source menu" << where();
+    // The search drawer over Live TV keeps the one ring for itself.
+    model_->view.tab = 1;
+    make_app();
+    press(Action::north);
+    idle(40);
+    ASSERT_TRUE(app_->searching());
+    EXPECT_EQ(rings(), 1u) << "search" << where();
+    // The library and the guide hold the ring; an update offer over either takes it.
+    press(Action::back);
+    ASSERT_FALSE(app_->searching());
+    for (const Action sheet : {Action::touch, Action::r3})
+    {
+        make_app();
+        press(sheet, 40);
+        ASSERT_TRUE(sheet == Action::touch ? app_->library_open() : app_->guide_open());
+        EXPECT_FALSE(app_->screen_focused());
+        EXPECT_TRUE(app_->sheet_focused());
+        EXPECT_EQ(rings(), 1u) << "sheet " << static_cast<int>(sheet) << where();
+        host::offer_update(newer_version());
+        idle(40);
+        ASSERT_EQ(app_->update_sheet().stage(), Stage::offer);
+        EXPECT_FALSE(app_->sheet_focused());
+        EXPECT_EQ(rings(), 1u) << "update offer over sheet " << static_cast<int>(sheet) << where();
+        press(Action::back);
+    }
+    // The guide's Scheduled programmes holds the ring alone, on its job, not beside a
+    // programme.
+    {
+        const auto now = static_cast<std::int64_t>(ptv::platform::unix_time());
+        ptv::Programme later;
+        later.start = now + 3600;
+        later.end = now + 7200;
+        later.title = "Later";
+        ASSERT_TRUE(model_->schedule_programme(model_->visible(0), later, false));
+    }
+    make_app();
+    press(Action::r3, 40);
+    ASSERT_TRUE(app_->guide_open());
+    press(Action::menu);
+    move(Direction::down);
+    move(Direction::down);
+    press(Action::confirm, 40);
+    ASSERT_TRUE(app_->guide_sheet().in_jobs());
+    EXPECT_EQ(rings(), 1u) << "scheduled programmes" << where();
+    press(Action::back, 40); // up one level: Programme actions, on Scheduled programmes
+    EXPECT_TRUE(app_->guide_open());
+    EXPECT_TRUE(app_->guide_sheet().in_actions());
+    EXPECT_EQ(app_->guide_sheet().action_row(), 2u);
+    EXPECT_EQ(rings(), 1u) << "programme actions" << where();
+    // On demand's Filter and sort panel: its row's ring, none on the poster behind.
+    model_->view.tab = 2;
+    make_app();
+    press(Action::confirm, 40);
+    press(Action::r3, 40);
+    EXPECT_EQ(rings(), 1u) << "filter and sort" << where();
+    // The search drawer with a list open: the list's ring, not the field's too.
+    model_->view.tab = 1;
+    make_app();
+    press(Action::north, 40);
+    ASSERT_TRUE(app_->searching());
+    move(Direction::down);
+    press(Action::confirm, 40);
+    EXPECT_EQ(rings(), 1u) << "search with a list open" << where();
+    press(Action::back, 40);
+    press(Action::back, 40);
+    // The letters: the ring goes round the plate, off the tile.
+    make_app();
+    for (int i = 0; i < 6 && !app_->on_letters(); ++i)
+        move(Direction::right);
+    ASSERT_TRUE(app_->on_letters());
+    EXPECT_EQ(rings(), 1u) << "letters" << where();
+    // The chips.
+    make_app();
+    move(Direction::up);
+    ASSERT_FALSE(app_->tabs_focused());
+    EXPECT_EQ(rings(), 1u) << "chips" << where();
+    // Reduce motion: the same one ring.
+    ptv::Settings settings;
+    settings.reduced_motion = true;
+    app_.reset();
+    app_ = std::make_unique<ptv::App>(*model_, session_, font_set().fonts, 7u, settings, "test");
+    idle(2);
+    EXPECT_EQ(rings(), 1u) << "reduce motion" << where();
+}
+
+TEST_F(FocusRing, APressCutsThePopAndABlockedArrowStartsNone)
+{
+    move(Direction::right, 0);
+    ASSERT_TRUE(app_->focus_pop().running());
+    press(Action::touch, 0); // any press, here the one that opens the library
+    EXPECT_FALSE(app_->focus_pop().running());
+    press(Action::back);
+    // Against the left edge: the refusal cue, and the ring stays where it is, still.
+    move(Direction::left);
+    ASSERT_EQ(position(), 0);
+    move(Direction::left, 0);
+    ASSERT_FALSE(feedback_.cues.empty());
+    EXPECT_EQ(feedback_.cues.back().cue, hui::audio::Cue::error);
+    EXPECT_FALSE(app_->focus_pop().running());
+    EXPECT_EQ(app_->focus_pop().value(), 1.0f);
+}
+
+TEST_F(FocusRing, ReduceMotionStopsThePop)
+{
+    ptv::Settings settings;
+    settings.reduced_motion = true;
+    app_.reset();
+    app_ = std::make_unique<ptv::App>(*model_, session_, font_set().fonts, 7u, settings, "test");
+    idle(30);
+    move(Direction::right, 0);
+    ASSERT_EQ(position(), 1);
+    EXPECT_FALSE(app_->focus_pop().running());
+    EXPECT_EQ(app_->focus_pop().value(), 1.0f);
+}
+
+TEST_F(FocusRing, ARefreshThatDropsTheChannelLandsOnItsNeighbour)
+{
+    for (int i = 0; i < 4; ++i)
+        move(Direction::right);
+    ASSERT_EQ(position(), 4);
+    const std::string name(model_->channel(model_->visible(4)).name);
+    const std::string next(model_->channel(model_->visible(5)).id);
+    // The same list without the focused channel, read again under the open App.
+    std::string text = playlist_text();
+    const auto at = text.find("," + name + "\n");
+    ASSERT_NE(at, std::string::npos);
+    const auto start = text.rfind("#EXTINF", at);
+    const auto end = text.find('\n', text.find('\n', at) + 1);
+    text.erase(start, end + 1 - start);
+    std::ofstream(playlist_) << text;
+    model_->refresh();
+    for (int i = 0; i < 400 && model_->refreshing(); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    idle(30);
+    ASSERT_EQ(model_->visible_count(), 59u);
+    EXPECT_EQ(model_->view.focused_channel, next);
+    EXPECT_EQ(position(), 4);
+}
+
+TEST_F(FocusRing, AListEmptiedAndFilledAgainKeepsItsPlace)
+{
+    move(Direction::down);
+    move(Direction::right);
+    move(Direction::right);
+    const std::string item = model_->view.focused_channel;
+    const int place = position();
+    ASSERT_GT(place, 0);
+    model_->set_query("nothing is called this");
+    idle(30);
+    ASSERT_EQ(model_->visible_count(), 0u);
+    model_->set_query("");
+    idle(30);
+    EXPECT_EQ(model_->view.focused_channel, item);
+    EXPECT_EQ(position(), place);
+}
+
+TEST_F(FocusRing, ReduceMotionSettlesTheTabRingAtOnce)
+{
+    ptv::Settings settings;
+    settings.reduced_motion = true;
+    app_.reset();
+    app_ = std::make_unique<ptv::App>(*model_, session_, font_set().fonts, 7u, settings, "test");
+    idle(30);
+    const float settled = ring_alpha();
+    ASSERT_GT(settled, 0.5f);
+    move(Direction::up, 0);
+    move(Direction::up, 0);
+    ASSERT_TRUE(app_->tabs_focused());
+    EXPECT_EQ(rings(), 1u) << where();
+    const float arrived = ring_alpha(); // the frame it arrives: no fade
+    idle(40);
+    EXPECT_NEAR(arrived, ring_alpha(), 0.01f);
+    move(Direction::down, 0);
+    move(Direction::down, 0);
+    EXPECT_FALSE(app_->tabs_focused());
+    EXPECT_EQ(rings(), 1u) << where();
+    EXPECT_NEAR(ring_alpha(), settled, 0.01f);
+}
+
+TEST_F(FocusRing, BackFromACategoryKeepsTheChip)
+{
+    // A category's grid: Back goes to its chip, then the tab bar; the chip stays chosen.
+    move(Direction::up); // the chips
+    move(Direction::right);
+    move(Direction::right);
+    const std::string chip = row();
+    const auto count = model_->visible_count();
+    move(Direction::down);
+    move(Direction::right);
+    const int place = position();
+    press(Action::back);
+    EXPECT_FALSE(app_->tabs_focused());
+    EXPECT_EQ(row(), chip);
+    EXPECT_EQ(model_->visible_count(), count);
+    press(Action::back);
+    EXPECT_TRUE(app_->tabs_focused());
+    EXPECT_EQ(row(), chip);
+    // Back on the tab bar does nothing.
+    press(Action::back);
+    EXPECT_TRUE(app_->tabs_focused());
+    EXPECT_EQ(app_->tab(), 1);
+    EXPECT_EQ(row(), chip);
+    move(Direction::down);
+    move(Direction::down);
+    EXPECT_EQ(row(), chip);
+    EXPECT_EQ(position(), place);
+}
+
+TEST_F(FocusRing, DeepInAllBackGoesToTheChipsAndDownReturns)
+{
+    for (int i = 0; i < 4; ++i)
+        move(Direction::down);
+    move(Direction::right);
+    const int deep = position();
+    const int view = offset();
+    ASSERT_GT(deep, 10);
+    press(Action::back);
+    EXPECT_FALSE(app_->tabs_focused());
+    EXPECT_EQ(position(), deep);
+    move(Direction::down);
+    EXPECT_EQ(position(), deep);
+    EXPECT_EQ(offset(), view);
+}
+
+TEST_F(FocusRing, BackOnOtherTabsGoesToTheirTabBar)
+{
+    model_->toggle_favorite(model_->visible(3));
+    for (const int tab : {3, 4, 5})
+    {
+        model_->view.tab = tab;
+        make_app();
+        ASSERT_FALSE(app_->tabs_focused()) << tab;
+        press(Action::back);
+        EXPECT_EQ(app_->tab(), tab);
+        EXPECT_TRUE(app_->tabs_focused()) << tab;
+        press(Action::back);
+        EXPECT_EQ(app_->tab(), tab);
+        EXPECT_TRUE(app_->tabs_focused()) << tab;
+    }
+}
+
+TEST_F(FocusRing, NothingToFocusKeepsTheTabBar)
+{
+    // About, and Favorites with none: Down stays on the tab bar, and Cross does nothing.
+    for (const int tab : {6, 3})
+    {
+        model_->view.tab = tab;
+        make_app();
+        EXPECT_TRUE(app_->tabs_focused()) << tab;
+        move(Direction::down);
+        EXPECT_TRUE(app_->tabs_focused()) << tab;
+        press(Action::confirm);
+        EXPECT_TRUE(app_->tabs_focused()) << tab;
+        EXPECT_EQ(app_->tab(), tab);
+        EXPECT_EQ(rings(), 1u) << tab << where();
+    }
+}
+
+TEST_F(FocusRing, EachTabKeepsItsOwnChannel)
+{
+    model_->toggle_favorite(model_->visible(20));
+    model_->toggle_favorite(model_->visible(30));
+    move(Direction::down);
+    move(Direction::right);
+    const std::string live = model_->view.focused_channel;
+    press(Action::page_next); // On demand
+    press(Action::page_next); // Favorites
+    ASSERT_EQ(app_->tab(), 3);
+    move(Direction::right);
+    const std::string favorite = model_->view.focused_channel;
+    ASSERT_NE(favorite, live);
+    press(Action::page_prev);
+    press(Action::page_prev);
+    ASSERT_EQ(app_->tab(), 1);
+    EXPECT_EQ(model_->view.focused_channel, live);
+    press(Action::page_next);
+    press(Action::page_next);
+    EXPECT_EQ(model_->view.focused_channel, favorite);
+}
+
+TEST_F(FocusRing, ARefreshThatAddsChannelsAboveKeepsTheRowOnScreen)
+{
+    for (int i = 0; i < 3; ++i)
+        move(Direction::down);
+    move(Direction::up);
+    const std::string item = model_->view.focused_channel;
+    const int view = offset();
+    std::string text = playlist_text();
+    std::string extra;
+    for (int i = 0; i < 12; ++i)
+        extra += "#EXTINF:-1,AAA Added " + std::to_string(10 + i) +
+                 "\nhttps://streams.example.invalid/added" + std::to_string(i) + "/index.m3u8\n";
+    text.insert(text.find('\n') + 1, extra);
+    std::ofstream(playlist_) << text;
+    model_->refresh();
+    for (int i = 0; i < 400 && model_->refreshing(); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    idle(30);
+    ASSERT_EQ(model_->visible_count(), 72u);
+    EXPECT_EQ(model_->view.focused_channel, item);
+    EXPECT_EQ(offset(), view);
+}
+
+TEST_F(FocusRing, HomeKeepsItsColumnAfterPlayback)
+{
+    for (const unsigned i : {5u, 6u, 7u})
+        model_->toggle_favorite(model_->visible(i));
+    model_->view.tab = 0;
+    make_app();
+    ASSERT_EQ(app_->tab(), 0);
+    const auto play = [&]
+    {
+        press(Action::confirm, 120);
+        ptv::PlayRequest request;
+        EXPECT_TRUE(model_->take_play_request(&request));
+        return request.channel_id;
+    };
+    move(Direction::right); // Favorites
+    move(Direction::down);  // the second
+    const std::string second = play();
+    make_app();
+    // Back in the Favorites column, on the second: Down reaches the third, which Continue
+    // watching (holding only the second) has not.
+    move(Direction::down);
+    const std::string third = play();
+    EXPECT_NE(third, second);
+}
+
+TEST_F(FocusRing, FavoritesEmptiedByASearchKeepTheScreenAndBackClearsIt)
+{
+    model_->toggle_favorite(model_->visible(3));
+    model_->set_query("nothing is called this");
+    idle(30);
+    press(Action::page_next);
+    press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 3);
+    ASSERT_EQ(model_->visible_count(), 0u);
+    EXPECT_FALSE(app_->tabs_focused());
+    press(Action::back);
+    EXPECT_TRUE(model_->query().empty());
+    EXPECT_EQ(model_->visible_count(), 1u);
+    EXPECT_FALSE(app_->tabs_focused());
+}
+
+TEST_F(FocusRing, ChoosingForMultiviewIsNeverForcedOntoTheTabBar)
+{
+    host::set_preview(true);
+    app_->configure_preview([](unsigned old, const ptv::ImagePixels &) { return old ? old : 91u; },
+                            [](unsigned) {});
+    press(Action::l3);           // multiview
+    press(Action::west);         // choose a channel for a tile
+    press(Action::page_next, 0); // choosing turns between Live TV and an empty Favorites
+    for (int i = 0; i < 10; ++i)
+    {
+        idle(1);
+        ASSERT_EQ(app_->tab(), 3);
+        EXPECT_FALSE(app_->tabs_focused()) << "frame " << i;
+    }
+    press(Action::back);
+    app_->stop_preview();
+    host::set_preview(false);
+}
+
+TEST_F(FocusRing, AnEmptyAllListLeavesTheRingOnTheChips)
+{
+    for (const auto &facet : model_->provider_categories())
+        model_->hide_category(facet.value, true);
+    idle(30);
+    ASSERT_EQ(model_->visible_count(), 0u);
+    EXPECT_FALSE(app_->tabs_focused());
+    EXPECT_EQ(rings(), 1u) << where();
+}
+
+TEST_F(FocusRing, HomeKeepsItsPlacesPerSource)
+{
+    model_->view.tab = 0;
+    make_app();
+    move(Direction::right); // Favorites
+    const std::string first = std::to_string(model_->selected_source_id());
+    const ptv::FocusSpot *column = session_.focus.find("home", first + "/column");
+    ASSERT_NE(column, nullptr);
+    EXPECT_EQ(column->index, 1);
+    const auto other = add_test_playlist(0);
+    ASSERT_GT(other, 0);
+    make_app();
+    move(Direction::down);
+    // The new source's Home opened at its first column and wrote its own place; the first
+    // source's is kept.
+    column = session_.focus.find("home", std::to_string(other) + "/column");
+    ASSERT_NE(column, nullptr);
+    EXPECT_EQ(column->index, 0);
+    column = session_.focus.find("home", first + "/column");
+    ASSERT_NE(column, nullptr);
+    EXPECT_EQ(column->index, 1);
+}
+
+TEST_F(FocusRing, TheShareSheetsRingPopsOnAMoveOnly)
+{
+    for (int i = 0; i < 4; ++i)
+        press(Action::page_next);
+    settings_row("Share with another console");
+    press(Action::confirm);
+    ASSERT_TRUE(app_->storage_open());
+    EXPECT_EQ(rings(), 1u) << where();
+    move(Direction::down, 0);
+    EXPECT_TRUE(app_->focus_pop().running());
+    idle(30);
+    move(Direction::down, 0); // the last choice: refused, no pop
+    EXPECT_FALSE(app_->focus_pop().running());
+    EXPECT_EQ(rings(), 1u) << where();
+    press(Action::back);
+}
+
+TEST_F(FocusRing, ASearchOpensAtItsFirstResult)
+{
+    for (int i = 0; i < 5; ++i)
+        move(Direction::down);
+    move(Direction::right);
+    ASSERT_GT(position(), 20);
+    // Neither the remembered place nor its neighbours: the first result.
+    model_->set_query("Channel 0");
+    idle(30);
+    ASSERT_GT(model_->visible_count(), 1u);
+    EXPECT_EQ(position(), 0);
+    move(Direction::right);
+    move(Direction::right);
+    ASSERT_EQ(position(), 2);
+    model_->set_query("Channel 1");
+    idle(30);
+    EXPECT_EQ(position(), 0); // a changed search too
+}
+
+TEST_F(FocusRing, AHiddenChannelHandsTheFocusToItsNeighbour)
+{
+    for (int i = 0; i < 4; ++i)
+        move(Direction::right);
+    ASSERT_EQ(position(), 4);
+    const std::string next(model_->channel(model_->visible(5)).id);
+    ASSERT_TRUE(model_->hide_channel(model_->view.focused_channel, true));
+    idle(30);
+    EXPECT_EQ(model_->view.focused_channel, next); // not the first: no search changed
+    EXPECT_EQ(position(), 4);
+}
+
+TEST_F(FocusRing, TriangleSearchesFromAnEmptyFavoritesList)
+{
+    model_->view.tab = 3;
+    make_app();
+    ASSERT_TRUE(app_->tabs_focused());
+    press(Action::north, 40);
+    EXPECT_TRUE(app_->searching());
+    EXPECT_EQ(rings(), 1u) << where(); // the drawer's, not the tab bar's behind it
+    press(Action::back, 40);
+    ASSERT_FALSE(app_->searching());
+    // After an arrow too.
+    move(Direction::down);
+    ASSERT_TRUE(app_->tabs_focused());
+    press(Action::north, 40);
+    EXPECT_TRUE(app_->searching());
+    press(Action::back, 40);
+    // And with the tab reached by the arrows along the tab bar.
+    model_->view.tab = 1;
+    make_app();
+    move(Direction::up);
+    move(Direction::up);
+    ASSERT_TRUE(app_->tabs_focused());
+    move(Direction::right);
+    move(Direction::right);
+    ASSERT_EQ(app_->tab(), 3);
+    press(Action::north, 40);
+    EXPECT_TRUE(app_->searching());
+}
+
+TEST_F(FocusRing, LiveTvsCategoryLeavesFavoritesAlone)
+{
+    const std::string kind(model_->channel(model_->visible(3)).group_title);
+    std::string other;
+    for (const auto &facet : model_->provider_categories())
+        if (facet.value != kind)
+            other = facet.value;
+    ASSERT_FALSE(other.empty());
+    model_->toggle_favorite(model_->visible(3));
+    // A category holding none of the favorites: Favorites still lists them all, unsearched.
+    model_->set_provider_category(other);
+    idle(30);
+    const auto live = model_->visible_count();
+    press(Action::page_next);
+    press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 3);
+    EXPECT_EQ(model_->visible_count(), 1u);
+    EXPECT_FALSE(model_->filtering());
+    EXPECT_FALSE(app_->tabs_focused());
+    press(Action::page_prev);
+    press(Action::page_prev);
+    ASSERT_EQ(app_->tab(), 1);
+    EXPECT_EQ(model_->provider_category(), other); // Live TV keeps its chip
+    EXPECT_EQ(model_->visible_count(), live);
+    // A category holding one of two favorites: both, still.
+    model_->toggle_favorite(model_->visible(4));
+    model_->set_provider_category(kind);
+    idle(30);
+    press(Action::page_next);
+    press(Action::page_next);
+    EXPECT_EQ(model_->visible_count(), 2u);
+    EXPECT_FALSE(model_->filtering());
+}
+
+TEST_F(FocusRing, FavoritesNeitherShowNorClearLiveTvsCategory)
+{
+    const std::string kind(model_->channel(model_->visible(3)).group_title);
+    model_->toggle_favorite(model_->visible(3));
+    model_->set_provider_category(kind);
+    model_->set_query("Channel");
+    idle(30);
+    EXPECT_NE(app_->search_summary().find(kind), std::string::npos); // Live TV says it
+    press(Action::page_next);
+    press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 3);
+    EXPECT_EQ(app_->search_summary(), "\"Channel\""); // Favorites does not
+    // Reset there clears the search and keeps Live TV's chip, as Back does.
+    model_->clear_filters();
+    idle(30);
+    EXPECT_TRUE(model_->query().empty());
+    EXPECT_EQ(model_->provider_category(), kind);
+    press(Action::page_prev);
+    press(Action::page_prev);
+    EXPECT_EQ(model_->provider_category(), kind);
+    model_->clear_filters(); // in Live TV, Reset clears the chip too
+    EXPECT_TRUE(model_->provider_category().empty());
+}
+
+TEST_F(FocusRing, AProgrammeOpenedFromSearchInFavoritesClearsLiveTvsCategory)
+{
+    // A fresh source with one programme, on Channel 03 (Kids).
+    app_.reset();
+    model_->close();
+    model_.reset();
+    std::error_code error;
+    fs::remove_all(dir_, error);
+    host::reset();
+    char pattern[] = "/tmp/prosperotv-app-XXXXXX";
+    dir_ = mkdtemp(pattern);
+    playlist_ = dir_ + "/playlist.m3u";
+    std::string text = playlist_text();
+    text.replace(0, 7, "#EXTM3U x-tvg-url=\"https://guide.invalid/guide.xml\"");
+    std::ofstream(playlist_) << text;
+    std::ofstream(dir_ + "/guide.xml")
+        << "<?xml version=\"1.0\"?><tv><programme channel=\"c03.xx\" start=\"20261008160000 "
+           "+0000\" stop=\"20261008180000 +0000\"><title>Zebra quiz</title></programme></tv>";
+    host::set_unix_time(static_cast<std::uint64_t>(ptv::xmltv_time("20261008163000 +0000")));
+    host::set_network(true, playlist_);
+    host::add_playlist_source(dir_);
+    host::set_network_response("https://guide.invalid/guide.xml", dir_ + "/guide.xml");
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    for (int i = 0; i < 600 && (model_->refreshing() || model_->guide_refreshing()); ++i)
+    {
+        model_->poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    model_->take_notices();
+    model_->view.tab = 1;
+    make_app();
+    const auto found = model_->search_results("zebra");
+    ASSERT_FALSE(found.empty());
+    ASSERT_EQ(found[0].kind, ptv::Model::SearchResult::Kind::programme);
+    model_->toggle_favorite(model_->visible(3));
+    model_->set_provider_category("News");
+    press(Action::page_next);
+    press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 3);
+    press(Action::north);
+    host::set_keyboard_text("zebra");
+    press(Action::confirm);
+    press(Action::page_prev);
+    press(Action::confirm);
+    ASSERT_TRUE(app_->guide_open());
+    EXPECT_TRUE(model_->provider_category().empty()); // so Live TV's list holds the channel
+}
+
+TEST_F(FocusRing, ASearchOpensAtItsFirstResultOnTheOtherTabToo)
+{
+    for (const unsigned i : {3u, 13u, 23u, 33u, 43u})
+        model_->toggle_favorite(model_->visible(i));
+    model_->set_query("Channel");
+    idle(30);
+    press(Action::page_next);
+    press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 3);
+    ASSERT_EQ(model_->visible_count(), 5u);
+    for (int i = 0; i < 3; ++i)
+        move(Direction::right);
+    ASSERT_EQ(position(), 3);
+    press(Action::page_prev);
+    press(Action::page_prev);
+    EXPECT_EQ(position(), 0);
+    press(Action::page_next);
+    press(Action::page_next);
+    EXPECT_EQ(position(), 0); // the same search, again on this tab: its first result
+}
+
+TEST_F(FocusRing, WithinASearchAHiddenChannelHandsTheFocusToItsNeighbour)
+{
+    model_->set_query("Channel");
+    idle(30);
+    ASSERT_GT(model_->visible_count(), 10u);
+    for (int i = 0; i < 4; ++i)
+        move(Direction::right);
+    ASSERT_EQ(position(), 4);
+    const std::string next(model_->channel(model_->visible(5)).id);
+    ASSERT_TRUE(model_->hide_channel(model_->view.focused_channel, true));
+    idle(30);
+    EXPECT_EQ(model_->view.focused_channel, next); // the same search: its neighbour
+    EXPECT_EQ(position(), 4);
+}
+
+TEST_F(FocusRing, BackAfterPlaybackKeepsTheChannel)
+{
+    // The 3a browser review: watch, Back to the menu, Back again: the focus stayed deep.
+    move(Direction::down);
+    move(Direction::down);
+    move(Direction::right);
+    move(Direction::right);
+    const int deep = position();
+    ASSERT_GT(deep, 5);
+    play_and_return();
+    EXPECT_EQ(position(), deep);
+    press(Action::back); // the chips
+    EXPECT_EQ(position(), deep);
+    press(Action::back);
+    EXPECT_EQ(position(), deep);
+    EXPECT_TRUE(app_->tabs_focused());
+    move(Direction::down);
+    move(Direction::down);
+    EXPECT_FALSE(app_->tabs_focused());
+    EXPECT_EQ(position(), deep);
+}
+
+TEST_F(FocusRing, FocusMemorySurvivesPlayback)
+{
+    // A row seen before opens where it was left, after the App was gone.
+    move(Direction::down);
+    move(Direction::down);
+    move(Direction::down);
+    move(Direction::up); // the focused row is now the top one in view
+    move(Direction::right);
+    const int place = position();
+    ASSERT_EQ(offset(), 0);
+    play_and_return();
+    EXPECT_EQ(position(), place);
+    EXPECT_EQ(offset(), 0); // as it was, not where a fresh grid would put it
+}
+
+TEST_F(FocusRing, EachListKeepsItsOwnPlace)
+{
+    // Along All's top row, over to another chip and a channel there, and back: All opens
+    // where it was left, not at its first channel nor at the other list's.
+    for (int i = 0; i < 4; ++i)
+        move(Direction::right);
+    const int place = position();
+    ASSERT_EQ(place, 4);
+    const std::string all = row();
+    move(Direction::up); // to the chips
+    ASSERT_FALSE(app_->tabs_focused());
+    move(Direction::right);
+    move(Direction::right);
+    ASSERT_NE(row(), all);
+    move(Direction::down);
+    move(Direction::right);
+    move(Direction::up);
+    move(Direction::left);
+    move(Direction::left);
+    ASSERT_EQ(row(), all);
+    move(Direction::down);
+    EXPECT_FALSE(app_->tabs_focused());
+    EXPECT_EQ(position(), place);
+}
+
+TEST_F(FocusRing, DeepInALargeListAfterPlayback)
+{
+    constexpr unsigned kChannels = 55000;
+    use_playlist(large_list::playlist(kChannels));
+    ASSERT_EQ(model_->visible_count(), kChannels);
+    app_.reset();
+    model_->view.focused_channel = model_->channel(model_->visible(41005)).id;
+    session_.focus.clear(); // a launch: the view's channel seeds the list
+    make_app();
+    ASSERT_EQ(position(), 41005);
+    ASSERT_EQ(offset(), 1); // a fresh grid shows it at the bottom of the view
+    move(Direction::up);
+    ASSERT_EQ(position(), 41000);
+    ASSERT_EQ(offset(), 0);
+    const std::string item = model_->view.focused_channel;
+    play_and_return();
+    EXPECT_EQ(model_->view.focused_channel, item);
+    EXPECT_EQ(position(), 41000);
+    EXPECT_EQ(offset(), 0);
+}
+
 TEST_F(UiSession, ContextFlagsFollowTheSettings)
 {
     ptv::Settings settings;
@@ -3592,7 +4414,7 @@ TEST_F(AppTest, TheShareSummaryCountsTheUsbPlaylistsLeftOut)
     sheet.open("192.0.2.1");
     hui::InputFrame input;
     input.pressed = hui::action_bit(Action::confirm);
-    sheet.handle(input); // Send
+    sheet.handle(input, feedback_); // Send
     hui::gfx::DrawList list;
     hui::ui::Canvas canvas{list, font_set().fonts, 0, 0};
     sheet.draw(canvas);

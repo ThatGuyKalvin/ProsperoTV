@@ -182,9 +182,38 @@ class App
     {
         return guide_sheet_.is_open();
     }
+    const GuideSheet &guide_sheet() const
+    {
+        return guide_sheet_;
+    }
     const UpdateSheet &update_sheet() const
     {
         return update_;
+    }
+    const SourcesScreen &sources_screen() const
+    {
+        return sources_;
+    }
+    std::string search_summary() const
+    {
+        return browse_.search_summary();
+    }
+    bool library_open() const
+    {
+        return library_sheet_.is_open();
+    }
+    // Who holds the ring: the screen, or a sheet with nothing over it.
+    bool screen_focused() const
+    {
+        return shared_.screen_focused;
+    }
+    bool sheet_focused() const
+    {
+        return shared_.sheet_focused;
+    }
+    const FocusPop &focus_pop() const
+    {
+        return shared_.focus_pop;
     }
     bool on_letters() const
     {
@@ -222,6 +251,10 @@ class App
     void open_failure(ui::Feedback &feedback);
     void handle_screen(const InputFrame &input, ui::Feedback &feedback);
     bool screen_at_top() const;
+    // False when the screen has nothing to focus (About, empty Favorites): the tab bar keeps it.
+    bool screen_takes_focus() const;
+    // The tab bar over an empty Favorites: Triangle searches from there.
+    bool searchable_from_tabs() const;
     void focus_tabs(bool focused, ui::Feedback &feedback);
     void handle_tabs(const InputFrame &input, ui::Feedback &feedback);
     void open_search(ui::Feedback &feedback);
@@ -280,6 +313,9 @@ class App
     bool failure_seen_ = false;
     float page_age_ = 10.0f;      // seconds since the tab changed
     bool tabs_focused_ = false;
+    // The tab bar took the focus only because the screen had nothing to hold it: an L1 or R1
+    // onto a screen that has gives it back.
+    bool tabs_forced_ = false;
     bool search_focused_ = false;
     tween::Spring search_focus_;
     int form_top_ = -1; // the settings form's first focusable row

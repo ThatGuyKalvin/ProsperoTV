@@ -7,6 +7,7 @@
 #include "tv/locale_format.hpp"
 #include "tv/persisted_text.hpp"
 #include "tv/title_text.hpp"
+#include "tv/widgets/focus.hpp"
 #include <algorithm>
 namespace ptv
 {
@@ -14,11 +15,25 @@ void HomeScreen::update()
 {
     if (revision_ == shared_.model.revision())
         return;
+    const bool first = revision_ == ~0u;
     revision_ = shared_.model.revision();
     std::array<std::string, 3> selected;
     for (unsigned i = 0; i < rows_.size(); ++i)
         if (!rows_[i].empty())
             selected[i] = rows_[i][focus_[i]].id;
+    // A new App (after playback) opens on the column and items the memory kept.
+    const FocusMemory &memory = shared_.session.focus;
+    if (first)
+    {
+        if (const FocusSpot *here = memory.find("home", memory_row("column")))
+            column_ = std::clamp(here->index, 0, 2);
+        for (unsigned i = 0; i < rows_.size(); ++i)
+            if (const FocusSpot *spot = memory.find("home", memory_row(std::to_string(i))))
+            {
+                selected[i] = spot->item;
+                focus_[i] = spot->index;
+            }
+    }
     rows_ = shared_.model.home_items();
     for (unsigned i = 0; i < rows_.size(); ++i)
     {
@@ -29,13 +44,40 @@ void HomeScreen::update()
         top_[i] = std::clamp(top_[i], std::max(0, focus_[i] - 4), focus_[i]);
     }
 }
+
+std::string HomeScreen::memory_row(const std::string &part) const
+{
+    return std::to_string(shared_.model.selected_source_id()) + "/" + part;
+}
+
+void HomeScreen::remember()
+{
+    FocusMemory &memory = shared_.session.focus;
+    FocusSpot here;
+    here.row = memory_row("column");
+    here.index = column_;
+    memory.remember("home", here);
+    const auto i = static_cast<std::size_t>(column_);
+    if (rows_[i].empty())
+        return;
+    FocusSpot spot;
+    spot.row = memory_row(std::to_string(column_));
+    spot.item = rows_[i][static_cast<std::size_t>(focus_[i])].id;
+    spot.index = focus_[i];
+    memory.remember("home", spot);
+}
 void HomeScreen::handle(const InputFrame &input, ui::Feedback &feedback)
 {
     update();
     if (input.nav == Direction::left || input.nav == Direction::right)
     {
-        column_ = std::clamp(column_ + (input.nav == Direction::left ? -1 : 1), 0, 2);
-        feedback.play(audio::Cue::focus);
+        const int next = std::clamp(column_ + (input.nav == Direction::left ? -1 : 1), 0, 2);
+        if (next != column_)
+            feedback.play(audio::Cue::focus);
+        else if (!input.nav_repeat)
+            feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
+        column_ = next;
+        remember();
     }
     else if (input.nav == Direction::up || input.nav == Direction::down ||
              input.is_pressed(Action::jump_prev) || input.is_pressed(Action::jump_next))
@@ -44,11 +86,16 @@ void HomeScreen::handle(const InputFrame &input, ui::Feedback &feedback)
                          : input.is_pressed(Action::jump_next) ? 5
                          : input.nav == Direction::up          ? -1
                                                                : 1;
-        focus_[column_] =
+        const int next =
             std::clamp(focus_[column_] + move, 0, std::max(0, int(rows_[column_].size()) - 1));
+        if (next != focus_[column_])
+            feedback.play(audio::Cue::focus);
+        else if (!input.nav_repeat)
+            feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
+        focus_[column_] = next;
         top_[column_] =
             std::clamp(top_[column_], std::max(0, focus_[column_] - 4), focus_[column_]);
-        feedback.play(audio::Cue::focus);
+        remember();
     }
     else if (input.is_pressed(Action::confirm) && !rows_[column_].empty())
     {
@@ -85,8 +132,10 @@ void HomeScreen::draw(ui::Canvas &canvas) const
         ui::text(list, fonts.semibold, titles[column], x, 204, 27, theme.text);
         if (rows_[column].empty())
         {
-            list.bordered_rect({x, 232, 552, 592}, 18, kWhite.with_alpha(.025f),
-                               int(column) == column_ ? 2 : 0, tone::accent);
+            if (int(column) == column_ && shared_.screen_focused)
+                draw_focus(list, {x, 232, 552, 592}, 18, FocusKind::large,
+                           shared_.focus_pop.value());
+            list.rounded_rect({x, 232, 552, 592}, 18, kWhite.with_alpha(.025f));
             if (int(column) == column_)
                 list.rounded_rect({x + 8, 252, 5, 52}, 2, tone::accent);
             ui::paragraph(list, fonts.regular, empty[column], x + 24, 298, 24, 504, 38,
@@ -98,8 +147,10 @@ void HomeScreen::draw(ui::Canvas &canvas) const
             const auto &item = rows_[column][row];
             const float y = 232 + (row - top_[column]) * 120;
             const bool selected = int(column) == column_ && row == focus_[column];
-            list.bordered_rect({x, y, 552, 112}, 15, kWhite.with_alpha(selected ? .12f : .035f),
-                               selected ? 2 : 0, tone::accent);
+            if (selected && shared_.screen_focused)
+                draw_focus(list, {x, y, 552, 112}, 15, FocusKind::stacked,
+                           shared_.focus_pop.value());
+            list.rounded_rect({x, y, 552, 112}, 15, kWhite.with_alpha(selected ? .12f : .035f));
             if (selected)
                 list.rounded_rect({x + 7, y + 14, 5, 84}, 2, tone::accent);
             const auto image = shared_.images.find(item.logo);

@@ -66,6 +66,7 @@ status_text         presenter   # status and notice codes, worded
 persisted_text      presenter   # texts saved in English, worded
 source_text         presenter   # a source's settings, worded
 title_text          presenter   # the app's words in channel and episode records
+focus_memory        presenter   # keyed by item ids from Model
 
 i18n                i18n
 i18n_keys           i18n    # where a tr(variable)'s keys come from, for the tests
@@ -202,3 +203,5 @@ forbid iptv_ime_ store net domain  # the keyboard belongs to the interface
 forbid Color::rgb( ui widgets presenter  # colours are tokens (3e)
 allow widgets/tokens.cpp -> Color::rgb( x1  # the one place a colour is made
 forbid locale:: model store net domain  # formatting is the interface's job (3a)
+forbid tone::swatch( ui widgets presenter  # a colour from data, never an interface colour (3f)
+allow player_sheet.cpp -> tone::swatch( x1  # the subtitle colours it offers

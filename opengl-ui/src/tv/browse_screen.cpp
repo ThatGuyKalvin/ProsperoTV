@@ -6,6 +6,7 @@
 #include "tv/i18n.hpp"
 #include "tv/browse_screen.hpp"
 #include "tv/platform.hpp"
+#include "tv/widgets/focus.hpp"
 
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
@@ -36,6 +37,7 @@ constexpr float kGapX = 22.0f;
 constexpr float kGapY = 20.0f;
 constexpr float kGridTop = 510.0f;
 constexpr float kGridPad = 20.0f; // room for the focused tile to grow and wear its ring
+constexpr float kTileRadius = 20.0f;
 constexpr float kListY = 480.0f;  // the centre line of the row above the grid
 // The letters of the alphabet stand in a column right of the grid.
 constexpr float kRailRoom = 58.0f; // what the grid gives up for them
@@ -81,10 +83,12 @@ BrowseScreen::BrowseScreen(Shared &shared) : shared_(shared)
     grid_.style.gap_x = kGapX;
     grid_.style.gap_y = kGapY;
     grid_.style.padding = kGridPad;
-    grid_.style.card.radius = 20.0f;
-    grid_.style.card.focus_scale = 1.04f;
+    grid_.style.card.radius = kTileRadius;
+    grid_.style.card.focus_scale = metric::lift;
     grid_.style.card.lift = 4.0f;
-    grid_.style.card.glow = true;
+    // The one ring is drawn with each tile (draw_focus), not by the kit.
+    grid_.style.card.ring = false;
+    grid_.style.card.glow = false;
     grid_.style.scroll_thumb = false; // the letters say where the list is
     grid_.style.exits.right = true;
     grid_.set_bounds({kMargin - kGridPad, kGridTop, kGridWidth + 2.0f * kGridPad,
@@ -99,15 +103,11 @@ BrowseScreen::BrowseScreen(Shared &shared) : shared_(shared)
             draw_tile_placeholder(canvas, shared_, cell);
             return;
         }
+        // Only while the grid has focus: the kit fades an idle grid's focus out slowly.
+        if (zone_ == Zone::grid && shared_.screen_focused)
+            draw_focus(canvas.list, cell, kTileRadius, FocusKind::large, focus);
         draw_channel_tile(canvas, shared_, cell,
                           model.channel(model.visible(static_cast<unsigned>(index))), focus);
-    };
-    grid_.accent = [this](int index)
-    {
-        const Model &model = shared_.model;
-        if (index < 0 || static_cast<unsigned>(index) >= model.visible_count())
-            return kClear;
-        return art_colors(model.channel(model.visible(static_cast<unsigned>(index))).id).accent;
     };
 
     groups_.style.theme = theme;
@@ -118,6 +118,7 @@ BrowseScreen::BrowseScreen(Shared &shared) : shared_(shared)
     groups_.style.gap = 10.0f;
     groups_.style.track = false;
     groups_.style.on_page = true;
+    groups_.style.focus_ring = false; // drawn by the screen (draw_list_header)
     std::vector<ui::TabItem> chips;
     for (const Group group : kChips)
         chips.push_back({group_label(group)});
@@ -146,11 +147,20 @@ void BrowseScreen::show(bool favorites)
     groups_.set_active(current_chip(), true);
     grid_.style.exits.up = !favorites;
 
-    const int position = model.position_of(model.view.focused_channel);
     grid_.set_count(static_cast<int>(model.visible_count()));
-    grid_.set_focus(std::max(position, 0), true);
+    seen_search_ = search_key();
+    // Each tab opens from its own memory (its item, its place in the view, a neighbour when it
+    // is gone). The channel the view names only seeds a list never seen in this session. A
+    // search, new to this tab, opens at its first result.
+    if (model.narrowed())
+        grid_.set_focus(0, true);
+    else if (!restore_focus())
+        grid_.set_focus(std::max(model.position_of(model.view.focused_channel), 0), true);
     // Kept when the list changes before the first frame (a history read taken in).
-    focused_id_ = position >= 0 ? model.view.focused_channel : std::string();
+    if (const auto channel = focused())
+        focused_id_ = channel->id;
+    else
+        focused_id_.clear();
     seen_revision_ = model.revision();
     has_previous_ = false;
     swap_.running = false;
@@ -272,7 +282,9 @@ void BrowseScreen::restart_list()
 {
     const Model &model = shared_.model;
     grid_.set_count(static_cast<int>(model.visible_count()));
-    grid_.set_focus(0, true);
+    // A row seen before opens where it was left; a new one at its first channel.
+    if (!restore_focus())
+        grid_.set_focus(0, true);
     seen_revision_ = model.revision();
     has_previous_ = false;
     swap_.running = false;
@@ -280,6 +292,83 @@ void BrowseScreen::restart_list()
     age_ = 0.32f; // the hero stays; only the list arrives again
     grid_.enter();
     empty_.enter();
+}
+
+const char *BrowseScreen::memory_screen() const
+{
+    return favorites_ ? "favorites" : "live";
+}
+
+// Per source: another source's category of the same name is another list.
+std::string BrowseScreen::memory_row() const
+{
+    const Model &model = shared_.model;
+    std::string row = std::to_string(model.selected_source_id());
+    if (!favorites_)
+        row +=
+            "/" + std::to_string(static_cast<int>(model.group())) + "/" + model.provider_category();
+    // A search keeps its own places, apart from the list's; a new or changed one opens at its
+    // first result (update()).
+    if (model.narrowed())
+        row += "?" + search_key();
+    return row;
+}
+
+int BrowseScreen::view_offset() const
+{
+    const float pitch = kTileHeight + kGapY;
+    const float y = grid_.cell_rect(grid_.focus()).y - grid_.bounds().y;
+    return std::clamp(static_cast<int>(std::floor(y / pitch)), 0, kRowsInView - 1);
+}
+
+void BrowseScreen::place(int index, int offset)
+{
+    const int top = std::max(index / kColumns - offset, 0);
+    grid_.set_focus_at_top(top * kColumns);
+    grid_.set_focus(index, true);
+}
+
+void BrowseScreen::remember_focus()
+{
+    const Model &model = shared_.model;
+    const int focus = grid_.focus();
+    const int count = grid_.count();
+    if (count == 0 || focused_id_.empty())
+        return; // an empty list says nothing about where the focus was
+    const int offset = view_offset();
+    const std::int64_t source = model.selected_source_id();
+    const int group = static_cast<int>(model.group());
+    if (remembered_.item == focused_id_ && remembered_.index == focus &&
+        remembered_.offset == offset && remembered_source_ == source &&
+        remembered_group_ == group && remembered_category_ == model.provider_category())
+        return;
+    remembered_source_ = source;
+    remembered_group_ = group;
+    remembered_category_ = model.provider_category();
+    FocusSpot spot;
+    spot.row = memory_row();
+    spot.item = focused_id_;
+    spot.index = focus;
+    spot.offset = offset;
+    if (focus > 0)
+        spot.before = model.channel(model.visible(static_cast<unsigned>(focus - 1))).id;
+    if (focus + 1 < count)
+        spot.after = model.channel(model.visible(static_cast<unsigned>(focus + 1))).id;
+    remembered_ = spot;
+    shared_.session.focus.remember(memory_screen(), std::move(spot));
+}
+
+bool BrowseScreen::restore_focus()
+{
+    const Model &model = shared_.model;
+    const FocusSpot *spot = shared_.session.focus.find(memory_screen(), memory_row());
+    const int at = spot ? FocusMemory::seek(*spot, grid_.count(), [&](std::string_view id)
+                                            { return model.position_of(id); })
+                        : -1;
+    if (at < 0)
+        return false;
+    place(at, spot->offset);
+    return true;
 }
 
 // The provider's categories, in its order, without the hidden ones. A
@@ -365,6 +454,44 @@ bool BrowseScreen::at_top() const
     return grid_.count() == 0 || grid_.focus() < kColumns;
 }
 
+std::string BrowseScreen::search_key() const
+{
+    const Model &model = shared_.model;
+    return model.query() + '\x1f' + model.country() + '\x1f' + model.category() + '\x1f' +
+           model.language() + '\x1f' + std::to_string(model.quality());
+}
+
+std::string BrowseScreen::search_summary() const
+{
+    const Model &model = shared_.model;
+    std::string summary;
+    const auto add = [&](const std::string &part)
+    {
+        if (part.empty())
+            return;
+        if (!summary.empty())
+            summary += "  \xC2\xB7  ";
+        summary += part;
+    };
+    if (!model.query().empty())
+        add("\"" + model.query() + "\"");
+    add(model.country());
+    if (!favorites_) // Live TV's chip does not narrow Favorites
+        add(label_text(model.provider_category()));
+    add(model.category());
+    add(model.language());
+    if (model.quality() != kQualityAny)
+        add(quality_filter_name(model.quality()));
+    return summary;
+}
+
+bool BrowseScreen::takes_focus() const
+{
+    // A search that empties Favorites keeps the screen: Back there clears it.
+    const Model &model = shared_.model;
+    return !favorites_ || !model.has_catalog() || grid_.count() > 0 || model.narrowed();
+}
+
 BrowseScreen::Result BrowseScreen::handle(const InputFrame &input, ui::Feedback &feedback)
 {
     Model &model = shared_.model;
@@ -412,11 +539,6 @@ BrowseScreen::Result BrowseScreen::handle(const InputFrame &input, ui::Feedback 
 
     if (grid_.count() == 0)
     {
-        if (favorites_ && !model.filtering() && input.is_pressed(Action::confirm))
-        {
-            feedback.play(audio::Cue::select);
-            return Result::go_live;
-        }
         if (!favorites_ && input.nav == Direction::up)
         {
             zone_ = Zone::groups;
@@ -541,37 +663,15 @@ bool BrowseScreen::back(ui::Feedback &feedback)
 {
     if (!shared_.model.has_catalog())
         return false;
+    // Up one level, the focus kept: letters to the grid, the grid to its chips, the chips to
+    // the tab bar (false). The chip stays chosen.
     if (zone_ == Zone::rail)
     {
         zone_ = Zone::grid;
         feedback.play(audio::Cue::back);
         return true;
     }
-    if (zone_ == Zone::groups)
-    {
-        if (groups_.active() != 0)
-        {
-            groups_.set_active(0);
-            apply_group(0);
-            feedback.play(audio::Cue::back);
-            return true;
-        }
-        if (grid_.count() == 0)
-            return false;
-        zone_ = Zone::grid;
-        feedback.play(audio::Cue::back);
-        return true;
-    }
-    if (grid_.count() > 0 && grid_.focus() > 0)
-    {
-        // Back from deep in a list is the way to its top.
-        const int before = grid_.focus();
-        grid_.set_focus(0, false);
-        begin_swap(before);
-        feedback.play(audio::Cue::back);
-        return true;
-    }
-    if (!favorites_ && groups_.active() != 0)
+    if (zone_ == Zone::grid && !favorites_ && !groups_.tabs().empty())
     {
         zone_ = Zone::groups;
         feedback.play(audio::Cue::back);
@@ -590,12 +690,26 @@ void BrowseScreen::update(float dt)
     if (model.revision() != seen_revision_)
     {
         seen_revision_ = model.revision();
+        remembered_source_ = -1; // the neighbours may have changed: write the spot again
+        // A new or changed search opens at its first result.
+        const std::string search = search_key();
+        const bool new_search = search != seen_search_ && model.narrowed();
+        seen_search_ = search;
         const int count = static_cast<int>(model.visible_count());
         const int kept = model.position_of(focused_id_);
         const int old = grid_.focus();
+        const int offset = grid_.count() > 0 ? view_offset() : 0;
         grid_.set_count(count);
-        if (count > 0)
-            grid_.set_focus(kept >= 0 ? kept : keep_place_ ? std::min(old, count - 1) : 0, true);
+        // The focused channel kept: at the same row on screen, though channels came above it.
+        // Gone (a refresh, an empty list filled again): the memory's neighbour, else the first.
+        if (count > 0 && new_search)
+            grid_.set_focus(0, true);
+        else if (count > 0 && kept >= 0)
+            place(kept, offset);
+        else if (count > 0 && keep_place_)
+            grid_.set_focus(std::min(old, count - 1), true);
+        else if (count > 0 && !restore_focus())
+            grid_.set_focus(0, true);
         has_previous_ = false;
         swap_.running = false;
         if (kept < 0)
@@ -613,6 +727,7 @@ void BrowseScreen::update(float dt)
     {
         focused_id_ = channel->id;
         model.view.focused_channel = focused_id_;
+        remember_focus();
     }
     else
     {
@@ -621,8 +736,8 @@ void BrowseScreen::update(float dt)
     if (zone_ == Zone::rail && grid_.count() == 0)
         zone_ = Zone::grid;
     if (zone_ == Zone::grid && grid_.count() == 0 && !favorites_ && model.has_catalog() &&
-        !model.filtering() && groups_.active() != 0)
-        zone_ = Zone::groups; // an empty list leaves only its chips to stand on
+        !model.narrowed())
+        zone_ = Zone::groups; // an empty list, All too, leaves only its chips to stand on
 
     // ---- the letters, and a held L2 or R2 ----
     rail_y_.target = kRailTop + static_cast<float>(current_letter()) * kRailPitch;
@@ -669,17 +784,16 @@ void BrowseScreen::update(float dt)
     }
 
     // One focus on screen: the part that is not in use shows no ring at all.
-    groups_.set_focused(zone_ == Zone::groups);
-    grid_.set_active(zone_ == Zone::grid);
-    // With the focus on the letters the tile they lead to keeps a faint ring.
-    grid_.style.card.ring = zone_ != Zone::groups;
-    grid_.style.card.glow = zone_ == Zone::grid;
+    groups_.set_focused(zone_ == Zone::groups && shared_.screen_focused);
+    grid_.set_active(zone_ == Zone::grid && shared_.screen_focused);
     grid_.style.reduced_motion = reduced;
     groups_.style.reduced_motion = reduced;
     empty_.style.reduced_motion = reduced;
 
-    grid_.update(dt);
-    groups_.update(dt);
+    // The kit fades the grid's focus and glides the chips whatever the style says: with
+    // Reduce motion a long step settles them at once.
+    grid_.update(reduced ? 1.0f : dt);
+    groups_.update(reduced ? 1.0f : dt);
     empty_.update(dt);
     swap_.update(dt);
     star_.update(dt, 5.0f);
@@ -712,9 +826,10 @@ void BrowseScreen::update(float dt)
         }
         else if (favorites_)
         {
+            // Nothing here takes the focus, so Cross does nothing: no action to offer.
             empty_.title = tr("No favorites yet");
             empty_.body = tr("Favorite a channel in Live TV to keep it here.");
-            empty_.action = tr("Browse Live TV");
+            empty_.action.clear();
         }
         else if (model.parental().kids_only() && model.group() != Group::recent &&
                  model.group() != Group::most_watched)
@@ -764,7 +879,7 @@ void BrowseScreen::draw_hero_text(ui::Canvas &canvas, const iptv::ChannelView &c
                            category_text(channel)));
     const ui::FontRef &kicker_face = face_for(fonts, fonts.semibold, kicker);
     ui::text(list, kicker_face, kicker_face.font->fit(kicker, 18.0f, kHeroText * 0.8f), x,
-             156.0f + rise(0), 18.0f, tone::accent, gfx::Align::left, 4.0f);
+             156.0f + rise(0), 18.0f, tone::accent_text, gfx::Align::left, 4.0f);
     list.pop_opacity();
 
     // ---- the name: a long one first drops a size, then takes an ellipsis ----
@@ -900,6 +1015,24 @@ void BrowseScreen::draw_list_header(ui::Canvas &canvas) const
                                kWhite.with_alpha(0.14f));
         }
         groups_.draw(canvas);
+        // The ring is drawn here, outside the bar's clip, so its light is not cut at the row's
+        // ends; it follows the plate as it glides.
+        if (zone_ == Zone::groups && shared_.screen_focused && !groups_.tabs().empty())
+        {
+            const float at = std::clamp(groups_.active_value(), 0.0f,
+                                        static_cast<float>(groups_.tabs().size() - 1));
+            const int low = static_cast<int>(at);
+            const int high = std::min(low + 1, static_cast<int>(groups_.tabs().size()) - 1);
+            const float t = at - static_cast<float>(low);
+            const Rect a = groups_.tab_rect(fonts, low), b = groups_.tab_rect(fonts, high);
+            Rect chip{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.w + (b.w - a.w) * t,
+                      a.h + (b.h - a.h) * t};
+            const float left = std::max(chip.x, kMargin);
+            const float right = std::min(chip.x + chip.w, kMargin + 1000.0f);
+            chip.x = left;
+            chip.w = std::max(right - left, chip.h);
+            draw_focus(list, chip, chip.h * 0.5f, FocusKind::small, shared_.focus_pop.value());
+        }
     }
 
     if (model.group() == Group::recently_added || model.group() == Group::most_watched)
@@ -921,30 +1054,14 @@ void BrowseScreen::draw_list_header(ui::Canvas &canvas) const
     }
     if (model.filtering())
     {
-        std::string summary;
-        const auto add = [&](const std::string &part)
-        {
-            if (part.empty())
-                return;
-            if (!summary.empty())
-                summary += "  \xC2\xB7  ";
-            summary += part;
-        };
-        if (!model.query().empty())
-            add("\"" + model.query() + "\"");
-        add(model.country());
-        add(label_text(model.provider_category()));
-        add(model.category());
-        add(model.language());
-        if (model.quality() != kQualityAny)
-            add(quality_filter_name(model.quality()));
+        const std::string summary = search_summary();
         const float room = right - (favorites_ ? 420.0f : 980.0f);
         const std::string shown = fonts.semibold.font->fit(summary, 20.0f, room - 150.0f);
         const float width = fonts.semibold.measure(shown, 20.0f);
         ui::text(list, fonts.semibold, shown, right, baseline_for(kListY, 20.0f), 20.0f, theme.text,
                  gfx::Align::right);
         ui::text(list, fonts.semibold, tr("SEARCH"), right - width - 16.0f,
-                 baseline_for(kListY, 16.0f), 16.0f, tone::accent, gfx::Align::right, 3.0f);
+                 baseline_for(kListY, 16.0f), 16.0f, tone::accent_text, gfx::Align::right, 3.0f);
     }
     list.pop_opacity();
 }
@@ -1029,7 +1146,7 @@ void BrowseScreen::draw(ui::Canvas &canvas) const
         ui::Painter paint(canvas.list, canvas.fonts, shared_.theme, canvas.glass);
         canvas.list.push_opacity(appear(0));
         ui::text(canvas.list, canvas.fonts.semibold, favorites_ ? tr("FAVORITES") : tr("LIVE TV"),
-                 kMargin, 156.0f, 18.0f, tone::accent, gfx::Align::left, 4.0f);
+                 kMargin, 156.0f, 18.0f, tone::accent_text, gfx::Align::left, 4.0f);
         paint.heading(favorites_ ? tr("Your favorite channels") : tr("Live TV"), kMargin - 3.0f,
                       234.0f, 76.0f);
         canvas.list.pop_opacity();
@@ -1057,9 +1174,10 @@ void BrowseScreen::draw_rail(ui::Canvas &canvas) const
     // The plate of the letter in use: orange while the list has the focus;
     // cream, larger and lit once the letters have it.
     const float radius = 11.5f + 6.5f * focus;
-    if (focus > 0.01f)
-        list.glow({kRailX - radius, y - radius, 2.0f * radius, 2.0f * radius}, radius, 24.0f,
-                  tone::accent.with_alpha(0.7f * focus));
+    // With the letters focused, the one ring goes round the plate.
+    if (zone_ == Zone::rail && shared_.screen_focused)
+        draw_focus(list, {kRailX - radius, y - radius, 2.0f * radius, 2.0f * radius}, radius,
+                   FocusKind::small, shared_.focus_pop.value());
     list.circle(kRailX, y, radius, tone::accent);
     if (focus > 0.01f)
         list.circle(kRailX, y, radius, tone::cream.with_alpha(focus));
@@ -1118,12 +1236,8 @@ int BrowseScreen::hints(ui::Hint *out, int capacity) const
              model.is_favorite(*focused()) ? tr("Unfavorite") : tr("Favorite")});
         add({ui::Button::l2, tr("Page"), ui::Button::r2});
     }
-    else if (favorites_ && !model.filtering())
-    {
-        add({ui::Button::cross, tr("Browse Live TV")});
-    }
     add({ui::Button::triangle, tr("Search")});
-    if (model.filtering())
+    if (model.narrowed())
         add({ui::Button::circle, tr("Clear the search")});
     return count;
 }
