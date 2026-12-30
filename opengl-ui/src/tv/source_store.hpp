@@ -49,9 +49,20 @@ enum class Opened : std::uint8_t
     other_source, // readers: a file saved for another source
     damaged,      // readers; a writer sets it aside
     other_writer,
-    busy,      // a reader checked the file for longer than anyone waits
+    // A reader checked the file for longer than anyone waits, or a list aside can't be moved back
+    // now. That lasts as long as the drive fails; remove() is the way out.
+    busy,
     cancelled, // the job was let go
+    memory,    // too little: the file is as good as before, try again later
+    // A read of the file failed; it stays: see set_aside_unreadable(). For a reader this or
+    // `failed` may speak of a file aside: then that does nothing, and a writer's open is the way
+    // out.
+    unreadable,
     failed,
+    // Writers: a file of another build or source is in the place, and none of the eight aside may
+    // go for it. The next start of the app is the way out where a folder can't be synced; else
+    // remove(), which takes the lists of them all.
+    no_place,
 };
 enum class Read : std::uint8_t
 {
@@ -61,8 +72,8 @@ enum class Read : std::uint8_t
     stale,     // saved with keys of another version: save the list again
     changed,   // Cursor: a newer list took its place; start again
     cancelled, // the job was let go
-    // Too little memory too; or the store was opened beside a writer that then let the file be:
-    // open it again.
+    memory,    // too little: not at once again, and no reason to open anything anew
+    // Also when the store was opened beside a writer that then let the file be: open it again.
     failed,
 };
 enum class Fault : std::uint8_t
@@ -72,7 +83,14 @@ enum class Fault : std::uint8_t
     full,   // the drive
     busy,   // a reader held the file longer than a writer waits
     memory, // too little: file and store are as good as before, try again later
+    // The write itself, and then this store may take no more; or it was not possible at all:
+    // another Writer is alive, a reader's store, the UI thread. Not again at once.
     failed,
+    note_too_long, // nothing was begun: shorten it, the list can be saved
+    // The file was found damaged since this store was opened, and the list is not saved. Close the
+    // store, open a writer, which checks the file, and save again, once: the second time it is as
+    // good as `failed`.
+    doubted,
 };
 
 // Where a page ended. Empty: the start. `added` counts only in TitleQuery::newest, and `pos` in
@@ -88,6 +106,24 @@ struct Key
     }
 };
 
+// Where a list came from, for its owner. The store itself reads only `rejected`: such a list is
+// none, and prune() removes its rows.
+enum class Origin : std::uint8_t
+{
+    copied, // from the file an older build keeps
+    verified,
+    native, // saved here
+    rejected,
+};
+// Kept with a list and given back.
+struct ListNote
+{
+    static constexpr std::size_t kMostKnown = 256, kMostExtra = 64 << 10; // bytes
+    Origin origin = Origin::native;
+    bool behind = false; // older than one that was shown before
+    std::string known, extra;
+};
+
 // ---- rows to save: the store works out the keys from the name (title_keys, channel_copy) ----
 // Texts are read before the call returns.
 struct AltIn
@@ -100,6 +136,7 @@ struct ChannelIn
     std::int64_t cat = 0, number = 0;
     std::string_view logo, url, tvg_id, tvg_name, extra;
     std::span<const AltIn> alts;
+    std::int64_t first_seen = 0; // 0: the old generation's, else the time of the save
 };
 struct TitleIn
 {
@@ -189,8 +226,13 @@ struct ListInfo
 {
     Read state = Read::failed;
     std::int64_t gen = 0;
-    std::uint64_t saved = 0, legacy_saved = 0;
+    std::uint64_t saved = 0;
     std::int64_t rows = 0;
+    // Another build left one that is later, or may be, which this one can't read: a refresh is due.
+    // Saving a list that is neither copied nor behind ends that. False proves nothing: that file
+    // may be unreadable, and with no list here nothing is compared.
+    bool outdated = false;
+    ListNote note;
 };
 // In the provider's order a page goes on after its last channel, wherever a save has moved it, or
 // after the place it had when it is gone. So across a save a channel moved past that point can be
@@ -223,18 +265,48 @@ class SourceStore
   public:
     static constexpr unsigned kBatchRows = 2000; // list rows in one transaction, at most
 
-    // A writer makes the file when there is none; one writer to a file. It deletes a file saved for
-    // another source, or whose first save was cut, and renames a damaged one to .bad. A reader
-    // leaves any such file alone and gets nullptr. The first to open a file that was not closed
+    // A writer makes the file when there is none; one writer to a file. It puts a file saved for
+    // another source aside, deletes one whose first save was cut, and renames a damaged one to
+    // .bad. A reader gets nullptr for any such file. The first to open a file that was not closed
     // checks it, and others, readers too, wait for that up to 10 s. What a reader found wrong is
     // remembered until a writer opens the file or it changes, once the file is a few seconds old.
-    // nullptr too on the UI thread or for no path; `result` says why. A file of another layout, a
-    // newer build's too, reads as none and stays as it is until a writer's open deletes it: open
-    // one only to save.
+    // nullptr too on the UI thread or for no path; `result` says why.
+    //
+    // One process uses the files: the app, with its phone page and its recorder.
+    //
+    // A file of another layout, a newer build's too, reads as none. A writer's open puts it, or
+    // another source's, aside: .old to .old9, eight at most. A writer that ends without a list, or
+    // whose open fails, puts the file back; after a cut the next open does, a reader's too. So does
+    // this build's own file when another build left one in its place, which goes aside. For that a
+    // reader renames files, and deletes one known to have no whole list, such as one whose lists
+    // were all rejected; it changes nothing else. A list of this build's that can't be moved back
+    // now is Opened::busy, never `none` nor a new file.
+    //
+    // A file aside goes once each of its lists has a later one here, saved for good, and another
+    // source's or program's once any list was. So a native save deletes a copied list of another
+    // build's, and rejecting that save later brings nothing back. Nothing goes while it is not
+    // known that the save outlasts a power cut: on a system that can't sync a folder, not before
+    // the app is started again.
+    //
+    // Only when there are eight aside a writer's open lets one more go, with no list saved for
+    // it: another program's or source's file, the one saved first before others; else another
+    // layout's whose lists all have later ones elsewhere, for certain; else one the drive can't
+    // read becomes .unreadable1 and so on. So with a login changed more than eight times and no
+    // list saved for good, the lists of the first ones are lost. Files that can't tell their lists,
+    // are damaged or may have the latest never go: with eight of those it is Opened::no_place. The
+    // same where a folder can't be synced and this run made them all. Nor is a new file made while
+    // there are nine, a swap having failed half way: that is Opened::busy until one is back.
+    //
+    // Which list is later its turn says, not the clock: one above all that were seen. A save that
+    // could not read some file takes a turn 2^32 higher and marks it, for the list there may have
+    // a higher one yet. A list saved as copied, verified or behind takes the lowest turn and the
+    // mark, whatever is made of it later. A marked list covers none and is covered only by a save
+    // of that list that read it. Every later layout must keep the step, the mark and the highest
+    // turn, 2^62, and `source_fp` in `meta`, or have it taken for this source's.
     //
     // Damage met later, in a file that was closed whole: that read says Read::failed, and so do all
-    // others until a writer is opened, or the save Fault::failed, and that writer takes no more. So
-    // after Read::failed open a writer, and after a failed write close it and open another: it
+    // others until a writer is opened, or the save Fault::doubted, and that writer takes no more.
+    // So after Read::failed open a writer, and after a failed write close it and open another: it
     // checks the file and sets a damaged one aside. A reader writes nothing down: after a restart
     // its first read of the damaged page fails again, and the same follows.
     static std::unique_ptr<SourceStore> open(const std::string &path, std::uint64_t source_fp,
@@ -243,6 +315,13 @@ class SourceStore
     // Deletes the file and what lies beside it, or as much of it as it can. False when some is
     // left, while a writer has it, or when let go as it waits for a reader's check.
     static bool remove(const std::string &path, jobs::Job &job);
+    // For a file a writer's open found Opened::unreadable again after a restart, never the first
+    // time. It is renamed, not deleted, so that the bad part of the drive stays taken; three are
+    // kept beside the newest once a list is saved. False when it can be read after all, or not be
+    // renamed, or when somebody has the file.
+    static bool set_aside_unreadable(const std::string &path, jobs::Job &job);
+    // Whether a file was set aside, damaged or unreadable, since the last drop_bad().
+    static bool has_bad(const std::string &path);
     ~SourceStore();
     SourceStore(const SourceStore &) = delete;
     SourceStore &operator=(const SourceStore &) = delete;
@@ -253,6 +332,8 @@ class SourceStore
 
     // ---- reading: once open, never waits for a writer (Read::busy) ----
     store::ListInfo info(jobs::Job &job, store::Kind list) const;
+    // Goes through the whole file, as the open of one that was not closed does.
+    store::Read check(jobs::Job &job) const;
     store::Rows<store::CategoryRow> categories(jobs::Job &job, store::Kind list) const;
     store::Page<store::ChannelRow> channels(jobs::Job &job, const store::ChannelQuery &query,
                                             const store::Key &after = {},
@@ -275,6 +356,9 @@ class SourceStore
     store::Page<store::ChannelRow> by_copy_key(jobs::Job &job, std::uint64_t key,
                                                const store::Key &after = {},
                                                unsigned limit = 500) const;
+    // Live channels in the order asked for, whatever the keys' version; the rest are left out.
+    store::Rows<store::ChannelRow> channels_by_id(jobs::Job &job,
+                                                  std::span<const std::string_view> ids) const;
     store::Rows<store::Details> details(jobs::Job &job, std::string_view id) const;
     store::Rows<store::EpisodeRow> episodes(jobs::Job &job, std::string_view series) const;
 
@@ -322,6 +406,31 @@ class SourceStore
         return {*this, kind, true};
     }
 
+    // The whole live list in the provider's order, whatever the keys' version, a batch at a time:
+    // the file is free in between.
+    class ChannelScan
+    {
+      public:
+        static constexpr unsigned kMost = 2000;
+        // Texts in a batch, about; its last row may go over it.
+        static constexpr std::size_t kMostBytes = std::size_t{2} << 20;
+        // Appends up to `limit`, 1 to kMost; none appended with Read::ok is the end.
+        store::Read next(jobs::Job &job, std::vector<store::ChannelRow> *out,
+                         unsigned limit = kMost);
+
+      private:
+        friend class SourceStore;
+        explicit ChannelScan(const SourceStore &store) : store_(store)
+        {
+        }
+        const SourceStore &store_;
+        std::int64_t gen_ = 0, pos_ = 0;
+    };
+    ChannelScan scan() const
+    {
+        return ChannelScan(*this);
+    }
+
     // ---- writing: Role::writer only ----
     // One list's new generation: stage() and categories(), then order_chunk() until done, then
     // flip(). Left before flip(), the old list stays and prune() clears the rest. After a false
@@ -352,8 +461,8 @@ class SourceStore
 
       private:
         friend class SourceStore;
-        Writer(SourceStore &store, store::Kind kind, std::uint64_t saved,
-               std::uint64_t legacy_saved, jobs::Job &job);
+        Writer(SourceStore &store, store::Kind kind, std::uint64_t saved, store::ListNote note,
+               jobs::Job &job);
         bool begin();
         bool usable();
         void fail(bool cancelled);
@@ -363,7 +472,8 @@ class SourceStore
         void end();
         SourceStore &store_;
         const store::Kind kind_;
-        const std::uint64_t saved_, legacy_saved_;
+        const std::uint64_t saved_;
+        const store::ListNote note_;
         jobs::Job &job_;
         struct Sorting;
         std::unique_ptr<Sorting> sorting_;
@@ -371,10 +481,17 @@ class SourceStore
         bool begun_ = false, ordered_ = false, ended_ = false;
         store::Fault fault_ = store::Fault::none;
     };
-    // `saved`: unix time. nullptr while another Writer is alive (Fault::failed), or when it
-    // can't be written; `why` says so.
+    // `saved`: unix time. nullptr while another Writer is alive (Fault::failed), when the file
+    // is in doubt (Fault::doubted) or can't be written, or for a note too long; `why` says so.
     std::unique_ptr<Writer> write(store::Kind list, std::uint64_t saved, jobs::Job &job,
-                                  std::uint64_t legacy_saved = 0, store::Fault *why = nullptr);
+                                  store::ListNote note = {}, store::Fault *why = nullptr);
+    // Changes a saved list's origin. Reject only one saved as copied: another build's file may
+    // have gone for one saved as native. False too when `gen` is no longer the current one, or was
+    // rejected.
+    bool mark(jobs::Job &job, store::Kind list, std::int64_t gen, store::Origin origin);
+    // After a list was saved here: deletes a damaged file set aside before, and counts an
+    // unreadable one, which stays, no longer.
+    bool drop_bad();
     // Deletes what no list uses, in small transactions, and shrinks the file, but for the room the
     // largest list's next save will need. True once nothing is left.
     bool prune(jobs::Job &job);
@@ -395,6 +512,7 @@ class SourceStore
     SourceStore(std::shared_ptr<File> file, std::shared_ptr<Connection> connection,
                 store::Role role, std::uint64_t source_fp);
     bool prune_rows(jobs::Job &job);
+    bool set_origin(jobs::Job &job, store::Kind list, std::int64_t gen, store::Origin origin);
     bool add_details(jobs::Job &job, std::span<const store::Details> rows);
     bool add_episodes(jobs::Job &job, std::string_view series, std::uint64_t saved,
                       std::span<const store::EpisodeRow> rows);

@@ -9,7 +9,9 @@
 #include "ui_thread_check.hpp"
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <algorithm>
@@ -35,6 +37,61 @@
 #define __SANITIZE_ADDRESS__ 1
 #endif
 #endif
+
+// Before every rename and delete of a file, SQLite's too.
+std::function<void()> g_file_step;
+std::function<void(const std::string &from, const std::string &to)> g_file_change; // to: or none
+// What to say of a file's stat(), and of a folder's sync; 0: what is so.
+std::function<int(const std::string &)> g_stat;
+std::function<int()> g_folder_sync;
+extern "C" int renameat(int from_folder, const char *from, int to_folder, const char *to) noexcept
+{
+    if (g_file_step)
+        g_file_step();
+    if (g_file_change)
+        g_file_change(from, to);
+    return static_cast<int>(syscall(SYS_renameat2, from_folder, from, to_folder, to, 0));
+}
+extern "C" int unlinkat(int folder, const char *path, int flags) noexcept
+{
+    if (g_file_step)
+        g_file_step();
+    if (g_file_change)
+        g_file_change(path, "");
+    return static_cast<int>(syscall(SYS_unlinkat, folder, path, flags));
+}
+extern "C" int unlink(const char *path) noexcept
+{
+    return unlinkat(AT_FDCWD, path, 0);
+}
+extern "C" int stat(const char *path, struct stat *file) noexcept
+{
+    if (const int error = g_stat ? g_stat(path) : 0)
+    {
+        errno = error;
+        return -1;
+    }
+    return static_cast<int>(syscall(SYS_newfstatat, AT_FDCWD, path, file, 0));
+}
+static int sync_now(long call, int file)
+{
+    struct stat what = {};
+    if (g_folder_sync && fstat(file, &what) == 0 && S_ISDIR(what.st_mode))
+        if (const int error = g_folder_sync())
+        {
+            errno = error;
+            return -1;
+        }
+    return static_cast<int>(syscall(call, file));
+}
+extern "C" int fsync(int file)
+{
+    return sync_now(SYS_fsync, file);
+}
+extern "C" int fdatasync(int file)
+{
+    return sync_now(SYS_fdatasync, file);
+}
 
 namespace
 {
@@ -395,11 +452,11 @@ class SourceStoreTest : public ::testing::Test
         sqlite3_close(db);
         return value;
     }
-    static void change(const std::string &file, const char *sql)
+    static void change(const std::string &file, const std::string &sql)
     {
         sqlite3 *db = nullptr;
         ASSERT_EQ(sqlite3_open_v2(file.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
-        EXPECT_EQ(sqlite3_exec(db, sql, nullptr, nullptr, nullptr), SQLITE_OK);
+        EXPECT_EQ(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
         sqlite3_close(db);
     }
     void first_list(const std::vector<Title> &rows, Kind kind = Kind::movies)
@@ -1023,10 +1080,12 @@ TEST_F(SourceStoreTest, FingerprintMismatchDiscards)
         [&](Job &job)
         {
             EXPECT_EQ(open(path, Role::reader, job, kSource + 1)->titles(job, {}).rows.size(), 5u);
-            EXPECT_TRUE(open(path, Role::writer, job)); // a writer deletes it
+            EXPECT_TRUE(open(path, Role::writer, job)); // it saves nothing: the file is back
+            EXPECT_EQ(opening(path, Role::reader, job, kSource + 1), Opened::ok);
+            ASSERT_TRUE(save(*open(path, Role::writer, job), job, Kind::movies, rows));
             EXPECT_EQ(opening(path, Role::reader, job, kSource + 1), Opened::other_source);
         });
-    EXPECT_EQ(number(path, "SELECT count(*) FROM title"), 0);
+    EXPECT_EQ(number(path, "SELECT count(*) FROM title"), std::ssize(rows));
 }
 
 TEST_F(SourceStoreTest, FullDriveAbandonsTheGeneration)
@@ -1470,7 +1529,9 @@ TEST_F(SourceStoreTest, RowsComeBackAsTheyWereSaved)
                     in[3].id = "c4";
                     in[3].name = "Quarry";
                 }
-                const auto writer = store->write(Kind::live, saved, job, 77);
+                const auto writer =
+                    store->write(Kind::live, saved, job,
+                                 {Origin::copied, third, std::string("\0known", 6), "extra"});
                 const std::vector<CategoryRow> cats = {{4, "Group", 2, 1, 0}};
                 ASSERT_TRUE(writer->categories(cats));
                 ASSERT_TRUE(writer->stage(std::span<const ChannelIn>(in)));
@@ -1510,7 +1571,11 @@ TEST_F(SourceStoreTest, RowsComeBackAsTheyWereSaved)
             const auto cats = store->categories(job, Kind::live);
             ASSERT_EQ(cats.rows.size(), 1u);
             EXPECT_EQ(cats.rows[0].name, "Group");
-            EXPECT_EQ(store->info(job, Kind::live).legacy_saved, 77u);
+            const auto note = store->info(job, Kind::live).note;
+            EXPECT_EQ(note.origin, Origin::copied);
+            EXPECT_TRUE(note.behind);
+            EXPECT_EQ(note.known, std::string("\0known", 6));
+            EXPECT_EQ(note.extra, "extra");
 
             const Details details{"m1", "Plot", "Cast", "Genre", "Poster", true};
             ASSERT_TRUE(store->save_details(job, {&details, 1}));
@@ -3267,7 +3332,7 @@ TEST_F(SourceStoreTest, AFullDriveIsNotCheckedAtEveryStart)
                 const auto store = open(path, Role::writer, job);
                 EXPECT_FALSE(store->prune(job));
                 auto why = Fault::none;
-                EXPECT_FALSE(store->write(Kind::movies, 2000, job, 0, &why));
+                EXPECT_FALSE(store->write(Kind::movies, 2000, job, {}, &why));
                 EXPECT_EQ(why, Fault::full);
                 EXPECT_EQ(all_titles(*store, job), sorted_ids(rows));
             }
@@ -3433,8 +3498,8 @@ TEST_F(SourceStoreTest, ARefusalIsRememberedUntilTheFileChanges)
             }
             old();
             before = looked();
-            for (int i = 0; i < 3; ++i) // a file with no list yet
-                EXPECT_EQ(opening(path, Role::reader, job, kSource + 1), Opened::none);
+            for (int i = 0; i < 3; ++i) // the old one is back
+                EXPECT_EQ(opening(path, Role::reader, job, kSource + 1), Opened::other_source);
             EXPECT_EQ(looked(), before + 1);
             {
                 const auto store = open(path, Role::writer, job, kSource + 1);
@@ -3496,14 +3561,14 @@ TEST_F(SourceStoreTest, ARefusedSaveSaysWhy)
             const auto store = open(path, Role::writer, self);
             auto why = Fault::none;
             {
-                const auto writer = store->write(Kind::movies, 2, self, 0, &why);
+                const auto writer = store->write(Kind::movies, 2, self, {}, &why);
                 EXPECT_TRUE(writer);
                 EXPECT_EQ(why, Fault::none);
-                EXPECT_FALSE(store->write(Kind::series, 2, self, 0, &why));
+                EXPECT_FALSE(store->write(Kind::series, 2, self, {}, &why));
                 EXPECT_EQ(why, Fault::failed);
             }
             jobs.interrupt_one(job);
-            EXPECT_FALSE(store->write(Kind::movies, 2, self, 0, &why));
+            EXPECT_FALSE(store->write(Kind::movies, 2, self, {}, &why));
             EXPECT_EQ(why, Fault::cancelled);
         });
     jobs.run_now(job);
@@ -4264,8 +4329,8 @@ TEST_F(SourceStoreDamage, MetByASave)
             writer.reset();
             // That writer takes no more.
             auto why = Fault::none;
-            EXPECT_FALSE(store->write(Kind::series, 2000, job, 0, &why));
-            EXPECT_EQ(why, Fault::failed);
+            EXPECT_FALSE(store->write(Kind::series, 2000, job, {}, &why));
+            EXPECT_EQ(why, Fault::doubted);
             const Details details{"x", "plot", "", "", "", true};
             EXPECT_FALSE(store->save_details(job, {&details, 1}));
             EXPECT_FALSE(store->save_episodes(job, "x", 1, {}));
@@ -4301,10 +4366,44 @@ TEST_F(SourceStoreDamage, MetByAReadBesideASave)
                 ASSERT_TRUE(writer && stage(*writer, rows_));
                 EXPECT_EQ(read_all(*reader, job), Read::failed);
                 EXPECT_FALSE(order(*writer));
-                EXPECT_EQ(writer->fault(), Fault::failed);
+                EXPECT_EQ(writer->fault(), Fault::doubted);
             }
             EXPECT_EQ(clean(path), 0);
             mended(job);
+        });
+}
+
+// A caller can tell a store to open again from one to leave alone.
+TEST_F(SourceStoreDamage, AWriteSaysWhetherToOpenAgain)
+{
+    damage_leaf(path, "title");
+    work(
+        [&](Job &job)
+        {
+            auto why = Fault::none;
+            {
+                const auto store = open(path, Role::writer, job);
+                const auto reader = open(path, Role::reader, job);
+                ASSERT_TRUE(store && reader);
+                {
+                    const auto other = store->write(Kind::series, 2000, job);
+                    ASSERT_TRUE(other);
+                    EXPECT_FALSE(store->write(Kind::movies, 2000, job, {}, &why));
+                    EXPECT_EQ(why, Fault::failed);
+                    EXPECT_EQ(read_all(*reader, job), Read::failed);
+                    EXPECT_FALSE(store->write(Kind::movies, 2000, job, {}, &why));
+                    EXPECT_EQ(why, Fault::failed); // opening again is no way past the other
+                    EXPECT_FALSE(stage(*other, rows_));
+                    EXPECT_EQ(other->fault(), Fault::doubted);
+                }
+                EXPECT_FALSE(store->write(Kind::movies, 2000, job, {}, &why));
+                EXPECT_EQ(why, Fault::doubted);
+                EXPECT_FALSE(reader->write(Kind::movies, 2000, job, {}, &why));
+                EXPECT_EQ(why, Fault::failed);
+            }
+            const auto store = open(path, Role::writer, job);
+            ASSERT_TRUE(store);
+            EXPECT_TRUE(save(*store, job, Kind::movies, rows_));
         });
 }
 
@@ -4467,7 +4566,7 @@ TEST_F(SourceStoreDamage, ANewerLayoutIsNotDamage)
     {
         fs::remove(path);
         first_list(rows_);
-        change(path, "PRAGMA user_version=2");
+        change(path, "PRAGMA user_version=3");
         if (!readable)
             change(path, "PRAGMA writable_schema=1;"
                          "UPDATE sqlite_master SET sql='CREATE TABLE title(?' "
@@ -4496,7 +4595,7 @@ TEST_F(SourceStoreDamage, ANewerLayoutIsNotDamage)
                 EXPECT_EQ(files(), beside);
                 const auto lines = [&] {
                     return std::count(logged.begin(), logged.end(),
-                                      "source store: layout 2 replaced by 1");
+                                      "source store: layout 3 replaced by 2");
                 };
                 EXPECT_EQ(lines(), 0);
                 for (int i = 0; i < 2; ++i)
@@ -4554,7 +4653,7 @@ TEST_F(SourceStoreDamage, AnErrorInAFileThatIsNoStoreIsNotDamage)
                          ++from)
                     {
                         io_vfs::fail_read_from = io_vfs::counts.reads + from;
-                        EXPECT_EQ(opening(copy, role, job), Opened::failed) << from;
+                        EXPECT_EQ(opening(copy, role, job), Opened::unreadable) << from;
                         EXPECT_EQ(fs::file_size(copy), bytes.size()) << from;
                     }
                 io_vfs::fail_read_from = 0;
@@ -4572,6 +4671,7 @@ class SourceStoreWhole : public SourceStoreDamage
 {
   protected:
     std::string whole_;
+    Opened why_ = Opened::unreadable; // when it isn't opened
     void SetUp() override
     {
         SourceStoreDamage::SetUp();
@@ -4593,7 +4693,7 @@ class SourceStoreWhole : public SourceStoreDamage
     }
     void still_whole(Job &job, Role role, Opened result)
     {
-        EXPECT_TRUE(result == Opened::ok || result == Opened::failed) << static_cast<int>(result);
+        EXPECT_TRUE(result == Opened::ok || result == why_) << static_cast<int>(result);
         EXPECT_FALSE(fs::exists(path + ".bad"));
         const auto store = open(path, role, job);
         ASSERT_TRUE(store);
@@ -4633,6 +4733,7 @@ TEST_F(SourceStoreWhole, WhicheverReadFails)
 }
 TEST_F(SourceStoreWhole, HoweverLittleMemoryThereIs)
 {
+    why_ = Opened::memory;
     for (const auto role : {Role::reader, Role::writer})
     {
         unsigned failed = 0, opened = 0;
@@ -4751,7 +4852,7 @@ TEST_F(SourceStoreOrder, EndsAPrune)
         if (!all) // a list that is not there has generation 0
             change(path, "DELETE FROM list WHERE name='live'");
         else
-            change(path, "INSERT INTO list VALUES('series',9,0,0,0,0,0,0)");
+            change(path, "INSERT INTO list VALUES('series',9,0,0,0,0,0,0,0,NULL,NULL)");
         bounded(ends);
         if (HasFailure())
             return;
@@ -5083,7 +5184,7 @@ TEST_F(SourceStoreDamage, NothingIsWrittenWithoutAJournal)
                 EXPECT_FALSE(store->save_episodes(job, "x", 1, {&episode, 1}));
                 EXPECT_FALSE(store->prune(job));
                 auto why = Fault::none; // so categories() has no Writer to be called on
-                EXPECT_FALSE(store->write(Kind::movies, 2000, job, 0, &why));
+                EXPECT_FALSE(store->write(Kind::movies, 2000, job, {}, &why));
                 EXPECT_EQ(why, Fault::failed);
                 EXPECT_EQ(files_bytes(), before);
             }
@@ -5117,7 +5218,7 @@ class SourceStoreMemory : public SourceStoreTest
                  [this](SourceStore &store, Job &job)
                  {
                      auto why = Fault::none;
-                     const auto writer = store.write(Kind::movies, 2000, job, 0, &why);
+                     const auto writer = store.write(Kind::movies, 2000, job, {}, &why);
                      const CategoryRow category{1, "category", 1, 0, 0};
                      if (writer && stage(*writer, new_) && writer->categories({&category, 1}) &&
                          order(*writer) && writer->flip())
@@ -5144,7 +5245,7 @@ class SourceStoreMemory : public SourceStoreTest
                      const auto page = store.titles(job, {}, {}, 500);
                      const auto search = store.search(job, "item1", kAllKinds);
                      for (const auto state : {page.state, search.state})
-                         EXPECT_TRUE(state == Read::ok || state == Read::failed)
+                         EXPECT_TRUE(state == Read::ok || state == Read::memory)
                              << static_cast<int>(state);
                      if (page.state == Read::ok)
                          EXPECT_EQ(page.rows.size(), old_.size());
@@ -5238,9 +5339,9 @@ TEST_F(SourceStoreMemory, AReaderWithNoneReadsOnLater)
                     const auto state = store->titles(job, {}, {}, 500).state;
                     more = io_vfs::Memory::count >= io_vfs::Memory::fail_from;
                     io_vfs::Memory::fail_from = 0;
-                    EXPECT_TRUE(state == Read::ok || state == Read::failed)
+                    EXPECT_TRUE(state == Read::ok || state == Read::memory)
                         << static_cast<int>(state);
-                    failed += state == Read::failed;
+                    failed += state == Read::memory;
                     const auto writer = open(path, Role::writer, job);
                     ASSERT_TRUE(writer);
                     const Details details{"x", "plot", "", "", "", true};
@@ -5346,7 +5447,7 @@ TEST_F(SourceStoreMemory, ARefusedStatementIsLogged)
                     if (std::string(way.name) == "save")
                     {
                         auto why = Fault::none;
-                        EXPECT_FALSE(store->write(Kind::movies, 2000, job, 0, &why));
+                        EXPECT_FALSE(store->write(Kind::movies, 2000, job, {}, &why));
                         EXPECT_EQ(why, Fault::failed);
                     }
                     else
@@ -5409,5 +5510,2624 @@ TEST_F(SourceStoreMemory, ALostGenerationNumberIsFoundAgain)
                 EXPECT_EQ(found(*store, job, "old"), sorted_ids(old_));
             });
     }
+}
+// ---- list notes, whole-list reads, and files set aside ----
+class SourceStoreList : public SourceStoreTest
+{
+  protected:
+    static bool save_live(SourceStore &store, Job &job, std::span<const ChannelIn> rows,
+                          std::uint64_t saved = 1000, ListNote note = {})
+    {
+        const auto writer = store.write(Kind::live, saved, job, std::move(note));
+        return writer && writer->stage(rows) && order(*writer) && writer->flip();
+    }
+    static std::vector<std::string> scanned(const SourceStore &store, Job &job, unsigned limit,
+                                            Read *state)
+    {
+        auto scan = store.scan();
+        std::vector<ChannelRow> rows;
+        for (std::size_t before = 0;; before = rows.size())
+        {
+            *state = scan.next(job, &rows, limit);
+            EXPECT_LE(rows.size() - before, limit);
+            if (*state != Read::ok || rows.size() == before)
+                break;
+        }
+        std::vector<std::string> ids;
+        for (const auto &row : rows)
+            ids.push_back(row.id);
+        return ids;
+    }
+    // A file of another build's layout, with this source's films.
+    void foreign(const std::vector<Title> &rows)
+    {
+        fs::remove(path);
+        first_list(rows);
+        change(path, "PRAGMA user_version=3");
+    }
+    std::string bytes_of(const std::string &file) const
+    {
+        std::ifstream in(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    }
+};
+
+TEST_F(SourceStoreList, AScanGivesEveryChannelInTheProvidersOrder)
+{
+    std::vector<std::string> ids, names;
+    for (int i = 0; i < 4500; ++i)
+    {
+        ids.push_back("c" + std::to_string(i * 7919 % 4501));
+        names.push_back("Name " + std::to_string(i % 97));
+    }
+    const std::vector<AltIn> two = {{"u1", "g1"}, {"u2", "g2"}}, one = {{"u3", ""}};
+    std::vector<ChannelIn> in(ids.size());
+    for (std::size_t i = 0; i < in.size(); ++i)
+    {
+        in[i].id = ids[i];
+        in[i].name = names[i];
+        if (i % 5 == 0)
+            in[i].alts = two;
+        else if (i % 1999 == 1)
+            in[i].alts = one;
+    }
+    work(
+        [&](Job &job)
+        {
+            const auto store = open(path, Role::writer, job);
+            ASSERT_TRUE(save_live(*store, job, in));
+            const Traced traced;
+            const auto reader = open(path, Role::reader, job);
+            auto state = Read::failed;
+            for (const unsigned limit : {2000u, 700u})
+            {
+                EXPECT_EQ(scanned(*reader, job, limit, &state), ids);
+                EXPECT_EQ(state, Read::ok);
+                change(path, "UPDATE list SET keys=keys+1"); // stale keys don't matter
+            }
+            // One look at the alternates a batch, not one a row.
+            EXPECT_LT(Traced::running("FROM alt"), 40u);
+            std::vector<ChannelRow> rows;
+            auto scan = reader->scan();
+            while (rows.size() < 4500 && scan.next(job, &rows) == Read::ok)
+                ;
+            ASSERT_EQ(rows.size(), 4500u);
+            for (std::size_t i = 0; i < rows.size(); ++i)
+            {
+                ASSERT_EQ(rows[i].alts.size(), in[i].alts.size()) << i;
+                for (std::size_t at = 0; at < rows[i].alts.size(); ++at)
+                    ASSERT_EQ(rows[i].alts[at].url + rows[i].alts[at].group,
+                              std::string(in[i].alts[at].url) + std::string(in[i].alts[at].group));
+            }
+        });
+}
+
+TEST_F(SourceStoreList, AScanEndsWhenANewerListTakesItsPlace)
+{
+    const auto rows = numbered("live", 30);
+    first_list(rows, Kind::live);
+    work(
+        [&](Job &job)
+        {
+            const auto reader = open(path, Role::reader, job);
+            auto scan = reader->scan();
+            std::vector<ChannelRow> out;
+            ASSERT_EQ(scan.next(job, &out, 10), Read::ok);
+            const auto store = open(path, Role::writer, job);
+            ASSERT_TRUE(save(*store, job, Kind::live, rows, 2000));
+            EXPECT_EQ(scan.next(job, &out, 10), Read::changed);
+            EXPECT_EQ(out.size(), 10u);
+            ASSERT_TRUE(
+                store->mark(job, Kind::live, reader->info(job, Kind::live).gen, Origin::rejected));
+            EXPECT_EQ(scan.next(job, &out, 10), Read::none);
+        });
+}
+
+TEST_F(SourceStoreList, ChannelsAreFoundByIdWithTheirAlternates)
+{
+    const std::vector<AltIn> alts = {{"u1", "g1"}};
+    std::vector<ChannelIn> in(3);
+    in[0].id = "a", in[1].id = "b", in[2].id = "c";
+    in[0].name = in[1].name = in[2].name = "Same";
+    in[1].alts = alts;
+    work(
+        [&](Job &job)
+        {
+            const auto store = open(path, Role::writer, job);
+            const std::vector<std::string_view> ids = {"c", "none", "b"};
+            EXPECT_EQ(store->channels_by_id(job, ids).state, Read::none);
+            ASSERT_TRUE(save_live(*store, job, in));
+            change(path, "UPDATE list SET keys=keys+1");
+            // Two under one hash.
+            change(path, "UPDATE entry SET a=(SELECT a FROM entry WHERE ix=1 AND at=2) "
+                         "WHERE ix=1 AND at=0");
+            const auto found = store->channels_by_id(job, ids);
+            EXPECT_EQ(found.state, Read::ok);
+            ASSERT_EQ(found.rows.size(), 2u);
+            EXPECT_EQ(found.rows[0].id + found.rows[1].id, "cb");
+            ASSERT_EQ(found.rows[1].alts.size(), 1u);
+            EXPECT_EQ(found.rows[1].alts[0].url, "u1");
+            EXPECT_TRUE(found.rows[0].alts.empty());
+        });
+}
+
+TEST_F(SourceStoreList, ANoteIsKeptWithItsListAlone)
+{
+    const auto rows = numbered("live", 5);
+    work(
+        [&](Job &job)
+        {
+            const auto store = open(path, Role::writer, job);
+            auto why = Fault::none;
+            ListNote large;
+            large.known.assign(ListNote::kMostKnown + 1, 'k');
+            EXPECT_FALSE(store->write(Kind::live, 1, job, large, &why));
+            EXPECT_EQ(why, Fault::note_too_long);
+            large.known.pop_back();
+            large.extra.assign(ListNote::kMostExtra + 1, 'e');
+            EXPECT_FALSE(store->write(Kind::live, 1, job, large, &why));
+            large.extra.pop_back();
+            large.behind = true;
+            large.origin = Origin::copied;
+            std::vector<ChannelIn> in(1);
+            in[0].id = "a";
+            ASSERT_TRUE(save_live(*store, job, in, 1, large));
+            {
+                // One that is cut leaves it.
+                const auto writer = store->write(Kind::live, 2, job, {});
+                ASSERT_TRUE(writer && writer->stage(std::span<const ChannelIn>(in)));
+            }
+            change(path, "UPDATE list SET keys=keys+1");
+            auto info = store->info(job, Kind::live);
+            EXPECT_EQ(info.state, Read::stale); // every field all the same
+            EXPECT_EQ(info.rows, 1);
+            EXPECT_EQ(info.note.known, large.known);
+            EXPECT_EQ(info.note.extra, large.extra);
+            EXPECT_TRUE(info.note.behind);
+            EXPECT_TRUE(store->mark(job, Kind::live, info.gen, Origin::verified));
+            EXPECT_EQ(store->info(job, Kind::live).note.origin, Origin::verified);
+            EXPECT_TRUE(store->info(job, Kind::live).note.behind);
+            ASSERT_TRUE(save(*store, job, Kind::live, rows, 2));
+            EXPECT_FALSE(store->mark(job, Kind::live, info.gen, Origin::rejected)); // not current
+            info = store->info(job, Kind::live);
+            EXPECT_EQ(info.state, Read::ok);
+            EXPECT_EQ(info.note.origin, Origin::native);
+            EXPECT_FALSE(info.note.behind);
+            EXPECT_EQ(info.note.known + info.note.extra, "");
+            EXPECT_FALSE(
+                open(path, Role::reader, job)->mark(job, Kind::live, info.gen, Origin::rejected));
+            const auto writer = store->write(Kind::movies, 3, job);
+            EXPECT_FALSE(store->mark(job, Kind::live, info.gen, Origin::rejected)); // a save runs
+        });
+    EXPECT_EQ(clean(path), 1);
+}
+
+TEST_F(SourceStoreList, ARejectedListIsNoneAndPruned)
+{
+    const auto films_there = numbered("film", 20);
+    first_list(films_there);
+    first_list(numbered("live", 50), Kind::live);
+    work(
+        [&](Job &job)
+        {
+            const auto store = open(path, Role::writer, job);
+            const auto gen = store->info(job, Kind::live).gen;
+            ASSERT_TRUE(store->mark(job, Kind::live, gen, Origin::rejected));
+            EXPECT_EQ(store->info(job, Kind::live).state, Read::none);
+            EXPECT_EQ(store->channels(job, {}).state, Read::none);
+            EXPECT_TRUE(store->prune(job));
+            // Its rows are gone: it is no list again.
+            EXPECT_FALSE(store->mark(job, Kind::live, gen, Origin::verified));
+            EXPECT_EQ(store->info(job, Kind::live).state, Read::none);
+            EXPECT_EQ(all_titles(*store, job), sorted_ids(films_there));
+        });
+    EXPECT_EQ(number(path, "SELECT count(*) FROM channel"), 0);
+    // A file with nothing else is as one whose first save was cut.
+    fs::remove(path);
+    first_list(numbered("live", 50), Kind::live);
+    work(
+        [&](Job &job)
+        {
+            {
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(store->mark(job, Kind::live, 1, Origin::rejected));
+            }
+            EXPECT_EQ(opening(path, Role::reader, job), Opened::none);
+            EXPECT_TRUE(open(path, Role::writer, job));
+        });
+    EXPECT_EQ(number(path, "SELECT count(*) FROM channel"), 0);
+}
+
+TEST_F(SourceStoreList, FirstSeenIsTheCallersOrTheOldLists)
+{
+    std::vector<ChannelIn> in(2);
+    in[0].id = "given";
+    in[1].id = "left";
+    in[0].first_seen = 40;
+    work(
+        [&](Job &job)
+        {
+            const auto store = open(path, Role::writer, job);
+            const auto seen = [&]
+            {
+                const std::vector<std::string_view> ids = {"given", "left"};
+                const auto rows = store->channels_by_id(job, ids).rows;
+                return std::pair(rows[0].first_seen, rows[1].first_seen);
+            };
+            ASSERT_TRUE(save_live(*store, job, in, 100));
+            EXPECT_EQ(seen(), std::pair(std::int64_t{40}, std::int64_t{100}));
+            in[0].first_seen = 30;
+            ASSERT_TRUE(save_live(*store, job, in, 200));
+            EXPECT_EQ(seen(), std::pair(std::int64_t{30}, std::int64_t{100}));
+        });
+}
+
+// Another build's file is back whole whenever the save that was to replace it did not end.
+TEST_F(SourceStoreList, AForeignFileIsKeptUntilTheNewListIsThere)
+{
+    const auto rows = numbered("film", 300);
+    foreign(rows);
+    const auto before = bytes_of(path);
+    const auto old = path + ".old";
+    const auto cut = [&](Job &job, bool full)
+    {
+        const io_vfs::Scope io;
+        const auto store = open(path, Role::writer, job);
+        ASSERT_TRUE(store);
+        EXPECT_EQ(bytes_of(old), before);
+        const auto writer = store->write(Kind::movies, 2, job);
+        ASSERT_TRUE(writer && stage(*writer, rows));
+        if (full)
+        {
+            io_vfs::fail_from = io_vfs::counts.writes + io_vfs::counts.syncs + 1;
+            EXPECT_FALSE(order(*writer) && writer->flip());
+            EXPECT_EQ(writer->fault(), Fault::full);
+            io_vfs::fail_from = 0;
+        }
+    };
+    for (const bool full : {false, true})
+    {
+        work([&](Job &job) { cut(job, full); });
+        EXPECT_EQ(bytes_of(path), before) << full;
+        EXPECT_FALSE(fs::exists(old));
+    }
+    work(
+        [&](Job &job)
+        {
+            { // a writer that wrote nothing, too
+                EXPECT_TRUE(open(path, Role::writer, job));
+                EXPECT_EQ(bytes_of(path), before);
+            }
+            const auto store = open(path, Role::writer, job);
+            const auto writer = store->write(Kind::movies, 2, job);
+            ASSERT_TRUE(writer && stage(*writer, rows) && order(*writer));
+            EXPECT_TRUE(fs::exists(old));
+            EXPECT_TRUE(writer->flip());
+            EXPECT_FALSE(fs::exists(old));
+        });
+    EXPECT_EQ(films(path), sorted_ids(rows));
+}
+
+// ---- files of several builds ----
+// The latest turn of each list over all files there, by looking at copies.
+class SourceStoreBuilds : public SourceStoreList
+{
+  protected:
+    using Turns = std::array<std::int64_t, 3>;
+    // The part of a file that never changes, as any build may write it: with it, a layout number
+    // and tables this one knows nothing of.
+    void other_build(const std::string &file, int layout, const Turns &turns) const
+    {
+        fs::remove(file);
+        std::ofstream(file).close();
+        change(file, "PRAGMA page_size=8192;PRAGMA application_id=1347704403;PRAGMA user_version=" +
+                         std::to_string(layout) +
+                         ";CREATE TABLE kept(list INTEGER PRIMARY KEY,turn INTEGER);"
+                         "CREATE TABLE rows(a,b,c);INSERT INTO rows VALUES(1,2,3)");
+        for (std::size_t kind = 0; kind < turns.size(); ++kind)
+            if (turns[kind] != 0)
+                change(file, "INSERT INTO kept VALUES(" + std::to_string(kind) + "," +
+                                 std::to_string(turns[kind]) + ")");
+    }
+    // This build's, with those lists.
+    void this_build(const std::string file, const Turns &turns) // may be `path`, changed here
+    {
+        const auto place = std::exchange(path, dir + "/made.sqlite3");
+        fs::remove(path);
+        for (const auto kind : {Kind::live, Kind::movies, Kind::series})
+            if (turns[static_cast<std::size_t>(kind)] != 0)
+                first_list(numbered("ours", 30), kind);
+        for (std::size_t kind = 0; kind < turns.size(); ++kind)
+            if (turns[kind] != 0)
+                change(path, "UPDATE kept SET turn=" + std::to_string(turns[kind]) +
+                                 " WHERE list=" + std::to_string(kind));
+        change(path, "DELETE FROM meta WHERE key='order'"); // it goes by those turns
+        fs::rename(path, file);
+        path = place;
+    }
+    static constexpr const char *kNames[] = {"",      ".old",  ".old2", ".old3", ".old4",
+                                             ".old5", ".old6", ".old7", ".old8", ".old9"};
+    using State = std::map<std::string, std::string>; // by ending
+    State state_now() const
+    {
+        State now;
+        for (const auto &file : files())
+            if (file.starts_with(fs::path(path).filename().string()))
+                now[file.substr(fs::path(path).filename().string().size())] =
+                    bytes_of(dir + "/" + file);
+        return now;
+    }
+    void put_state(const State &state) const
+    {
+        for (const auto &[ending, bytes] : state_now())
+            fs::remove(path + ending);
+        for (const auto &[ending, bytes] : state)
+            std::ofstream(path + ending, std::ios::binary) << bytes;
+    }
+    // layout -> its turns, for each file; a cut transaction is taken back in a copy.
+    std::vector<std::pair<int, Turns>> held(const State &state) const
+    {
+        std::vector<std::pair<int, Turns>> all;
+        const auto copy = dir + "/look";
+        for (const char *name : kNames)
+        {
+            if (!state.contains(name))
+                continue;
+            fs::remove(copy);
+            fs::remove(copy + "-journal");
+            std::ofstream(copy, std::ios::binary) << state.at(name);
+            if (const auto journal = std::string(name) + "-journal"; state.contains(journal))
+                std::ofstream(copy + "-journal", std::ios::binary) << state.at(journal);
+            Turns turns{};
+            sqlite3 *db = nullptr;
+            sqlite3_open(copy.c_str(), &db);
+            sqlite3_exec(
+                db, "SELECT list,turn FROM kept WHERE list>=0",
+                [](void *out, int, char **values, char **)
+                {
+                    (*static_cast<Turns *>(out))[static_cast<std::size_t>(std::atoi(values[0]))] =
+                        std::atoll(values[1]);
+                    return 0;
+                },
+                &turns, nullptr);
+            int layout = 0;
+            sqlite3_exec(
+                db, "PRAGMA user_version",
+                [](void *out, int, char **values, char **)
+                {
+                    *static_cast<int *>(out) = std::atoi(values[0]);
+                    return 0;
+                },
+                &layout, nullptr);
+            sqlite3_close(db);
+            all.emplace_back(layout, turns);
+        }
+        fs::remove(copy);
+        fs::remove(copy + "-journal");
+        return all;
+    }
+    static bool save_noted(SourceStore &store, Job &job, Kind kind, Origin origin, bool behind)
+    {
+        ListNote note;
+        note.origin = origin;
+        note.behind = behind;
+        const auto writer = store.write(kind, 1000, job, note);
+        const auto rows = numbered("noted", 20);
+        return writer &&
+               (kind == Kind::live ? stage_channels(*writer, rows) : stage(*writer, rows)) &&
+               order(*writer) && writer->flip();
+    }
+    bool quiet_ = false;             // while another build is at it
+    std::function<void()> on_saved_; // after each save of save_all()
+    // Another build in turn saves a list, with what is in the place put aside. No step of ours.
+    void another_builds(int layout, Kind kind)
+    {
+        quiet_ = true;
+        const auto step = std::exchange(g_file_step, nullptr);
+        const auto write = std::exchange(io_vfs::before_write, nullptr);
+        const auto sync = std::exchange(io_vfs::before_sync, nullptr);
+        auto turns = Turns{};
+        turns[static_cast<std::size_t>(kind)] =
+            latest(state_now())[static_cast<std::size_t>(kind)] + 1;
+        const auto *const place = std::ranges::find_if(kNames, [&](const char *name)
+                                                       { return !fs::exists(path + name); });
+        ASSERT_NE(place, std::end(kNames));
+        fs::rename(path, path + *place);
+        other_build(path, layout, turns);
+        if (g_folder_sync)
+            (void)g_folder_sync(); // long ago
+        quiet_ = false;
+        g_file_step = step;
+        io_vfs::before_write = write;
+        io_vfs::before_sync = sync;
+    }
+    struct Way
+    {
+        const char *name;
+        std::function<void()> prepare;
+        std::function<void(Job &)> run;
+    };
+    std::vector<Way> ways()
+    {
+        const auto rows = numbered("new", 60);
+        const auto save_all = [this, rows](Job &job, std::initializer_list<Kind> kinds)
+        {
+            const auto store = open(path, Role::writer, job);
+            ASSERT_TRUE(store);
+            for (const auto kind : kinds)
+            {
+                ASSERT_TRUE(save(*store, job, kind, rows));
+                if (on_saved_)
+                    on_saved_();
+            }
+        };
+        return {
+            {"over another build's", [this] { other_build(path, 3, {4, 5, 6}); },
+             [save_all](Job &job) { save_all(job, {Kind::live, Kind::movies, Kind::series}); }},
+            {"over another build's, nothing saved", [this] { other_build(path, 3, {4, 5, 6}); },
+             [save_all](Job &job) { save_all(job, {}); }},
+            {"over a later one, with ours aside",
+             [this]
+             {
+                 this_build(path + ".old", {1, 2, 3});
+                 other_build(path, 3, {4, 0, 0});
+             },
+             [save_all](Job &job) { save_all(job, {Kind::movies, Kind::live}); }},
+            {"three builds",
+             [this]
+             {
+                 this_build(path + ".old2", {4, 5, 0});
+                 other_build(path + ".old", 1, {1, 2, 3});
+                 other_build(path, 3, {7, 0, 0});
+             },
+             [save_all](Job &job) { save_all(job, {Kind::live, Kind::movies}); }},
+            {"a full drive", [this] { other_build(path, 3, {4, 5, 6}); },
+             [this, rows](Job &job)
+             {
+                 const auto store = open(path, Role::writer, job);
+                 io_vfs::fail_from = io_vfs::counts.writes + io_vfs::counts.syncs + 9;
+                 EXPECT_FALSE(save(*store, job, Kind::live, rows));
+                 io_vfs::fail_from = 0;
+             }},
+            {"over another build's, all places taken",
+             [this]
+             {
+                 other_build(path, 3, {4, 0, 7});
+                 other_build(path + ".old", 4, {1, 8, 0});
+                 other_build(path + ".old2", 5, {3, 5, 6});
+                 change(path + ".old2", "INSERT INTO kept VALUES(-1,3)");
+                 other_build(path + ".old3", 6, {2, 2, 2});
+             },
+             [save_all](Job &job) { save_all(job, {Kind::live, Kind::movies, Kind::series}); }},
+            {"copied beside later ones",
+             [this]
+             {
+                 other_build(path, 3, {4, 5, 0});
+                 this_build(path + ".old", {1, 2, 3});
+             },
+             [this, rows](Job &job)
+             {
+                 const auto store = open(path, Role::writer, job);
+                 ASSERT_TRUE(store);
+                 EXPECT_TRUE(save_noted(*store, job, Kind::movies, Origin::copied, false));
+                 EXPECT_TRUE(save_noted(*store, job, Kind::live, Origin::native, true));
+                 EXPECT_TRUE(save(*store, job, Kind::live, rows));
+             }},
+            {"with nothing aside", [this] { this_build(path, {4, 5, 6}); },
+             [save_all](Job &job) { save_all(job, {Kind::live, Kind::movies}); }},
+            {"three builds in turn", [this] { this_build(path, {1, 2, 3}); },
+             [this, save_all](Job &job)
+             {
+                 for (const auto kind : {Kind::live, Kind::movies, Kind::live})
+                 {
+                     another_builds(3, kind);
+                     another_builds(4, Kind::movies);
+                     save_all(job, {kind});
+                 }
+             }},
+        };
+    }
+    static std::int64_t latest_of(const Turns &turns)
+    {
+        return *std::ranges::max_element(turns);
+    }
+    Turns latest(const State &state) const
+    {
+        Turns latest{};
+        for (const auto &[layout, turns] : held(state))
+            for (std::size_t kind = 0; kind < latest.size(); ++kind)
+                latest[kind] = std::max(latest[kind], turns[kind]);
+        return latest;
+    }
+};
+
+// Fixed for good: files with it are on consoles, and other builds read them.
+TEST_F(SourceStoreBuilds, ThePartEveryBuildReadsNeverChanges)
+{
+    this_build(path, {4, 0, 9});
+    EXPECT_EQ(number(path, "SELECT count(*) FROM sqlite_master WHERE sql="
+                           "'CREATE TABLE kept(list INTEGER PRIMARY KEY,turn INTEGER)'"),
+              1);
+    EXPECT_EQ(number(path, "PRAGMA application_id"), 0x50545653);
+    EXPECT_EQ(number(path, "PRAGMA user_version"), 2);
+    EXPECT_EQ(number(path, "SELECT group_concat(list||'='||turn)='0=4,2=9' FROM kept"), 1);
+    work(
+        [&](Job &job) {
+            ASSERT_TRUE(save(*open(path, Role::writer, job), job, Kind::movies, numbered("m", 5)));
+        });
+    EXPECT_EQ(number(path, "SELECT turn FROM kept WHERE list=1"), 10);
+}
+
+// What is in the file's place and aside, and after an open by a reader and by a writer that saves
+// nothing.
+TEST_F(SourceStoreBuilds, TheBestFileIsInPlaceAndNoLatestListGoes)
+{
+    struct File
+    {
+        int layout = 0; // 0: none
+        Turns turns{};
+    };
+    struct Case
+    {
+        const char *name;
+        std::vector<File> files;                // in place, .old, ...
+        int in_place;                           // the layout afterwards
+        std::size_t after_reader, after_writer; // files
+    };
+    const Case cases[] = {
+        {"its first save was cut", {{3, {}}, {2, {1, 2, 3}}}, 2, 1, 1},
+        {"cut, and nothing of ours", {{2, {}}, {3, {1, 2, 3}}}, 3, 1, 1},
+        {"between two renames", {{}, {2, {1, 2, 3}}}, 2, 1, 1},
+        {"a newer build's is later", {{3, {4, 5, 6}}, {2, {1, 2, 3}}}, 2, 2, 2},
+        {"later, live only", {{3, {4, 0, 0}}, {2, {1, 2, 3}}}, 2, 2, 2},
+        {"ours is later", {{2, {4, 5, 6}}, {3, {1, 2, 3}}}, 2, 2, 1},
+        {"ours is later, live only", {{2, {4, 0, 0}}, {3, {1, 2, 3}}}, 2, 2, 2},
+        {"three builds, the middle one here", {{3, {7, 0, 0}}, {1, {1, 2, 3}}}, 3, 2, 2},
+        {"three, with one of ours", {{3, {7, 0, 0}}, {1, {1, 2, 3}}, {2, {4, 5, 0}}}, 2, 3, 3},
+        {"three, all before ours", {{2, {7, 8, 9}}, {1, {1, 2, 3}}, {3, {4, 5, 6}}}, 2, 3, 1},
+        {"three, cut", {{4, {}}, {1, {1, 2, 3}}, {3, {4, 5, 6}}}, 3, 2, 2},
+    };
+    for (const auto &c : cases)
+        for (const auto role : {Role::reader, Role::writer})
+        {
+            SCOPED_TRACE(std::string(c.name) + (role == Role::reader ? ", reader" : ", writer"));
+            put_state({});
+            for (std::size_t at = 0; at < c.files.size(); ++at)
+                if (const auto &file = c.files[at]; file.layout == 2 && latest_of(file.turns) != 0)
+                    this_build(path + kNames[at], file.turns);
+                else if (file.layout == 2) // a cut one of ours
+                    work([&](Job &job) { EXPECT_TRUE(open(path, Role::writer, job)); });
+                else if (file.layout != 0)
+                    other_build(path + kNames[at], file.layout, file.turns);
+            const auto before = latest(state_now());
+            for (int again = 0; again < 2; ++again) // and then it stays so
+            {
+                work(
+                    [&](Job &job)
+                    {
+                        EXPECT_EQ(opening(path, role, job), role == Role::writer || c.in_place == 2
+                                                                ? Opened::ok
+                                                                : Opened::none);
+                    });
+                const auto now = state_now();
+                const auto files_now = held(now);
+                EXPECT_EQ(latest(now), before);
+                ASSERT_FALSE(files_now.empty());
+                EXPECT_TRUE(now.contains(""));
+                EXPECT_EQ(files_now[0].first, c.in_place);
+                EXPECT_EQ(files_now.size(), role == Role::reader ? c.after_reader : c.after_writer);
+            }
+        }
+}
+
+TEST_F(SourceStoreBuilds, AFileGoesOnceEachOfItsListsHasALaterOne)
+{
+    const auto rows = numbered("new", 20);
+    other_build(path, 3, {4, 5, 6});
+    work(
+        [&](Job &job)
+        {
+            const auto store = open(path, Role::writer, job);
+            // Neither is a list.
+            const EpisodeRow episode{1, 1, "e", "", "", "", ""};
+            const Details details{"d", "", "", "", "", true};
+            ASSERT_TRUE(store->save_episodes(job, "x", 1, {&episode, 1}));
+            ASSERT_TRUE(store->save_details(job, {&details, 1}));
+        });
+    EXPECT_EQ(held(state_now()), (std::vector<std::pair<int, Turns>>{{3, {4, 5, 6}}}));
+    for (const auto kind : {Kind::live, Kind::movies, Kind::series})
+    {
+        EXPECT_EQ(held(state_now()).size(), kind == Kind::live ? 1u : 2u);
+        work([&](Job &job) { ASSERT_TRUE(save(*open(path, Role::writer, job), job, kind, rows)); });
+    }
+    EXPECT_EQ(held(state_now()), (std::vector<std::pair<int, Turns>>{{2, {7, 8, 9}}}));
+    // One that can't tell stays: it may be the only copy.
+    put_state({});
+    first_list(rows);
+    change(path, "DROP TABLE kept;PRAGMA user_version=1");
+    const auto before = bytes_of(path);
+    for (const auto kind : {Kind::movies, Kind::live, Kind::series})
+    {
+        work([&](Job &job) { ASSERT_TRUE(save(*open(path, Role::writer, job), job, kind, rows)); });
+        EXPECT_EQ(bytes_of(path + ".old"), before);
+    }
+}
+
+// Killed at every write, sync, rename and delete: no open after it loses the latest of any list,
+// and none was lost before it.
+TEST_F(SourceStoreBuilds, NoCutLosesTheLatestOfAnyList)
+{
+    for (const auto &way : ways())
+    {
+        SCOPED_TRACE(way.name);
+        put_state({});
+        way.prepare();
+        std::vector<State> states;
+        const auto keep = [&]
+        {
+            if (auto now = state_now(); states.empty() || states.back() != now)
+                states.push_back(std::move(now));
+        };
+        work(
+            [&](Job &job)
+            {
+                const io_vfs::Scope io;
+                io_vfs::before_write = io_vfs::before_sync = [&](const std::string &) { keep(); };
+                g_file_step = keep;
+                way.run(job);
+                g_file_step = nullptr;
+            });
+        keep();
+        ASSERT_GT(states.size(), 3u);
+        Turns so_far{};
+        for (std::size_t at = 0; at < states.size(); ++at)
+        {
+            const auto there = latest(states[at]);
+            for (std::size_t kind = 0; kind < there.size(); ++kind)
+                EXPECT_GE(there[kind], so_far[kind]) << at;
+            so_far = there;
+            for (const auto role : {Role::reader, Role::writer})
+            {
+                put_state(states[at]);
+                work([&](Job &job) { (void)opening(path, role, job); });
+                const auto now = state_now();
+                EXPECT_EQ(latest(now), there)
+                    << at << (role == Role::reader ? " reader" : " writer");
+                if (latest_of(there) != 0) // a list is in the file's place
+                    EXPECT_NE(latest_of(held(now).front().second), 0) << at;
+                EXPECT_FALSE(fs::exists(path + ".bad"));
+            }
+            if (HasFailure())
+                return;
+        }
+    }
+}
+
+// What a power cut may leave of a folder: whatever was made, renamed or deleted there since it was
+// last synced may be undone, each for itself. What was written to a file is there.
+class Unsynced
+{
+  public:
+    using State = std::map<std::string, std::string>; // by ending
+    explicit Unsynced(std::string path) : path_(std::move(path))
+    {
+        sync();
+    }
+    void step(const std::string &from, const std::string &to)
+    {
+        if (!from.starts_with(path_))
+            return;
+        look();
+        const auto name = from.substr(path_.size());
+        const auto found = now_.find(name);
+        if (found == now_.end())
+            return;
+        const int file = found->second;
+        const auto place = to.empty() ? name : to.substr(path_.size());
+        if (const auto there = now_.find(place); there != now_.end())
+            gone_[there->second] = read(place);
+        now_.erase(name);
+        if (!to.empty())
+            now_[place] = file;
+        since_.push_back({name, to.empty() ? std::nullopt : std::optional(place), file});
+    }
+    void sync()
+    {
+        look();
+        synced_ = now_;
+        since_.clear();
+    }
+    std::set<State> after_a_cut()
+    {
+        look();
+        std::set<State> states;
+        std::map<int, std::string> bytes = gone_;
+        for (const auto &[name, file] : now_)
+            bytes[file] = read(name);
+        EXPECT_LT(since_.size(), 12u);
+        for (unsigned kept = 0; kept < 1u << since_.size(); ++kept)
+        {
+            auto names = synced_;
+            for (std::size_t at = 0; at < since_.size(); ++at)
+                if (const auto &[from, to, file] = since_[at]; (kept >> at & 1) != 0)
+                {
+                    if (const auto there = names.find(from);
+                        there != names.end() && there->second == file)
+                        names.erase(there);
+                    if (to)
+                        names[*to] = file;
+                }
+            State state;
+            for (const auto &[name, file] : names)
+                state[name] = bytes[file];
+            states.insert(std::move(state));
+        }
+        return states;
+    }
+
+  private:
+    struct Change
+    {
+        std::string from;
+        std::optional<std::string> to; // none: deleted; the same: made
+        int file;
+    };
+    std::string read(const std::string &ending) const
+    {
+        std::ifstream file(path_ + ending, std::ios::binary);
+        return {std::istreambuf_iterator<char>(file), {}};
+    }
+    void look() // for new ones
+    {
+        const auto base = fs::path(path_).filename().string();
+        for (const auto &entry : fs::directory_iterator(fs::path(path_).parent_path()))
+            if (const auto name = entry.path().filename().string(); name.starts_with(base))
+                if (const auto ending = name.substr(base.size()); !now_.contains(ending))
+                {
+                    now_[ending] = ++files_;
+                    since_.push_back({ending, ending, files_});
+                }
+    }
+    const std::string path_;
+    std::map<std::string, int> now_, synced_;
+    std::map<int, std::string> gone_;
+    std::vector<Change> since_;
+    int files_ = 0;
+};
+
+// The power goes at any moment: whatever of the folder's changes the drive has by then, each list
+// there was is there, and so is one whose save has ended.
+TEST_F(SourceStoreBuilds, NoPowerCutLosesTheLatestOfAnyList)
+{
+    for (const auto &way : ways())
+    {
+        SCOPED_TRACE(way.name);
+        put_state({});
+        way.prepare();
+        std::map<State, Turns> states; // and what each must hold
+        Turns safe = latest(state_now());
+        work(
+            [&](Job &job)
+            {
+                Unsynced folder(path);
+                const io_vfs::Scope io;
+                const auto keep = [&]
+                {
+                    if (quiet_)
+                        return;
+                    const auto step = std::exchange(g_file_change, nullptr);
+                    for (const auto &state : folder.after_a_cut())
+                    {
+                        auto &must = states[state]; // the same may be left later, when more is safe
+                        for (std::size_t kind = 0; kind < safe.size(); ++kind)
+                            must[kind] = std::max(must[kind], safe[kind]);
+                    }
+                    g_file_change = step;
+                };
+                io_vfs::before_write = io_vfs::before_sync = [&](const std::string &) { keep(); };
+                g_file_change = [&](const std::string &from, const std::string &to)
+                {
+                    keep();
+                    folder.step(from, to);
+                };
+                g_folder_sync = [&]
+                {
+                    keep();
+                    folder.sync();
+                    const auto step = std::exchange(g_file_change, nullptr);
+                    if (const auto now = state_now(); !now.contains("-journal")) // committed
+                        safe = latest(now);
+                    g_file_change = step;
+                    return 0;
+                };
+                on_saved_ = [&]
+                {
+                    const auto change = std::exchange(g_file_change, nullptr);
+                    safe = latest(state_now());
+                    g_file_change = change;
+                };
+                way.run(job);
+                keep();
+                on_saved_ = nullptr;
+                g_file_change = nullptr;
+                g_folder_sync = nullptr;
+            });
+        ASSERT_GT(states.size(), 10u);
+        for (const auto &[state, held_then] : states)
+            for (const auto role : {Role::reader, Role::writer})
+            {
+                put_state(state);
+                work([&](Job &job) { (void)opening(path, role, job); });
+                const auto now = latest(state_now());
+                for (std::size_t kind = 0; kind < now.size(); ++kind)
+                    EXPECT_GE(now[kind], held_then[kind]);
+                if (HasFailure())
+                {
+                    for (const auto &[ending, bytes] : state)
+                        ADD_FAILURE() << "file" << ending << ' ' << bytes.size();
+                    return;
+                }
+            }
+    }
+}
+
+// Whether a save outlasts a power cut is not known: nothing goes for it in this run.
+TEST_F(SourceStoreBuilds, NothingGoesForASaveThatMayBeUndone)
+{
+    for (const int error : {EIO, EINVAL}) // it failed; there is no such thing here
+    {
+        SCOPED_TRACE(error);
+        put_state({});
+        this_build(path, {4, 5, 6});
+        other_build(path + ".old", 3, {10, 11, 12});
+        const auto old = bytes_of(path + ".old");
+        g_folder_sync = [&] { return error; };
+        work(
+            [&](Job &job)
+            {
+                for (int time = 0; time < 2; ++time)
+                {
+                    const auto store = open(path, Role::writer, job);
+                    ASSERT_TRUE(store);
+                    for (const auto kind : {Kind::live, Kind::movies, Kind::series})
+                        EXPECT_TRUE(save(*store, job, kind, numbered("new", 5)));
+                    EXPECT_EQ(bytes_of(path + ".old"), old) << time;
+                }
+            });
+        // The next run, as far as the store can tell: it never saw this path.
+        const auto next = dir + "/next" + std::to_string(error);
+        fs::rename(path, next);
+        fs::rename(path + ".old", next + ".old");
+        work([&](Job &job) { EXPECT_TRUE(open(next, Role::writer, job)); });
+        EXPECT_EQ(fs::exists(next + ".old"), error == EIO);
+        g_folder_sync = nullptr;
+    }
+}
+
+// A stat() that fails does not say that a file is absent. At each of them, once or for one file.
+TEST_F(SourceStoreBuilds, AFileThatMayBeThereIsNeitherDeletedNorReplaced)
+{
+    std::vector<State> states;
+    const auto add = [&]
+    {
+        states.push_back(state_now());
+        put_state({});
+    };
+    this_build(path, {4, 5, 6});
+    this_build(path + ".old", {1, 2, 3});
+    other_build(path + ".old2", 3, {5, 0, 0});
+    add();
+    other_build(path, 3, {4, 5, 6});
+    add();
+    other_build(path, 3, {4, 0, 0});
+    this_build(path + ".old", {1, 2, 3});
+    add();
+    other_build(path + ".old", 3, {4, 5, 6});
+    add();
+    other_build(path, 3, {4, 0, 0});
+    other_build(path + ".old", 4, {0, 5, 0});
+    other_build(path + ".old2", 5, {0, 0, 6});
+    other_build(path + ".old3", 6, {1, 0, 0});
+    add();
+    const auto run = [&](Role role, const Turns &before)
+    {
+        work(
+            [&](Job &job)
+            {
+                if (const auto store = open(path, role, job); store && role == Role::writer)
+                    (void)save(*store, job, Kind::live, numbered("new", 5));
+            });
+        g_stat = nullptr;
+        for (int again = 0; again < 2; ++again)
+        {
+            const auto now = latest(state_now());
+            for (std::size_t kind = 0; kind < now.size(); ++kind)
+                EXPECT_GE(now[kind], before[kind]);
+            work([&](Job &job) { (void)opening(path, role, job); });
+        }
+    };
+    for (std::size_t at = 0; at < states.size(); ++at)
+        for (const auto role : {Role::reader, Role::writer})
+        {
+            const auto before = latest(states[at]);
+            for (const char *name : kNames)
+                for (const char *ending : {"", "-journal"})
+                {
+                    SCOPED_TRACE(std::to_string(at) + name + ending);
+                    put_state(states[at]);
+                    g_stat = [&, file = path + name + ending](const std::string &asked)
+                    { return asked == file ? EIO : 0; };
+                    run(role, before);
+                }
+            int asked = 1;
+            for (int fails = 1; asked >= fails && !HasFailure(); ++fails)
+            {
+                SCOPED_TRACE(std::to_string(at) + ", the one numbered " + std::to_string(fails));
+                put_state(states[at]);
+                asked = 0;
+                g_stat = [&](const std::string &file)
+                { return file.starts_with(path) && ++asked == fails ? EACCES : 0; };
+                run(role, before);
+            }
+            if (HasFailure())
+                return;
+        }
+    // Nor is the journal taken from a file that is there.
+    first_list(numbered("film", 30));
+    std::ofstream(path + "-journal") << "x";
+    g_stat = [&](const std::string &asked) { return asked == path ? EIO : 0; };
+    g_file_change = [&](const std::string &from, const std::string &) { ADD_FAILURE() << from; };
+    {
+        const io_vfs::Refusing refusing;
+        io_vfs::Refusing::on_open = [](const std::string &) { return SQLITE_CANTOPEN; };
+        for (const auto role : {Role::reader, Role::writer})
+            work([&](Job &job) { EXPECT_EQ(opening(path, role, job), Opened::failed); });
+    }
+    g_stat = nullptr;
+    g_file_change = nullptr;
+}
+
+// A drive that is full or won't write, lock or open says nothing of what a file holds.
+TEST_F(SourceStoreBuilds, OnlyAFailedReadRetiresAFile)
+{
+    const io_vfs::Refusing refusing;
+    for (const int error : {SQLITE_FULL, SQLITE_IOERR_WRITE, SQLITE_CANTOPEN, SQLITE_IOERR_FSTAT,
+                            SQLITE_IOERR_LOCK, SQLITE_IOERR_ACCESS, SQLITE_IOERR_SHORT_READ,
+                            SQLITE_IOERR_FSYNC, SQLITE_IOERR_READ, SQLITE_IOERR_CORRUPTFS})
+        for (const bool refused : {true, false}) // the file; its journal's end
+        {
+            const bool read = error == SQLITE_IOERR_READ || error == SQLITE_IOERR_CORRUPTFS;
+            SCOPED_TRACE(std::to_string(error) + (refused ? " file" : " journal"));
+            io_vfs::Refusing::on_open = nullptr;
+            put_state({});
+            other_build(path, 90, {1, 0, 0});
+            for (int at = 1; at <= 8; ++at)
+                other_build(path + kNames[at], 2 + at, {70 + at, 0, 0});
+            const auto before = state_now();
+            io_vfs::Refusing::on_open = [&](const std::string &name)
+            {
+                return name.starts_with(path + ".old") && (refused || name.ends_with("-journal"))
+                           ? error
+                           : SQLITE_OK;
+            };
+            work(
+                [&](Job &job)
+                {
+                    const auto opened = opening(path, Role::writer, job);
+                    if (refused)
+                        EXPECT_EQ(opened, read ? Opened::ok : Opened::no_place);
+                });
+            unsigned there = 0;
+            const auto now = state_now();
+            for (const auto &[ending, bytes] : before)
+                there += now.contains(ending) && now.at(ending) == bytes;
+            if (refused)
+                EXPECT_EQ(now.contains(".unreadable1"), read);
+            if (refused && !read)
+                EXPECT_EQ(there, before.size());
+            EXPECT_EQ(std::ranges::count_if(now, [](const auto &file)
+                                            { return file.first.starts_with(".unreadable"); }),
+                      refused && read ? 1 : 0);
+        }
+}
+
+// The same where such a drive keeps a cut transaction in a file aside from being taken back.
+TEST_F(SourceStoreBuilds, AFailedWriteToAFileAsideRetiresNothing)
+{
+    this_build(path, {40, 50, 60});
+    for (int at = 1; at <= 6; ++at)
+        other_build(path + kNames[at], 2 + at, {70 + at, 0, 0});
+    State cut;
+    work(
+        [&](Job &)
+        {
+            const io_vfs::Scope io;
+            io_vfs::before_write = [&](const std::string &file)
+            {
+                if (cut.empty() && file == path + ".old")
+                    cut = state_now();
+            };
+            change(path + ".old", "UPDATE rows SET a=7");
+        });
+    ASSERT_TRUE(cut.contains(".old-journal"));
+    for (const int error : {SQLITE_FULL, SQLITE_IOERR_WRITE, SQLITE_IOERR_FSYNC})
+        for (const std::uint64_t from : {1, 2}) // the journal's sync; the page it holds
+        {
+            SCOPED_TRACE(std::to_string(error) + ' ' + std::to_string(from));
+            put_state(cut);
+            work(
+                [&](Job &job)
+                {
+                    const io_vfs::Scope io;
+                    io_vfs::fail_with = error;
+                    io_vfs::fail_from = from;
+                    (void)opening(path, Role::writer, job);
+                    EXPECT_GE(io_vfs::counts.writes + io_vfs::counts.syncs, from);
+                });
+            const auto now = state_now();
+            EXPECT_FALSE(now.contains(".unreadable1"));
+            EXPECT_TRUE(now.contains(".old") && now.contains(".old-journal"));
+            EXPECT_EQ(latest(now), latest(cut));
+        }
+}
+
+// A list that is copied, or older than one shown before, covers nothing, at its save or later.
+TEST_F(SourceStoreBuilds, ACopiedListIsNotTheLaterOne)
+{
+    const auto outdated = [&](Role role)
+    {
+        bool is = false;
+        work([&](Job &job) { is = open(path, role, job)->info(job, Kind::live).outdated; });
+        return is;
+    };
+    for (const auto &[origin, behind] :
+         {std::pair(Origin::copied, false), std::pair(Origin::native, true),
+          std::pair(Origin::verified, true)})
+    {
+        put_state({});
+        other_build(path, 3, {4, 0, 0});
+        const auto theirs = bytes_of(path);
+        std::int64_t gen = 0;
+        work(
+            [&](Job &job)
+            {
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(store && save_noted(*store, job, Kind::live, origin, behind));
+                const auto info = store->info(job, Kind::live);
+                EXPECT_TRUE(info.outdated);
+                gen = info.gen;
+            });
+        for (const auto role : {Role::writer, Role::reader})
+            EXPECT_TRUE(outdated(role));
+        EXPECT_EQ(bytes_of(path + ".old"), theirs);
+        // Nor would another build delete this one: it may have come after theirs.
+        EXPECT_EQ(number(path, "SELECT count(*) FROM kept a JOIN kept b ON b.list=-1-a.list AND "
+                               "a.turn=b.turn WHERE a.list=0"),
+                  1);
+        work(
+            [&](Job &job)
+            {
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(store->mark(job, Kind::live, gen, Origin::verified));
+            });
+        EXPECT_EQ(bytes_of(path + ".old"), theirs);
+        const auto verified = state_now();
+        // Rejected, theirs is back.
+        work(
+            [&](Job &job)
+            {
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(store->mark(job, Kind::live, gen, Origin::rejected));
+            });
+        EXPECT_EQ(bytes_of(path), theirs);
+        put_state(verified);
+        work(
+            [&](Job &job)
+            {
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(save(*store, job, Kind::live, numbered("new", 5)));
+                EXPECT_FALSE(store->info(job, Kind::live).outdated);
+            });
+        EXPECT_FALSE(fs::exists(path + ".old"));
+        EXPECT_GT(number(path, "SELECT turn FROM kept WHERE list=0"), 4);
+    }
+}
+
+// A marked list aside may be later than one with a higher turn, until one is saved beside it.
+TEST_F(SourceStoreBuilds, AListInDoubtMayBeTheLaterOne)
+{
+    this_build(path, {14, 0, 0});
+    other_build(path + ".old", 3, {4, 5, 0});
+    change(path + ".old", "INSERT INTO kept VALUES(-1,4)");
+    const auto outdated = [&]
+    {
+        bool is = false;
+        work([&](Job &job) { is = open(path, Role::reader, job)->info(job, Kind::live).outdated; });
+        return is;
+    };
+    EXPECT_TRUE(outdated());
+    work(
+        [&](Job &job)
+        {
+            const auto store = open(path, Role::writer, job);
+            ASSERT_TRUE(save(*store, job, Kind::live, numbered("new", 5)));
+            EXPECT_FALSE(store->info(job, Kind::live).outdated);
+        });
+    EXPECT_TRUE(fs::exists(path + ".old")); // for its films
+    EXPECT_FALSE(outdated());               // no refresh at every start
+    change(path + ".old", "UPDATE kept SET turn=8 WHERE list IN(0,-1)");
+    EXPECT_TRUE(outdated());
+}
+
+// With all places taken one goes for the file in the store's, and only one that is passed for
+// certain.
+TEST_F(SourceStoreBuilds, OnlyAPassedFileGoesForWantOfRoom)
+{
+    struct File
+    {
+        Turns turns;
+        bool marked = false;
+        const char *change = nullptr;
+    };
+    struct Case
+    {
+        const char *name;
+        Turns here; // in the file's place
+        std::vector<File> asides;
+        int goes;                     // by place; 0: none
+        const char *change = nullptr; // of the one in the place
+    };
+    const File only{{0, 0, 9}, true};
+    const Case cases[] = {
+        {"a place left", {1, 0, 0}, {{{1, 0, 0}}, {{2, 0, 0}}, {{9, 0, 0}}}, 0},
+        {"the first of the passed",
+         {1, 0, 0},
+         {{{9, 0, 0}}, {{5, 0, 0}}, {{4, 0, 0}}, {{6, 0, 0}}, only, only, only, only},
+         3},
+        {"passed by the one in place",
+         {8, 0, 0},
+         {{{0, 1, 0}}, {{7, 0, 0}}, only, only, only, only, only, only},
+         2},
+        {"its only series",
+         {1, 0, 0},
+         {{{9, 0, 0}}, {{5, 0, 3}}, {{0, 5, 0}}, only, only, only, only, only},
+         0},
+        {"one this build doesn't know",
+         {1, 0, 0},
+         {{{9, 0, 0}},
+          {{5, 0, 0}, false, "INSERT INTO kept VALUES(7,1)"},
+          only,
+          only,
+          only,
+          only,
+          only,
+          only},
+         0},
+        {"another program's before the passed",
+         {1, 0, 0},
+         {{{9, 0, 0}},
+          {{5, 0, 0}},
+          {{9, 0, 0}, false, "PRAGMA application_id=7"},
+          only,
+          only,
+          only,
+          only,
+          only},
+         3},
+        {"marked itself",
+         {1, 0, 0},
+         {{{9, 0, 0}}, {{5, 0, 0}, true}, only, only, only, only, only, only},
+         0},
+        {"passed by a marked one",
+         {1, 0, 0},
+         {{{9, 0, 0}, true}, {{5, 0, 0}}, only, only, only, only, only, only},
+         0},
+        {"passed by a damaged one, which stays too",
+         {1, 0, 0},
+         {{{9, 0, 0}, false, "PRAGMA user_version=2"},
+          {{5, 0, 0}},
+          only,
+          only,
+          only,
+          only,
+          only,
+          only},
+         0},
+        {"passed by another program's in the place",
+         {8, 0, 0},
+         {{{7, 0, 0}}, only, only, only, only, only, only, only},
+         0,
+         "PRAGMA application_id=7"},
+    };
+    for (const auto &c : cases)
+    {
+        SCOPED_TRACE(c.name);
+        put_state({});
+        other_build(path, 20, c.here);
+        if (c.change)
+            change(path, c.change);
+        for (std::size_t at = 0; at < c.asides.size(); ++at)
+        {
+            const auto &file = c.asides[at];
+            const auto name = path + kNames[at + 1];
+            other_build(name, static_cast<int>(3 + at), file.turns);
+            if (file.change)
+                change(name, file.change);
+            for (std::size_t kind = 0; file.marked && kind < file.turns.size(); ++kind)
+                if (file.turns[kind] != 0)
+                    change(name, "INSERT INTO kept VALUES(" + std::to_string(-1 - int(kind)) + "," +
+                                     std::to_string(file.turns[kind]) + ")");
+        }
+        const auto before = state_now();
+        const bool full = c.asides.size() == 8;
+        // Nothing for a file that could not be moved then.
+        g_folder_sync = [] { return EIO; };
+        work([&](Job &job) { EXPECT_NE(opening(path, Role::writer, job), Opened::ok); });
+        g_folder_sync = nullptr;
+        EXPECT_EQ(state_now(), before);
+        work(
+            [&](Job &job)
+            {
+                EXPECT_EQ(opening(path, Role::writer, job),
+                          full && c.goes == 0 ? Opened::no_place : Opened::ok);
+            });
+        const auto now = state_now();
+        for (std::size_t at = 0; at <= c.asides.size(); ++at)
+            EXPECT_EQ(std::ranges::any_of(now, [&](const auto &file)
+                                          { return file.second == before.at(kNames[at]); }),
+                      at == 0 || static_cast<int>(at) != c.goes)
+                << at;
+    }
+}
+
+// Where a folder can't be synced, a file put into its place in this run may not be there for good.
+TEST_F(SourceStoreBuilds, AFileJustMovedPassesNone)
+{
+    for (const int error : {0, EINVAL})
+    {
+        SCOPED_TRACE(error);
+        put_state({});
+        path = dir + "/moved" + std::to_string(error);
+        other_build(path, 20, {8, 0, 0});
+        other_build(path + ".old", 3, {7, 0, 0});
+        for (int at = 2; at <= 7; ++at)
+            this_build(path + kNames[at], {0, 1, 0});
+        for (int at = 2; at <= 7; ++at)
+            change(path + kNames[at], "DROP TABLE kept;PRAGMA user_version=1");
+        g_folder_sync = [&] { return error; };
+        // Aside for a writer that saves nothing, and back.
+        work([&](Job &job) { EXPECT_EQ(opening(path, Role::writer, job), Opened::ok); });
+        this_build(path + ".old8", {0, 1, 0});
+        change(path + ".old8", "DROP TABLE kept;PRAGMA user_version=1");
+        const auto before = state_now();
+        ASSERT_EQ(before.size(), 9u);
+        work(
+            [&](Job &job) {
+                EXPECT_EQ(opening(path, Role::writer, job),
+                          error == 0 ? Opened::ok : Opened::no_place);
+            });
+        EXPECT_EQ(state_now().size(), error == 0 ? 8u : 9u);
+        g_folder_sync = nullptr;
+    }
+}
+
+// One that can't tell its lists may be the only copy. With no place left for another, removing them
+// all is the way out.
+TEST_F(SourceStoreBuilds, FilesThatCannotTellStay)
+{
+    for (const int asides : {5, 8})
+    {
+        put_state({});
+        this_build(path, {40, 50, 60});
+        for (int at = 1; at <= asides; ++at)
+        {
+            this_build(path + kNames[at], {0, 1, 0});
+            change(path + kNames[at], "DROP TABLE kept;PRAGMA user_version=1");
+        }
+        const auto before = state_now();
+        work(
+            [&](Job &job)
+            {
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(store && save(*store, job, Kind::live, numbered("new", 5)));
+            });
+        for (int at = 1; at <= asides; ++at)
+            EXPECT_EQ(bytes_of(path + kNames[at]), before.at(kNames[at]));
+        other_build(path, 3, {1, 0, 0});
+        work(
+            [&](Job &job)
+            {
+                EXPECT_EQ(opening(path, Role::writer, job),
+                          asides == 8 ? Opened::no_place : Opened::ok);
+                EXPECT_TRUE(SourceStore::remove(path, job));
+                EXPECT_EQ(opening(path, Role::writer, job), Opened::ok);
+            });
+    }
+}
+
+// ---- one login after another ----
+TEST_F(SourceStoreBuilds, TheLoginSavedFirstGoesForWantOfRoom)
+{
+    const auto sources = [&](const std::string &file)
+    {
+        std::multiset<std::int64_t> all;
+        for (const char *name : kNames)
+            if (fs::exists(file + name))
+                all.insert(number(file + name, "SELECT value FROM meta WHERE key='source_fp'"));
+        return all;
+    };
+    const auto save_as = [&](const std::string &file, std::int64_t source, Job &job)
+    {
+        auto why = Opened::ok;
+        const auto store =
+            SourceStore::open(file, static_cast<std::uint64_t>(source), Role::writer, job, &why);
+        if (store) // copied: no reason for others to go
+            EXPECT_TRUE(save_noted(*store, job, Kind::live, Origin::copied, false));
+        return why;
+    };
+    for (const int error : {0, EINVAL}) // a folder that can't be synced
+    {
+        SCOPED_TRACE(error);
+        put_state({});
+        g_folder_sync = [&] { return error; };
+        work(
+            [&](Job &job)
+            {
+                std::multiset<std::int64_t> last;
+                for (std::int64_t source = 1; source <= 14; ++source)
+                {
+                    const bool fits = error == 0 || source <= 9;
+                    EXPECT_EQ(save_as(path, source, job), fits ? Opened::ok : Opened::no_place);
+                    if (!fits)
+                        continue;
+                    last.insert(source);
+                    if (last.size() > 9)
+                        last.erase(last.begin());
+                    EXPECT_EQ(sources(path), last);
+                }
+                // An earlier login typed again finds its list, and nothing goes for that.
+                for (const auto source : last)
+                    for (const auto role : {Role::reader, Role::writer})
+                    {
+                        EXPECT_EQ(opening(path, role, job, static_cast<std::uint64_t>(source)),
+                                  Opened::ok);
+                        EXPECT_EQ(sources(path), last);
+                    }
+                // The next run, as far as the store can tell: it never saw this path.
+                const auto next = dir + "/next" + std::to_string(error);
+                for (const char *name : kNames)
+                    if (fs::exists(path + name))
+                        fs::rename(path + name, next + name);
+                for (std::int64_t source = 21; source <= 23; ++source)
+                {
+                    EXPECT_EQ(save_as(next, source, job), Opened::ok);
+                    last.erase(last.begin());
+                    last.insert(source);
+                    EXPECT_EQ(sources(next), last);
+                }
+            });
+        g_folder_sync = nullptr;
+    }
+}
+
+// What was found wrong with one login's file says nothing of the other's, whoever is in the place.
+TEST_F(SourceStoreBuilds, ADoubtGoesWithItsFile)
+{
+    work(
+        [&](Job &job)
+        {
+            {
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(save(*store, job, Kind::live, numbered("mine", 300)));
+            }
+            const auto mine = bytes_of(path);
+            {
+                const auto store = SourceStore::open(path, 5, Role::writer, job);
+                ASSERT_TRUE(store && save_noted(*store, job, Kind::live, Origin::copied, false));
+            }
+            change(path, "PRAGMA writable_schema=1;UPDATE sqlite_master SET "
+                         "sql=replace(sql,'PRIMARY KEY(gen,pos))','PRIMARY KEY(gen,pos DESC))') "
+                         "WHERE name='channel'");
+            const auto theirs = bytes_of(path);
+            {
+                const auto store = SourceStore::open(path, 5, Role::reader, job);
+                ASSERT_TRUE(store);
+                EXPECT_EQ(store->channels(job, {}).state, Read::failed);
+            }
+            EXPECT_EQ(opening(path, Role::writer, job), Opened::ok);
+            EXPECT_EQ(bytes_of(path), mine);
+            EXPECT_EQ(bytes_of(path + ".old2"), theirs);
+            EXPECT_FALSE(fs::exists(path + ".bad"));
+            // It is still known of the other.
+            EXPECT_EQ(opening(path, Role::writer, job, 5), Opened::ok);
+            EXPECT_EQ(bytes_of(path + ".bad"), theirs);
+        });
+}
+
+// A swap that stops half way leaves no new file in the place of this build's list.
+TEST_F(SourceStoreBuilds, AListThatCannotBeMovedBackIsNotHidden)
+{
+    this_build(path + ".old", {4, 5, 6});
+    const auto mine = bytes_of(path + ".old");
+    bool busy = false;
+    for (const bool theirs : {true, false})
+        for (const auto role : {Role::reader, Role::writer})
+            for (const int lasts : {1, 100})
+                for (int at = 1; at <= 8; ++at)
+                {
+                    SCOPED_TRACE(std::to_string(theirs) + std::to_string(int(role)) + ' ' +
+                                 std::to_string(at) + ' ' + std::to_string(lasts));
+                    put_state({{".old", mine}});
+                    if (theirs)
+                        other_build(path, 3, {9, 9, 9});
+                    int asked = 0;
+                    g_folder_sync = [&] { return ++asked >= at && asked < at + lasts ? EIO : 0; };
+                    work(
+                        [&](Job &job)
+                        {
+                            const auto why = opening(path, role, job);
+                            const auto now = state_now();
+                            if (why == Opened::busy)
+                            {
+                                busy = true;
+                                EXPECT_NE(now.contains("") ? now.at("") : "", mine);
+                            }
+                            else if (why == Opened::ok)
+                                EXPECT_EQ(now.contains("") ? now.at("") : "", mine);
+                            EXPECT_TRUE(std::ranges::any_of(now, [&](const auto &file)
+                                                            { return file.second == mine; }));
+                            g_folder_sync = nullptr;
+                            EXPECT_EQ(opening(path, role, job), Opened::ok);
+                            EXPECT_EQ(bytes_of(path), mine);
+                        });
+                }
+    EXPECT_TRUE(busy);
+}
+
+// Nine logins, and the fifth typed again as the drive fails: no new file takes the place of the one
+// that can't be moved back, or none could change places any more.
+TEST_F(SourceStoreBuilds, NoNewFileIsMadeBesideNineAside)
+{
+    const auto save_as = [&](std::uint64_t source, Job &job)
+    {
+        auto why = Opened::ok;
+        const auto store = SourceStore::open(path, source, Role::writer, job, &why);
+        if (store)
+            EXPECT_TRUE(save_noted(*store, job, Kind::live, Origin::copied, false));
+        return why;
+    };
+    put_state({});
+    work(
+        [&](Job &job)
+        {
+            for (std::uint64_t source = 1; source <= 9; ++source)
+                ASSERT_EQ(save_as(source, job), Opened::ok);
+        });
+    const auto nine = state_now();
+    ASSERT_EQ(nine.size(), 9u);
+    int refused = 0;
+    for (int first = 1; first <= 10; ++first)
+        for (int second = 1; second <= 6; ++second)
+        {
+            SCOPED_TRACE(std::to_string(first) + ' ' + std::to_string(second));
+            put_state(nine);
+            work(
+                [&](Job &job)
+                {
+                    int asked = 0;
+                    g_folder_sync = [&] { return ++asked >= first ? EIO : 0; };
+                    (void)opening(path, Role::reader, job, 5);
+                    asked = 0;
+                    g_folder_sync = [&] { return ++asked <= second ? EIO : 0; };
+                    const auto why = save_as(20, job);
+                    if (why == Opened::busy)
+                    {
+                        ++refused;
+                        EXPECT_EQ(state_now().size(), 9u);
+                    }
+                    g_folder_sync = nullptr;
+                    for (const auto role : {Role::reader, Role::writer})
+                        EXPECT_EQ(opening(path, role, job, 5), Opened::ok);
+                    EXPECT_EQ(save_as(21, job), Opened::ok);
+                });
+        }
+    EXPECT_GT(refused, 0);
+}
+
+// Only a power cut leaves nine beside one in the place. This build's own is reached all the same.
+TEST_F(SourceStoreBuilds, OneOfNineAsideComesBack)
+{
+    for (const auto role : {Role::reader, Role::writer})
+        for (const bool passed : {true, false})
+        {
+            put_state({});
+            other_build(path, 20, {1, 0, 0});
+            this_build(path + ".old", {4, 5, 6});
+            const auto mine = bytes_of(path + ".old");
+            for (int at = 2; at <= 9; ++at)
+            {
+                this_build(path + kNames[at], {0, 1, 0});
+                change(path + kNames[at], "DROP TABLE kept;PRAGMA user_version=1");
+            }
+            if (passed)
+                other_build(path + ".old4", 3, {2, 0, 0});
+            const auto before = state_now();
+            ASSERT_EQ(before.size(), 10u);
+            work([&](Job &job)
+                 { EXPECT_EQ(opening(path, role, job), passed ? Opened::ok : Opened::busy); });
+            if (passed)
+                EXPECT_EQ(bytes_of(path), mine);
+            else
+                EXPECT_EQ(state_now(), before);
+            // A writer finds the one from the place covered.
+            EXPECT_EQ(state_now().size(), !passed ? 10u : role == Role::reader ? 9u : 8u);
+        }
+}
+
+// A header that says "just made" is not believed over lists that are there.
+TEST_F(SourceStoreBuilds, AFileWithListsIsNeverACutOne)
+{
+    for (const bool aside : {false, true})
+        for (const auto role : {Role::reader, Role::writer})
+        {
+            put_state({});
+            this_build(path, {4, 5, 6});
+            auto bytes = bytes_of(path);
+            std::fill_n(bytes.begin() + 40, 4, '\0'); // the schema's number
+            put_state({{aside ? ".old" : "", bytes}});
+            if (aside)
+                other_build(path, 3, {9, 0, 0});
+            else
+                other_build(path + ".old", 3, {9, 0, 0});
+            work([&](Job &job) { EXPECT_EQ(opening(path, role, job), Opened::ok); });
+            EXPECT_EQ(bytes_of(path), bytes);
+            EXPECT_TRUE(fs::exists(path + (aside ? ".old2" : ".old")));
+        }
+}
+
+// Nothing is said of a file aside by a list that may itself not be the later one.
+TEST_F(SourceStoreBuilds, AListInDoubtCoversNoneAside)
+{
+    for (const bool marked : {true, false})
+    {
+        put_state({});
+        this_build(path, {50, 0, 0});
+        if (marked)
+            change(path, "INSERT INTO kept VALUES(-1,50)");
+        other_build(path + ".old", 3, {4, 0, 0});
+        work([&](Job &job) { EXPECT_EQ(opening(path, Role::writer, job), Opened::ok); });
+        EXPECT_EQ(fs::exists(path + ".old"), marked);
+    }
+}
+
+// Not there as a place was looked for, and there as it is to be used.
+TEST_F(SourceStoreBuilds, AFileIsNeverRenamedOver)
+{
+    int asked = 1;
+    for (int missed = 1; asked >= missed && !HasFailure(); ++missed)
+    {
+        SCOPED_TRACE(missed);
+        put_state({});
+        other_build(path, 3, {0, 8, 0});
+        other_build(path + ".old", 4, {7, 0, 0});
+        const auto before = latest(state_now());
+        asked = 0;
+        g_stat = [&](const std::string &file)
+        { return file == path + ".old" && ++asked == missed ? ENOENT : 0; };
+        work([&](Job &job) { (void)opening(path, Role::writer, job); });
+        g_stat = nullptr;
+        EXPECT_EQ(latest(state_now()), before);
+    }
+    EXPECT_GT(asked, 1);
+}
+
+// Before a list is saved nothing goes, however many files there are.
+TEST_F(SourceStoreBuilds, NoFileGoesBeforeASaveThoughAllPlacesAreTaken)
+{
+    const Turns series{0, 0, 7};
+    const std::vector<std::pair<Turns, bool>> cases[] = {
+        {{{1, 0, 0}, true}, {{2, 0, 0}, true}, {{100, 0, 0}, false}},
+        {{{1, 0, 0}, true}, {{2, 0, 0}, true}, {{0, 50, 0}, false}},
+        {{{1, 0, 0}, true}, {{2, 0, 0}, true}, {{100, 0, 0}, true}},
+    };
+    for (const auto &asides : cases)
+        for (const std::size_t most : {std::size_t{3}, std::size_t{8}})
+        {
+            put_state({});
+            other_build(path, 3, series);
+            for (std::size_t at = 0; at < most; ++at)
+            {
+                const auto &[turns, marked] = asides[at % asides.size()];
+                other_build(path + kNames[at + 1], static_cast<int>(4 + at), turns);
+                if (marked)
+                    change(path + kNames[at + 1],
+                           "INSERT INTO kept VALUES(-1," + std::to_string(turns[0]) + ")");
+            }
+            const auto before = state_now();
+            work(
+                [&](Job &job)
+                {
+                    // With no place left there is no new file either.
+                    EXPECT_EQ(opening(path, Role::writer, job),
+                              most == 8 ? Opened::no_place : Opened::ok);
+                    const io_vfs::Scope io;
+                    if (const auto store = open(path, Role::writer, job))
+                    {
+                        io_vfs::fail_from = io_vfs::counts.writes + io_vfs::counts.syncs + 5;
+                        EXPECT_FALSE(save(*store, job, Kind::live, numbered("new", 5)));
+                        io_vfs::fail_from = 0;
+                    }
+                });
+            const auto now = state_now();
+            EXPECT_EQ(now.size(), before.size());
+            for (const auto &[ending, bytes] : before) // by some name
+                EXPECT_TRUE(std::ranges::any_of(now, [&](const auto &file)
+                                                { return file.second == bytes; }))
+                    << ending;
+        }
+}
+
+// Out of handles is out of memory: it passes, and no file is worse for it.
+TEST_F(SourceStoreBuilds, WithoutHandlesNoFileIsMoved)
+{
+    struct rlimit before = {};
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &before), 0);
+    bool waited = false;
+    for (const std::size_t asides : {std::size_t{1}, std::size_t{3}, std::size_t{7}})
+        for (const bool place : {false, true})
+            for (std::size_t left = 0; left < 9; ++left)
+            {
+                SCOPED_TRACE(std::to_string(asides) + (place ? " and one, " : ", ") +
+                             std::to_string(left));
+                put_state({});
+                for (std::size_t at = 1; at <= asides; ++at)
+                    other_build(path + kNames[at], static_cast<int>(3 + at), {1, 2, 3});
+                if (place)
+                    other_build(path, 3, {4, 5, 6});
+                const auto files = state_now();
+                auto opened = Opened::ok;
+                bool saved = false;
+                work(
+                    [&](Job &job)
+                    {
+                        std::vector<int> taken;
+                        auto few = before;
+                        few.rlim_cur = 400;
+                        ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &few), 0);
+                        for (int file; (file = ::open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0;)
+                            taken.push_back(file);
+                        for (std::size_t at = 0; at < left; ++at)
+                        {
+                            ::close(taken.back());
+                            taken.pop_back();
+                        }
+                        {
+                            const auto store =
+                                SourceStore::open(path, kSource, Role::writer, job, &opened);
+                            saved = store && save(*store, job, Kind::live, numbered("new", 5));
+                        }
+                        for (const int file : taken)
+                            ::close(file);
+                        ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &before), 0);
+                    });
+                const auto now = state_now();
+                waited |= opened == Opened::memory;
+                EXPECT_TRUE(opened == Opened::ok || opened == Opened::memory ||
+                            opened == Opened::failed)
+                    << static_cast<int>(opened);
+                if (left == 0)
+                    EXPECT_EQ(opened, Opened::memory);
+                EXPECT_FALSE(now.contains(".unreadable1"));
+                if (!saved) // each is there, by some name
+                    for (const auto &[ending, bytes] : files)
+                        EXPECT_TRUE(std::ranges::any_of(now, [&](const auto &file)
+                                                        { return file.second == bytes; }))
+                            << ending;
+                const auto held_before = latest(files), held_now = latest(now);
+                for (std::size_t kind = 0; kind < held_now.size(); ++kind)
+                    EXPECT_GE(held_now[kind], held_before[kind]);
+            }
+    EXPECT_TRUE(waited);
+}
+
+// Another source's list is no list here, but it is there if its login is typed again, until one of
+// this source is saved. So is a file of another program.
+TEST_F(SourceStoreBuilds, AnotherSourcesFileStaysUntilAListIsSaved)
+{
+    const auto rows = numbered("new", 20);
+    for (const bool program : {false, true})
+    {
+        SCOPED_TRACE(program);
+        put_state({});
+        this_build(path, {40, 50, 60});
+        if (program)
+            change(path, "PRAGMA application_id=7;DROP TABLE kept");
+        else
+            change(path, "UPDATE meta SET value=5 WHERE key='source_fp'");
+        const auto other = bytes_of(path);
+        work(
+            [&](Job &job)
+            {
+                EXPECT_NE(opening(path, Role::reader, job), Opened::ok);
+                {
+                    const io_vfs::Scope io;
+                    const auto store = open(path, Role::writer, job);
+                    ASSERT_TRUE(store);
+                    EXPECT_EQ(bytes_of(path + ".old"), other);
+                    EXPECT_EQ(store->info(job, Kind::live).state, Read::none);
+                    io_vfs::fail_from = io_vfs::counts.writes + io_vfs::counts.syncs + 5;
+                    EXPECT_FALSE(save(*store, job, Kind::live, rows));
+                    io_vfs::fail_from = 0;
+                }
+                EXPECT_EQ(bytes_of(path), other); // no save has gone through
+                if (!program)
+                    EXPECT_EQ(opening(path, Role::reader, job, 5), Opened::ok);
+                {
+                    const auto store = open(path, Role::writer, job);
+                    ASSERT_TRUE(save_noted(*store, job, Kind::live, Origin::copied, false));
+                    EXPECT_EQ(bytes_of(path + ".old"), other);
+                    EXPECT_FALSE(store->info(job, Kind::live).outdated);
+                    EXPECT_EQ(number(path, "SELECT turn FROM kept WHERE list=0"), 1);
+                }
+                if (!program) // typed again: both are there
+                {
+                    const auto mine = bytes_of(path);
+                    EXPECT_EQ(opening(path, Role::reader, job, 5), Opened::ok);
+                    EXPECT_EQ(bytes_of(path), other);
+                    EXPECT_EQ(opening(path, Role::reader, job), Opened::ok);
+                    EXPECT_EQ(bytes_of(path), mine);
+                }
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(save(*store, job, Kind::live, rows));
+                EXPECT_FALSE(fs::exists(path + ".old"));
+            });
+    }
+}
+
+// Memory that is short at any read is said to be, by a reader and by a writer.
+TEST_F(SourceStoreBuilds, ShortMemoryIsNeverAnotherError)
+{
+    other_build(path, 3, {4, 0, 0});
+    other_build(path + ".old", 4, {1, 2, 3});
+    const auto theirs = state_now();
+    this_build(path, {4, 5, 6});
+    const auto ours = state_now();
+    for (const auto &state : {theirs, ours})
+        for (const auto role : {Role::reader, Role::writer})
+            for (std::uint64_t at = 1; at < 40; ++at)
+            {
+                put_state(state);
+                work(
+                    [&](Job &job)
+                    {
+                        const io_vfs::Scope io;
+                        io_vfs::fail_with = SQLITE_IOERR_NOMEM;
+                        io_vfs::fail_read_from = at;
+                        const auto opened = opening(path, role, job);
+                        if (io_vfs::counts.reads >= at && opened != Opened::ok)
+                            EXPECT_EQ(opened, Opened::memory) << at;
+                    });
+            }
+    // As a damaged file's first page is read once more, too.
+    change(path, "UPDATE meta SET value=0 WHERE key='clean'");
+    auto bytes = bytes_of(path);
+    std::fill(bytes.end() - 3 * 8192, bytes.end(), 'z');
+    std::ofstream(path, std::ios::binary) << bytes;
+    fs::remove(path + ".old");
+    std::set<Opened> seen;
+    bool reached = true;
+    for (std::uint64_t at = 1; reached; ++at)
+        work(
+            [&](Job &job)
+            {
+                const io_vfs::Scope io;
+                io_vfs::fail_with = SQLITE_IOERR_NOMEM;
+                io_vfs::fail_once = true;
+                io_vfs::fail_read_from = at;
+                seen.insert(opening(path, Role::reader, job));
+                reached = io_vfs::counts.reads >= at;
+            });
+    EXPECT_EQ(seen, (std::set{Opened::damaged, Opened::memory}));
+}
+
+// Each read fails, once or from then on, or memory for it: the files stay, or the next open puts
+// them right.
+TEST_F(SourceStoreBuilds, NoFaultLosesTheLatestOfAnyList)
+{
+    other_build(path + ".old", 3, {4, 5, 6});
+    work([&](Job &job) { EXPECT_TRUE(open(path + "x", Role::writer, job)); });
+    fs::rename(path + "x", path);
+    const auto cut = state_now();
+    put_state({});
+    this_build(path + ".old", {1, 2, 3});
+    other_build(path, 3, {4, 0, 0});
+    const auto later = state_now();
+    this_build(path, {4, 5, 6}); // over one of its own
+    const auto own = state_now();
+    other_build(path, 3, {0, 5, 0});
+    for (int at = 2; at < 4; ++at)
+        other_build(path + kNames[at], 2 + at, {at == 2 ? 9 : 0, 0, at == 3 ? 9 : 0});
+    const auto taken = state_now();
+    for (const auto &state : {cut, later, own, taken})
+        for (const auto role : {Role::reader, Role::writer})
+            for (const int code : {SQLITE_IOERR_READ, SQLITE_IOERR_NOMEM, SQLITE_BUSY})
+                for (const bool once : {true, false})
+                    for (std::uint64_t at = 1;; ++at)
+                    {
+                        SCOPED_TRACE(std::to_string(code) + (once ? " once " : " from ") +
+                                     std::to_string(at));
+                        put_state(state);
+                        const auto before = latest(state);
+                        bool reached = false;
+                        work(
+                            [&](Job &job)
+                            {
+                                const io_vfs::Scope io;
+                                io_vfs::fail_with = code;
+                                io_vfs::fail_once = once;
+                                io_vfs::fail_read_from = at;
+                                (void)opening(path, role, job);
+                                reached = io_vfs::counts.reads >= at;
+                            });
+                        EXPECT_EQ(latest(state_now()), before);
+                        work([&](Job &job) { (void)opening(path, Role::reader, job); });
+                        const auto now = state_now();
+                        EXPECT_EQ(latest(now), before);
+                        EXPECT_NE(latest_of(held(now).front().second), 0);
+                        if (state == own)
+                            EXPECT_EQ(held(now).front().second, before);
+                        EXPECT_FALSE(now.contains(".bad"));
+                        if (HasFailure())
+                            return;
+                        if (!reached || (code == SQLITE_BUSY && at > 12)) // it is waited for
+                            break;
+                    }
+}
+
+// No next open is needed for that.
+TEST_F(SourceStoreBuilds, AnOpenThatFailsPutsTheFileBack)
+{
+    unsigned failed = 0;
+    for (std::uint64_t at = 1; at < 12; ++at)
+    {
+        put_state({});
+        other_build(path, 3, {4, 5, 6});
+        const auto theirs = state_now();
+        work(
+            [&](Job &job)
+            {
+                const io_vfs::Scope io;
+                io_vfs::fail_from = at;
+                if (opening(path, Role::writer, job) == Opened::ok)
+                    return;
+                ++failed;
+                EXPECT_EQ(state_now(), theirs) << at;
+            });
+    }
+    EXPECT_GT(failed, 3u);
+}
+
+// An aside on a bad part of the drive keeps no save from working.
+TEST_F(SourceStoreBuilds, AnAsideThatCannotBeReadKeepsNoSaveFromWorking)
+{
+    const auto rows = numbered("new", 20);
+    for (const int asides : {1, 3})
+    {
+        put_state({});
+        for (int at = 1; at <= asides; ++at)
+            other_build(path + kNames[at], 4 + at, {1, 2, 3});
+        other_build(path, 3, {4, 5, 6});
+        work(
+            [&](Job &job)
+            {
+                for (int start = 0; start < 3; ++start)
+                {
+                    const io_vfs::Scope io;
+                    io_vfs::unreadable = ".old";
+                    const auto store = open(path, Role::writer, job);
+                    ASSERT_TRUE(store) << start;
+                    EXPECT_TRUE(save(*store, job, Kind::live, rows));
+                }
+            });
+        // The other build's film lists are still the only ones.
+        const auto all = state_now();
+        EXPECT_EQ(latest(all)[1], 5);
+        EXPECT_EQ(latest(all)[2], 6);
+        EXPECT_FALSE(all.contains(".unreadable1")); // there is room
+    }
+    // Memory that is short moves nothing.
+    put_state({});
+    for (int at = 1; at <= 3; ++at)
+        other_build(path + kNames[at], 4 + at, {at, 10 - at, 0});
+    other_build(path, 3, {4, 5, 6});
+    const auto before = state_now();
+    work(
+        [&](Job &job)
+        {
+            const io_vfs::Scope io;
+            io_vfs::unreadable = ".old";
+            io_vfs::fail_with = SQLITE_IOERR_NOMEM;
+            EXPECT_EQ(opening(path, Role::writer, job), Opened::memory);
+        });
+    EXPECT_EQ(state_now(), before);
+}
+
+// Whatever can't be read of a file aside as a list is saved: the new one's turn is the later one.
+TEST_F(SourceStoreBuilds, ASaveIsLaterThanAFileThatCannotBeReadNow)
+{
+    const std::int64_t far = std::int64_t{1} << 33; // it was seen at the open
+    const auto saves = [&](std::uint64_t at, int code, bool once, bool *reached)
+    {
+        put_state({});
+        other_build(path, 3, {40, 50, far});
+        bool saved = false;
+        work(
+            [&](Job &job)
+            {
+                const io_vfs::Scope io;
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(store);
+                auto writer = store->write(Kind::live, 7, job);
+                ASSERT_TRUE(writer);
+                std::vector<ChannelIn> rows(1);
+                rows[0].id = "later";
+                rows[0].name = "Later";
+                ASSERT_TRUE(writer->stage(rows));
+                while (writer->order_chunk() == SourceStore::Writer::Step::more)
+                    ;
+                io_vfs::counts.reads = 0;
+                if (at == 0)
+                    io_vfs::unreadable = ".old";
+                io_vfs::fail_with = code;
+                io_vfs::fail_once = once;
+                io_vfs::fail_read_from = at;
+                saved = writer->flip();
+                *reached = io_vfs::counts.reads >= at;
+            });
+        return saved;
+    };
+    bool reached = true;
+    for (const int code : {SQLITE_IOERR_READ, SQLITE_IOERR_NOMEM, SQLITE_BUSY})
+    {
+        ASSERT_TRUE(saves(0, code, false, &reached));
+        EXPECT_GT(number(path, "SELECT turn FROM kept WHERE list=0"), far) << code;
+        for (const bool once : {true, false})
+            for (std::uint64_t at = 1; at < 40; ++at)
+                if (saves(at, code, once, &reached))
+                {
+                    EXPECT_GT(number(path, "SELECT turn FROM kept WHERE list=0"), far)
+                        << code << ' ' << once << ' ' << at;
+                    if (!reached || (code == SQLITE_BUSY && at > 5)) // it is waited for
+                        break;
+                }
+    }
+    // Never seen, again and again, and then as before.
+    put_state({});
+    this_build(path, {1, 0, 0});
+    other_build(path + ".old", 3, {40, 50, 60});
+    work(
+        [&](Job &job)
+        {
+            std::int64_t last = 60;
+            for (int time = 0; time < 5; ++time)
+            {
+                const io_vfs::Scope io;
+                if (time < 4)
+                    io_vfs::unreadable = ".old";
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(store && save(*store, job, Kind::live, numbered("new", 5)));
+                const auto turn = number(path, "SELECT turn FROM kept WHERE list=0");
+                EXPECT_GT(turn, last);
+                if (time == 4)
+                    EXPECT_EQ(turn, last + 1);
+                last = turn;
+            }
+        });
+    EXPECT_EQ(latest(state_now())[1], 50);
+}
+
+// One seen by any store of the app's run counts, though that store is long closed.
+TEST_F(SourceStoreBuilds, ATurnSeenOnceIsRememberedForTheRun)
+{
+    const std::int64_t far = std::int64_t{1} << 40;
+    this_build(path, {1, 0, 0});
+    other_build(path + ".old", 3, {far, 0, 0});
+    work([&](Job &job) { EXPECT_TRUE(open(path, Role::reader, job)); });
+    work(
+        [&](Job &job)
+        {
+            const io_vfs::Scope io;
+            io_vfs::unreadable = ".old";
+            const auto store = open(path, Role::writer, job);
+            ASSERT_TRUE(store && save(*store, job, Kind::live, numbered("new", 5)));
+        });
+    EXPECT_GT(number(path, "SELECT turn FROM kept WHERE list=0"), far);
+}
+
+// A list saved while another file could not be read may be the later one, whatever its turn.
+TEST_F(SourceStoreBuilds, AFileThatMayHaveALaterListIsNotDeleted)
+{
+    // The mark is made by such a save, and goes with the next one that sees all.
+    this_build(path, {1, 2, 3});
+    other_build(path + ".old", 3, {7, 8, 9});
+    for (const bool seen : {false, true})
+    {
+        work(
+            [&](Job &job)
+            {
+                const io_vfs::Scope io;
+                if (!seen)
+                    io_vfs::unreadable = ".old";
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(store && save(*store, job, Kind::live, numbered("new", 5)));
+            });
+        EXPECT_EQ(number(path, "SELECT count(*) FROM kept WHERE list<0"), seen ? 0 : 1);
+        EXPECT_EQ(number(path, "SELECT count(*) FROM kept a JOIN kept b ON b.list=-1-a.list AND "
+                               "a.turn=b.turn WHERE a.list=0"),
+                  seen ? 0 : 1);
+    }
+    const auto saves = [&](Kind kind)
+    {
+        work(
+            [&](Job &job)
+            {
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(store && save(*store, job, kind, numbered("new", 5)));
+            });
+    };
+    for (const std::int64_t mark : {4, 3}) // of its live list's turn; of one before it
+    {
+        SCOPED_TRACE(mark);
+        put_state({});
+        this_build(path, {14, 15, 0});
+        other_build(path + ".old", 3, {4, 5, 0});
+        change(path + ".old", "INSERT INTO kept VALUES(-1," + std::to_string(mark) + ")");
+        work([&](Job &job) { EXPECT_TRUE(open(path, Role::writer, job)); });
+        EXPECT_EQ(fs::exists(path + ".old"), mark == 4);
+        if (mark != 4)
+            continue;
+        saves(Kind::movies);
+        EXPECT_TRUE(fs::exists(path + ".old"));
+        saves(Kind::live); // with it in sight, so this is the later one
+        EXPECT_FALSE(fs::exists(path + ".old"));
+    }
+    // A certain later one covers another; the uncertain one stays while there is room.
+    put_state({});
+    other_build(path, 3, {20, 0, 0});
+    other_build(path + ".old", 4, {4, 0, 0});
+    change(path + ".old", "INSERT INTO kept VALUES(-1,4)");
+    other_build(path + ".old2", 5, {0, 5, 0});
+    other_build(path + ".old3", 6, {0, 0, 6});
+    saves(Kind::series);
+    std::set<int> layouts;
+    for (const auto &[layout, turns] : held(state_now()))
+        layouts.insert(layout);
+    EXPECT_EQ(layouts, (std::set<int>{2, 3, 4, 5})); // the only films stay too
+}
+
+// Nor does one that can't be opened keep a save from working; what passes is waited for.
+TEST_F(SourceStoreBuilds, AnAsideThatCannotBeOpenedKeepsNoSaveFromWorking)
+{
+    const io_vfs::Refusing refusing;
+    const auto refuse = [&](int error)
+    {
+        io_vfs::Refusing::on_open = [this, error](const std::string &name)
+        { return name.starts_with(path + ".old") ? error : SQLITE_OK; };
+    };
+    for (const int place : {0, 1, 2}) // nothing; another build's; this one's
+        for (const int asides : {1, 3})
+            for (const int error : {SQLITE_CANTOPEN, SQLITE_NOMEM, SQLITE_BUSY})
+            {
+                SCOPED_TRACE(std::to_string(place) + ' ' + std::to_string(asides) + ' ' +
+                             std::to_string(error));
+                io_vfs::Refusing::on_open = nullptr;
+                put_state({});
+                for (int at = 1; at <= asides; ++at)
+                    other_build(path + kNames[at], 4 + at, {1, 2, 3});
+                if (place == 1)
+                    other_build(path, 3, {4, 5, 6});
+                else if (place == 2)
+                    this_build(path, {4, 5, 6});
+                const auto before = state_now();
+                refuse(error);
+                work(
+                    [&](Job &job)
+                    {
+                        const auto store = open(path, Role::writer, job);
+                        ASSERT_EQ(store != nullptr, error == SQLITE_CANTOPEN || place == 2);
+                        if (store)
+                            EXPECT_TRUE(save(*store, job, Kind::live, numbered("new", 5)));
+                    });
+                if (error != SQLITE_CANTOPEN && place != 2)
+                    EXPECT_EQ(state_now(), before);
+                for (const auto &[ending, bytes] : before) // each file is there, by some name
+                    EXPECT_TRUE(place == 2 ? state_now().contains(ending)
+                                           : std::ranges::any_of(state_now(), [&](const auto &now)
+                                                                 { return now.second == bytes; }))
+                        << ending;
+            }
+}
+
+// No turn a damaged file may give keeps the next from being one.
+TEST_F(SourceStoreBuilds, TheHighestTurnThereIsLeavesRoom)
+{
+    this_build(path, {4, 5, 6});
+    change(path, "UPDATE kept SET turn=9223372036854775807 WHERE list=1");
+    work(
+        [&](Job &job)
+        {
+            const auto store = open(path, Role::writer, job);
+            for (int time = 0; time < 3; ++time)
+                ASSERT_TRUE(save(*store, job, Kind::live, numbered("new", 5)));
+        });
+    EXPECT_GT(number(path, "SELECT turn FROM kept WHERE list=0"), 6);
+}
+
+// Its own file aside may be the one that can't be read: no new one is made in its place for that.
+TEST_F(SourceStoreBuilds, AnOwnFileAsideIsNotForgottenForOneBadRead)
+{
+    this_build(path + ".old", {1, 2, 3});
+    const auto alone = state_now();
+    other_build(path, 3, {9, 0, 0});
+    const auto beside = state_now();
+    for (const auto &state : {alone, beside})
+        for (const auto role : {Role::reader, Role::writer})
+        {
+            put_state(state);
+            work(
+                [&](Job &job)
+                {
+                    const io_vfs::Scope io;
+                    io_vfs::unreadable = ".old";
+                    io_vfs::fail_with = SQLITE_IOERR_NOMEM;
+                    EXPECT_EQ(opening(path, role, job), Opened::memory);
+                });
+            EXPECT_EQ(state_now(), state);
+            for (std::uint64_t at = 1; at < 20; ++at)
+            {
+                put_state(state);
+                work(
+                    [&](Job &job)
+                    {
+                        const io_vfs::Scope io;
+                        io_vfs::fail_once = true;
+                        io_vfs::fail_read_from = at;
+                        const auto store = open(path, role, job);
+                        if (store && role == Role::writer)
+                            (void)save(*store, job, Kind::live, numbered("new", 5));
+                    });
+                // Nothing was made that hides it.
+                work([&](Job &job) { EXPECT_EQ(opening(path, role, job), Opened::ok) << at; });
+                const auto turns = held(state_now()).front().second;
+                EXPECT_EQ(turns[1], 2) << at;
+                EXPECT_EQ(turns[2], 3) << at;
+            }
+        }
+    // A drive that has lost it is told to readers, and keeps no writer from working.
+    put_state(beside);
+    work(
+        [&](Job &job)
+        {
+            const io_vfs::Scope io;
+            io_vfs::unreadable = ".old";
+            EXPECT_EQ(opening(path, Role::reader, job), Opened::unreadable);
+            const auto store = open(path, Role::writer, job);
+            EXPECT_TRUE(store && save(*store, job, Kind::live, numbered("new", 5)));
+        });
+}
+
+// A damaged file goes to .bad, and one aside takes its place, whatever part of it is damaged.
+TEST_F(SourceStoreBuilds, ADamagedFileIsKnownAsOneBesideAnAside)
+{
+    const auto damage = [&](bool all) // else its last pages, and its turns can be read
+    {
+        change(path, "UPDATE meta SET value=0 WHERE key='clean'");
+        auto bytes = bytes_of(path);
+        std::fill(all ? bytes.begin() : bytes.end() - 3 * 8192, bytes.end(), 'z');
+        std::ofstream(path, std::ios::binary) << bytes;
+    };
+    for (const bool all : {true, false})
+        for (const bool own : {true, false})
+        {
+            SCOPED_TRACE(std::string(all ? "all" : "some") + (own ? " own" : " other"));
+            put_state({});
+            if (own)
+                this_build(path + ".old", {1, 2, 3});
+            else
+                other_build(path + ".old", 3, {1, 2, 3});
+            this_build(path, {4, 5, 6}); // each of them later
+            damage(all);
+            EXPECT_FALSE(SourceStore::has_bad(path));
+            work([&](Job &job) { EXPECT_EQ(opening(path, Role::writer, job), Opened::ok); });
+            EXPECT_TRUE(SourceStore::has_bad(path));
+            // The last whole lists there are.
+            const auto now = held(state_now());
+            ASSERT_EQ(now.size(), 1u);
+            EXPECT_EQ(now[0].second, (Turns{1, 2, 3}));
+            EXPECT_EQ(now[0].first, own ? 2 : 3);
+            if (!own)
+                continue;
+            // The writer that found it saves beside those, not into a new file.
+            this_build(path + ".old", {1, 2, 3});
+            this_build(path, {4, 5, 6});
+            damage(all);
+            work(
+                [&](Job &job)
+                {
+                    const auto store = open(path, Role::writer, job);
+                    ASSERT_TRUE(store && save(*store, job, Kind::live, numbered("new", 5)));
+                });
+            EXPECT_EQ(held(state_now()).front().second, (Turns{4, 2, 3}));
+        }
+}
+
+// Its owner is told that another build left a later list.
+TEST_F(SourceStoreBuilds, AnOlderOwnListSaysSo)
+{
+    this_build(path + ".old", {1, 7, 3});
+    other_build(path, 3, {4, 6, 0});
+    const auto outdated = [&](Role role, Kind kind)
+    {
+        bool is = false;
+        work([&](Job &job) { is = open(path, role, job)->info(job, kind).outdated; });
+        return is;
+    };
+    for (const auto role : {Role::reader, Role::reader, Role::writer})
+    {
+        EXPECT_TRUE(outdated(role, Kind::live));
+        EXPECT_FALSE(outdated(role, Kind::movies));
+        EXPECT_FALSE(outdated(role, Kind::series));
+    }
+    work(
+        [&](Job &job)
+        {
+            const auto store = open(path, Role::writer, job);
+            ASSERT_TRUE(save(*store, job, Kind::live, numbered("new", 5)));
+            EXPECT_FALSE(store->info(job, Kind::live).outdated);
+        });
+    EXPECT_FALSE(outdated(Role::reader, Kind::live));
+}
+
+// Cut at each step, a removed source's list never comes back once its file is gone.
+TEST_F(SourceStoreBuilds, RemoveEndsWithNoListThatComesBack)
+{
+    this_build(path, {4, 5, 6});
+    this_build(path + ".old", {1, 2, 3});
+    other_build(path + ".old2", 3, {1, 0, 9});
+    for (const char *ending :
+         {".bad", ".unreadable", ".unreadable1", ".unreadable9", ".old8", ".old9", ".sort"})
+        std::ofstream(path + ending) << "x";
+    std::vector<State> states;
+    const auto keep = [&] { states.push_back(state_now()); };
+    const auto all = state_now();
+    work(
+        [&](Job &job)
+        {
+            g_file_step = keep;
+            EXPECT_TRUE(SourceStore::remove(path, job));
+            g_file_step = nullptr;
+        });
+    EXPECT_TRUE(state_now().empty());
+    // The same with the drive as a power cut would leave it.
+    put_state(all);
+    work(
+        [&](Job &job)
+        {
+            Unsynced folder(path);
+            const auto cut = [&]
+            {
+                const auto step = std::exchange(g_file_change, nullptr);
+                const auto left = folder.after_a_cut();
+                states.insert(states.end(), left.begin(), left.end());
+                g_file_change = step;
+                return left;
+            };
+            g_file_change = [&](const std::string &from, const std::string &to)
+            {
+                (void)cut();
+                folder.step(from, to);
+            };
+            g_folder_sync = [&]
+            {
+                (void)cut();
+                folder.sync();
+                return 0;
+            };
+            EXPECT_TRUE(SourceStore::remove(path, job));
+            for (const auto &left : cut())
+                EXPECT_TRUE(left.empty()) << left.begin()->first;
+            g_file_change = nullptr;
+            // Not known to be gone for good: that is said.
+            put_state(all);
+            g_folder_sync = [] { return EIO; };
+            EXPECT_FALSE(SourceStore::remove(path, job));
+            g_folder_sync = nullptr;
+        });
+    put_state({});
+    unsigned without = 0;
+    for (const auto &state : states)
+        if (!state.contains(""))
+        {
+            ++without;
+            put_state(state);
+            work([&](Job &job) { EXPECT_EQ(opening(path, Role::reader, job), Opened::none); });
+            EXPECT_FALSE(fs::exists(path));
+        }
+    EXPECT_GT(without, 3u);
+}
+
+// Only a read that failed says that a part of the drive is bad.
+TEST_F(SourceStoreBuilds, AFailedWriteOrLockIsNotUnreadable)
+{
+    first_list(numbered("film", 60));
+    change(path, "UPDATE meta SET value=0 WHERE key='clean'");
+    const auto whole = state_now();
+    for (const int code : {SQLITE_IOERR_WRITE, SQLITE_IOERR_FSYNC, SQLITE_IOERR_LOCK,
+                           SQLITE_IOERR_DELETE, SQLITE_IOERR_READ, SQLITE_IOERR_CORRUPTFS})
+    {
+        const bool read = code == SQLITE_IOERR_READ || code == SQLITE_IOERR_CORRUPTFS;
+        for (std::uint64_t at = 1; at < 12; ++at)
+        {
+            SCOPED_TRACE(std::to_string(code) + " " + std::to_string(at));
+            put_state(whole);
+            work(
+                [&](Job &job)
+                {
+                    const io_vfs::Scope io;
+                    io_vfs::fail_with = code;
+                    io_vfs::fail_read_from = at;
+                    EXPECT_EQ(opening(path, Role::writer, job),
+                              read ? Opened::unreadable : Opened::failed);
+                });
+        }
+    }
+}
+
+// Five bad places, one after the other: the first ones stay taken.
+TEST_F(SourceStoreBuilds, BadPartsOfTheDriveStayTaken)
+{
+    std::vector<ino_t> files;
+    const auto number_of = [](const std::string &file)
+    {
+        struct stat there
+        {
+        };
+        return stat(file.c_str(), &there) == 0 ? there.st_ino : 0;
+    };
+    work(
+        [&](Job &job)
+        {
+            for (int time = 0; time < 5; ++time)
+            {
+                this_build(path, {1, 0, 0});
+                files.push_back(number_of(path));
+                EXPECT_FALSE(SourceStore::set_aside_unreadable(path, job)); // it can be read
+                {
+                    const io_vfs::Scope io;
+                    if (time == 0)
+                        io_vfs::fail_read_from = 1; // its first page too
+                    else
+                        io_vfs::unreadable = fs::path(path).filename().string();
+                    ASSERT_TRUE(SourceStore::set_aside_unreadable(path, job));
+                }
+                EXPECT_TRUE(SourceStore::has_bad(path));
+                if (time % 2 == 0) // with a list saved in between, and without
+                {
+                    const auto store = open(path, Role::writer, job);
+                    EXPECT_TRUE(save(*store, job, Kind::live, numbered("live", 5)));
+                    EXPECT_TRUE(store->drop_bad());
+                    EXPECT_FALSE(SourceStore::has_bad(path)); // that is settled
+                }
+            }
+        });
+    ASSERT_EQ(files.size(), 5u);
+    EXPECT_EQ(number_of(path + ".unreadable1"), files[0]);
+    EXPECT_EQ(number_of(path + ".unreadable2"), files[1]);
+    EXPECT_EQ(number_of(path + ".unreadable3"), files[2]);
+    EXPECT_EQ(number_of(path + ".unreadable4"), files[4]); // until the next save
+    EXPECT_FALSE(fs::exists(path + ".unreadable5"));
+}
+
+TEST_F(SourceStoreBuilds, ABatchEndsByItsBytesToo)
+{
+    const std::string url(100000, 'u'), extra(50000, 'e');
+    const std::vector<AltIn> alts(3, AltIn{url, "g"});
+    std::vector<std::string> ids;
+    for (int at = 0; at < 200; ++at)
+        ids.push_back("c" + std::to_string(at));
+    std::vector<ChannelIn> in(ids.size());
+    for (std::size_t at = 0; at < in.size(); ++at)
+    {
+        in[at].id = ids[at];
+        in[at].name = "Name";
+        if (at < 100)
+            in[at].alts = alts;
+        else
+            in[at].extra = extra;
+    }
+    work(
+        [&](Job &job)
+        {
+            const io_vfs::Scope io;
+            const auto store = open(path, Role::writer, job);
+            ASSERT_TRUE(save_live(*store, job, in));
+            auto scan = store->scan();
+            std::vector<std::string> seen;
+            for (;;)
+            {
+                std::vector<ChannelRow> rows;
+                io_vfs::counts.read = 0;
+                ASSERT_EQ(scan.next(job, &rows), Read::ok);
+                // Nor are all rows taken from the drive for it.
+                EXPECT_LT(io_vfs::counts.read, SourceStore::ChannelScan::kMostBytes * 5);
+                if (rows.empty())
+                    break;
+                std::size_t bytes = 0;
+                for (const auto &row : rows)
+                {
+                    EXPECT_EQ(row.alts.size(), seen.size() < 100 ? 3u : 0u) << row.id;
+                    seen.push_back(row.id);
+                    bytes += row.extra.size();
+                    for (const auto &alt : row.alts)
+                        bytes += alt.url.size();
+                }
+                EXPECT_LT(bytes, SourceStore::ChannelScan::kMostBytes + 400000);
+            }
+            EXPECT_EQ(seen, ids);
+        });
+}
+
+TEST_F(SourceStoreBuilds, ALookupThatFailsGivesNoRows)
+{
+    const auto rows = numbered("live", 3000);
+    first_list(rows, Kind::live);
+    std::vector<std::string_view> ids;
+    for (const auto &row : rows)
+        ids.push_back(row.id);
+    unsigned failed = 0;
+    for (std::uint64_t at = 1; at < 200; at += 7)
+        work(
+            [&](Job &job)
+            {
+                const io_vfs::Scope io;
+                const auto reader = open(path, Role::reader, job);
+                io_vfs::counts.reads = 0;
+                io_vfs::fail_read_from = at;
+                const auto found = reader->channels_by_id(job, ids);
+                failed += found.state != Read::ok;
+                EXPECT_EQ(found.rows.size(), found.state == Read::ok ? ids.size() : 0u);
+            });
+    EXPECT_GT(failed, 5u);
+}
+
+// Nothing is moved or deleted while memory or the drive hides what there is.
+TEST_F(SourceStoreList, ALeftoverStaysWhereItIsWhileItCannotBeRead)
+{
+    const auto rows = numbered("film", 30);
+    const auto old = path + ".old";
+    foreign(rows);
+    const auto theirs = bytes_of(path);
+    fs::remove(path);
+    first_list(rows);
+    const auto ours = bytes_of(path);
+    for (const int code : {SQLITE_IOERR_READ, SQLITE_IOERR_NOMEM})
+        for (const auto role : {Role::reader, Role::writer})
+        {
+            bool failed = true;
+            for (std::uint64_t at = 1; failed; ++at)
+            {
+                SCOPED_TRACE(std::to_string(code) + " " + std::to_string(static_cast<int>(role)) +
+                             " " + std::to_string(at));
+                fs::remove(old + "2");
+                std::ofstream(path, std::ios::binary) << theirs;
+                std::ofstream(old, std::ios::binary) << ours;
+                work(
+                    [&](Job &job)
+                    {
+                        {
+                            const io_vfs::Scope io;
+                            io_vfs::fail_with = code;
+                            io_vfs::fail_read_from = at;
+                            (void)opening(path, role, job);
+                            failed = io_vfs::counts.reads >= at;
+                        }
+                        EXPECT_FALSE(fs::exists(path + ".bad"));
+                        EXPECT_TRUE(bytes_of(path) == ours || bytes_of(old) == ours);
+                        EXPECT_EQ(opening(path, role, job), Opened::ok);
+                    });
+                EXPECT_TRUE(bytes_of(path) == ours);
+                if (HasFailure())
+                    return;
+            }
+        }
+}
+
+TEST_F(SourceStoreList, AnUnreadableFileIsSetAsideOnlyWhenAsked)
+{
+    const auto rows = numbered("film", 300);
+    first_list(rows);
+    change(path, "UPDATE meta SET value=0 WHERE key='clean'"); // so that it is checked
+    const auto bytes = bytes_of(path);
+    work(
+        [&](Job &job)
+        {
+            EXPECT_FALSE(SourceStore::has_bad(path));
+            for (int i = 0; i < 3; ++i) // however often
+            {
+                const io_vfs::Scope io;
+                io_vfs::fail_read_from = 12;
+                EXPECT_EQ(opening(path, Role::writer, job), Opened::unreadable);
+                EXPECT_EQ(opening(path, Role::reader, job), Opened::unreadable);
+            }
+            EXPECT_TRUE(bytes_of(path) == bytes);
+            EXPECT_EQ(files().size(), 1u);
+            {
+                const auto store = open(path, Role::writer, job);
+                ASSERT_TRUE(store); // the drive was fine again
+                EXPECT_FALSE(SourceStore::set_aside_unreadable(path, job)); // it is in use
+            }
+            const auto whole = bytes_of(path);
+            const auto reader = open(path, Role::reader, job);
+            EXPECT_EQ(reader->titles(job, {}).state, Read::ok);
+            {
+                const io_vfs::Scope io;
+                io_vfs::fail_read_from = 12;
+                ASSERT_TRUE(SourceStore::set_aside_unreadable(path, job));
+            }
+            EXPECT_EQ(reader->titles(job, {}).state, Read::none);
+            EXPECT_TRUE(bytes_of(path + ".unreadable") == whole);
+            EXPECT_TRUE(SourceStore::has_bad(path));
+            EXPECT_FALSE(SourceStore::set_aside_unreadable(path, job)); // nothing there
+            const auto store = open(path, Role::writer, job);
+            ASSERT_TRUE(store && save(*store, job, Kind::movies, rows));
+            std::ofstream(path + ".bad") << "damaged";
+            EXPECT_FALSE(open(path, Role::reader, job)->drop_bad());
+            EXPECT_TRUE(store->drop_bad());
+            EXPECT_FALSE(fs::exists(path + ".bad"));
+            EXPECT_TRUE(bytes_of(path + ".unreadable1") ==
+                        whole); // it keeps its place on the drive
+        });
+    EXPECT_EQ(films(path), sorted_ids(rows));
+    work(
+        [&](Job &job)
+        {
+            std::ofstream(path + ".old") << "x";
+            EXPECT_TRUE(SourceStore::remove(path, job));
+        });
+    EXPECT_TRUE(files().empty());
+}
+
+// The one page quick_check names without saying why: the drive, or memory.
+TEST_F(SourceStoreList, APageTheCheckCannotGetIsReadAgain)
+{
+    const std::string plot(50000, 'p');
+    first_list(numbered("film", 30));
+    work(
+        [&](Job &job)
+        {
+            const Details details{"x", plot, "", "", "", true};
+            ASSERT_TRUE(open(path, Role::writer, job)->save_details(job, {&details, 1}));
+        });
+    change(path, "UPDATE meta SET value=0 WHERE key='clean'");
+    std::set<Opened> met;
+    for (const int code : {SQLITE_IOERR_READ, SQLITE_IOERR_NOMEM})
+        for (std::uint64_t at = 1; at < 40; ++at)
+            work(
+                [&](Job &job)
+                {
+                    const auto copy = crash_copy();
+                    const io_vfs::Scope io;
+                    io_vfs::fail_with = code;
+                    io_vfs::fail_read_from = at;
+                    const auto result = opening(copy, Role::writer, job);
+                    if (io_vfs::counts.reads < at || result == Opened::ok) // checked before
+                        return;
+                    met.insert(result);
+                    EXPECT_EQ(result,
+                              code == SQLITE_IOERR_NOMEM ? Opened::memory : Opened::unreadable)
+                        << at << " " << code;
+                    EXPECT_FALSE(fs::exists(copy + ".bad"));
+                });
+    EXPECT_EQ(met.size(), 2u);
 }
 } // namespace

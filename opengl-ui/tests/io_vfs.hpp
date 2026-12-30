@@ -7,6 +7,7 @@
 #include <functional>
 #include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace io_vfs
@@ -20,6 +21,7 @@ inline Counts counts;
 inline std::uint64_t fail_from = 0;
 inline std::uint64_t fail_read_from = 0; // the same for reads
 inline bool fail_once = false;           // that one only
+inline std::string unreadable;           // files with this in their name: all but page 1
 inline int fail_with = SQLITE_OK;        // instead of what a full or broken drive says
 // A full drive: what a file holds can be written over, but no file grows.
 inline bool full = false;
@@ -73,6 +75,10 @@ inline int read(sqlite3_file *file, void *data, int bytes, sqlite3_int64 at)
     counts.read += static_cast<std::uint64_t>(bytes);
     if (fail_read_from != 0 &&
         (fail_once ? counts.reads == fail_read_from : counts.reads >= fail_read_from))
+        return fail_with ? fail_with : SQLITE_IOERR_READ;
+    if (const char *name = reinterpret_cast<File *>(file)->name;
+        !unreadable.empty() && name && at >= 4096 &&
+        std::string_view(name).find(unreadable) != std::string_view::npos)
         return fail_with ? fail_with : SQLITE_IOERR_READ;
     return real(file)->pMethods->xRead(real(file), data, bytes, at);
 }
@@ -189,6 +195,7 @@ class Scope
         opened.clear();
         fail_once = false;
         fail_with = SQLITE_OK;
+        unreadable.clear();
         full = no_journals = no_truncate = sync_failed = false;
         log = nullptr;
         before_write = before_sync = nullptr;
@@ -200,6 +207,7 @@ class Scope
         fail_from = fail_read_from = 0;
         fail_once = false;
         fail_with = SQLITE_OK;
+        unreadable.clear();
         full = no_journals = no_truncate = sync_failed = false;
         log = nullptr;
         before_write = before_sync = nullptr;
