@@ -490,6 +490,36 @@ TEST_F(VodTest, UnifiedSearchLoadsBothKindsWithoutChangingBrowseAndRoutesSafely)
     model.close();
 }
 
+TEST_F(VodTest, CrossSaysWatchOnlyWhereItStartsTheVideo)
+{
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const hui::ui::Fonts fonts{};
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
+    ptv::VodScreen screen(shared);
+    const auto cross = [&](int kind, bool all)
+    {
+        model.view.vod_kind = kind;
+        model.view.vod_all = all;
+        model.view.vod_focus = 0;
+        screen.enter();
+        EXPECT_TRUE(settle(model));
+        screen.update();
+        hui::ui::Hint hint{};
+        EXPECT_EQ(screen.hints(&hint, 1), 1);
+        EXPECT_EQ(hint.button, hui::ui::Button::cross);
+        return std::string(hint.label);
+    };
+    EXPECT_EQ(cross(-1, false), "Open");                                     // the Movies row
+    EXPECT_EQ(cross(static_cast<int>(ptv::VodKind::movies), false), "Open"); // Browse all
+    EXPECT_EQ(cross(static_cast<int>(ptv::VodKind::movies), true), "Watch");
+    EXPECT_EQ(cross(static_cast<int>(ptv::VodKind::series), true), "Open"); // a show's episodes
+    model.view.vod_series = "20";
+    EXPECT_EQ(cross(static_cast<int>(ptv::VodKind::episodes), true), "Watch");
+    model.close();
+}
+
 TEST_F(VodTest, SourceCountsCoverChannelsFilmsAndShows)
 {
     ptv::Model model(dir);
@@ -1227,7 +1257,7 @@ TEST_F(VodTest, PausedVodShowsTheRequestedAudioAndAllowsReplacingItBeforeResume)
     EXPECT_FALSE(osd.take_media_seek());
     media.paused = 0;
     osd.set_media_state(media);
-    EXPECT_EQ(value(), "Changing audio...");
+    EXPECT_EQ(value(), "Changing audio…");
     audio.pending = 0;
     audio.disabled = 1;
     audio.selected_pid = 0;

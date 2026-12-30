@@ -67,14 +67,13 @@ std::string host_error(const std::string &error)
                                 "connection failed (%d)", "failed (%d)"})
     {
         int number = 0;
-        char check[96]{}, text[96]{};
+        char check[96]{};
         if (std::sscanf(error.c_str(), pattern, &number) != 1)
             continue;
         std::snprintf(check, sizeof(check), pattern, number);
         if (error != check)
             continue;
-        std::snprintf(text, sizeof(text), tr(pattern), number);
-        return text;
+        return locale::fill(tr(pattern), {std::to_string(number)});
     }
     return tr(error.c_str());
 }
@@ -82,8 +81,8 @@ std::string host_error(const std::string &error)
 std::string host_status(const SourceHost &host, std::int64_t now)
 {
     if (!host.enabled)
-        return tr((host.flags & kHostCredentialsChanged) ? "Off: user name or password changed"
-                                                          : "Off");
+        return host.flags & kHostCredentialsChanged ? tr("Off: user name or password changed")
+                                                    : tr("Off");
     std::string text;
     if (host.health == HostHealth::healthy)
         text = std::string(tr("Working")) +
@@ -126,6 +125,11 @@ void draw_menu(ui::Canvas &canvas, const ui::Theme &theme, float left, float wid
         ui::text(draw, face, face.font->fit(label, 24, std::max(room, 40.0f)), left, baseline, 24,
                  focus ? theme.text : theme.text_muted);
     }
+}
+
+const char *schedule_label(RefreshSchedule schedule)
+{
+    return tr(schedule_name(schedule));
 }
 
 const char *source_title(const SavedSource &source)
@@ -176,7 +180,7 @@ void SourcesScreen::sync()
         if (needs_setup(&source))
             status.emplace_back(tr("Not set up"));
         else
-            status.push_back(tr("Refresh: ") + std::string(tr(schedule_name(source.schedule))));
+            status.push_back(locale::fill(tr("Refresh: %s"), {schedule_label(source.schedule)}));
         if (source.kind == 2 && !needs_setup(&source))
         {
             const auto &info = source.account;
@@ -190,15 +194,16 @@ void SourcesScreen::sync()
             }
             if (info.checked_unix)
             {
-                status.push_back(tr("Expires: ") +
-                                 locale::isolate(account_date(info.expires_unix, true)));
-                status.push_back(tr("Connection limit: ") +
-                                 (info.max_connections < 0 ? std::string(tr("Not supplied"))
-                                  : info.max_connections == 0
-                                      ? std::string(tr("No limit reported"))
-                                      : std::to_string(info.max_connections)));
-                status.push_back(tr("Last checked: ") +
-                                 locale::isolate(account_date(info.checked_unix, false)));
+                status.push_back(
+                    locale::fill(tr("Expires: %s"), {account_date(info.expires_unix, true)}));
+                status.push_back(locale::fill(
+                    tr("Connection limit: %s"),
+                    {info.max_connections < 0 ? std::string(tr("Not supplied"))
+                     : info.max_connections == 0
+                         ? std::string(tr("No limit reported"))
+                         : locale::number(static_cast<std::uint64_t>(info.max_connections))}));
+                status.push_back(
+                    locale::fill(tr("Last checked: %s"), {account_date(info.checked_unix, false)}));
             }
             else
                 status.emplace_back(tr("Details are checked on the next refresh."));
@@ -263,7 +268,7 @@ void SourcesScreen::sync()
     ids_.push_back(-2);
     ui::ListItem portal;
     portal.title = tr("Add another MAC-code portal");
-    portal.subtitle = tr("Stalker / Ministra address and MAC code");
+    portal.subtitle = tr("Stalker or Ministra address and MAC code");
     rows.push_back(std::move(portal));
     ids_.push_back(-3);
     ui::ListItem tuner;
@@ -285,7 +290,7 @@ void SourcesScreen::sync()
     for (std::size_t i = 0; i < usb_files_.size(); ++i)
     {
         ui::ListItem row;
-        row.title = tr("Import ") + usb_files_[i].substr(10);
+        row.title = locale::fill(tr("Import %s"), {usb_files_[i].substr(10)});
         row.subtitle = usb_files_[i];
         rows.push_back(std::move(row));
         ids_.push_back(-100 - static_cast<std::int64_t>(i));
@@ -367,12 +372,13 @@ void SourcesScreen::sync_timing()
     const int focus = user_agents_.focus();
     const auto timing = shared_.model.guide_timing(timing_source_);
     std::vector<ui::ListItem> rows;
-    for (const auto &[title, minutes] : {std::pair{"Guide time correction", timing.first},
-                                         std::pair{"Catch-up time correction", timing.second}})
+    for (const auto &[title, minutes] : {std::pair{tr("Guide time correction"), timing.first},
+                                         std::pair{tr("Catch-up time correction"), timing.second}})
     {
         ui::ListItem row;
-        row.title = tr(title);
-        row.value = (minutes > 0 ? "+" : "") + std::to_string(minutes) + " min";
+        row.title = title;
+        row.value =
+            locale::fill(tr("%s min"), {(minutes > 0 ? "+" : "") + std::to_string(minutes)});
         rows.push_back(std::move(row));
     }
     user_agents_.set_items(std::move(rows));
@@ -675,12 +681,8 @@ void SourcesScreen::sync_hosts()
     check.title = tr("Check all addresses");
     const auto progress = model.source_hosts_check(hosts_source_);
     if (progress.total && progress.running)
-    {
-        char text[96]{};
-        std::snprintf(text, sizeof(text), tr("Checking %d of %d"),
-                      static_cast<int>(progress.done + 1), static_cast<int>(progress.total));
-        check.subtitle = text;
-    }
+        check.subtitle = locale::fill(tr("Checking %d of %d"), {locale::number(progress.done + 1),
+                                                                locale::number(progress.total)});
     else
         check.subtitle =
             tr(progress.total ? "Waiting for other downloads" : "Signs in once on each address");
@@ -881,13 +883,12 @@ void SourcesScreen::draw_addresses(ui::Canvas &canvas) const
     {
         const char *text =
             !suggestion_.empty() && row == hosts_.size() + 1
-                ? "The provider names this server when signing in. Add it to try it when the "
-                  "others do not answer."
-                : "The account tries these addresses from the top and moves to the next one "
-                  "when an address does not answer. Every address uses the account's user name "
-                  "and password.";
-        ui::paragraph(draw, fonts.regular, tr(text), left, 330, 26, width, 38, theme.text_muted,
-                      10);
+                ? tr("The provider names this server when signing in. Add it to try it when the "
+                     "others do not answer.")
+                : tr("The account tries these addresses from the top and moves to the next one "
+                     "when an address does not answer. Every address uses the account's user name "
+                     "and password.");
+        ui::paragraph(draw, fonts.regular, text, left, 330, 26, width, 38, theme.text_muted, 10);
         return;
     }
     const auto title = redact_address(host->url);
@@ -1005,8 +1006,9 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
         ui::paragraph(
             draw, fonts.regular,
             tr(timing_source_
-                   ? "Left/Right adjusts by 30 minutes. Cross resets to zero. Guide correction "
-                     "moves programme times; catch-up correction adjusts the provider's original "
+                   ? "Left and Right adjust by 30 minutes. Cross resets to zero. Guide "
+                     "correction moves program times; catch-up correction adjusts the provider's "
+                     "original "
                      "archive time. XMLTV time zones and scheduled updates remain automatic."
                    : "Presets change only the user agent. Custom entry also edits other HTTP "
                      "settings."),
@@ -1076,10 +1078,8 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
                   live > 1 ? 1 : 2);
     if (source->kind == 2 && live > 1)
     {
-        char text[160]{};
-        std::snprintf(text, sizeof(text), tr("%d of %d addresses working"),
-                      static_cast<int>(working), static_cast<int>(live));
-        std::string line = text;
+        std::string line = locale::fill(tr("%d of %d addresses working"),
+                                        {locale::number(working), locale::number(live)});
         const auto active = model.active_source_host(id);
         if (!active.empty() && active != source->url)
             line += std::string(" \xc2\xb7 ") + tr("Using a backup address");
@@ -1089,7 +1089,8 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     const auto guide_url = model.guide_url_override(id);
     if (!guide_url.empty())
         ui::text(draw, fonts.regular,
-                 fonts.regular.font->fit(tr("XMLTV: ") + redact_address(guide_url), 20, width),
+                 fonts.regular.font->fit(locale::fill(tr("XMLTV: %s"), {redact_address(guide_url)}),
+                                         20, width),
                  left, 433, 20, theme.text_muted);
     // Larger text keeps one line of detail so the menu below never overlaps it.
     const int detail_lines = shared_.settings.larger_text || menu_rows().size() > 6 ? 1 : 2;
@@ -1139,7 +1140,7 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
             labels.emplace_back(tr("Server addresses"), "");
             break;
         case Act::schedule:
-            labels.emplace_back(tr("Refresh schedule"), tr(schedule_name(source->schedule)));
+            labels.emplace_back(tr("Refresh schedule"), schedule_label(source->schedule));
             break;
         case Act::timing:
             labels.emplace_back(tr("Guide timing"), "");

@@ -190,6 +190,7 @@ class FontShaper
         }
         std::stable_sort(runs.begin(), runs.end(),
                          [](const Run &a, const Run &b) { return a.rank < b.rank; });
+        bool begun = false, was_joined = false;
         for (const auto &run : runs)
         {
             int scale = 0;
@@ -207,6 +208,19 @@ class FontShaper
             const auto *position = hb_buffer_get_glyph_positions(buffer, nullptr);
             if (hb_buffer_allocation_successful(buffer) && count <= max_points * 4 &&
                 out.glyphs.size() + count <= max_points * 4)
+            {
+                // Tracking also belongs between runs: Arabic and Hebrew take their spaces and
+                // digits from the Latin face. Not between joined letters, nor at a bidi isolate.
+                const bool joined = run.face == 1 && run.script == HB_SCRIPT_ARABIC;
+                const bool drawn = std::any_of(points.begin() + run.begin, points.begin() + run.end,
+                                               [](auto c) { return c < 0x2066 || c > 0x2069; });
+                if (count && drawn)
+                {
+                    if (begun && !(joined && was_joined))
+                        out.width += tracking;
+                    begun = true;
+                    was_joined = joined;
+                }
                 for (unsigned i = 0; i < count; ++i)
                 {
                     const auto cluster =
@@ -228,6 +242,7 @@ class FontShaper
                         info[i].cluster != info[i + 1].cluster)
                         out.width += tracking;
                 }
+            }
             hb_buffer_destroy(buffer);
         }
         out.boundaries.push_back(logical.bytes.back());

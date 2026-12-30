@@ -3607,7 +3607,7 @@ TEST_F(UiRetired, AGuideReadThatCannotStartIsAskedThreeTimes)
         host::set_monotonic_us(clock += 200000);
         polls(model);
     }
-    EXPECT_EQ(model.guide_status(), "Couldn't read the saved programmes."); // not a download
+    EXPECT_EQ(model.guide_status(), "Couldn't read the saved programs."); // not a download
     host::fail_next_thread_start({});
     host::set_monotonic_us(clock += 20000000);
     polls(model);

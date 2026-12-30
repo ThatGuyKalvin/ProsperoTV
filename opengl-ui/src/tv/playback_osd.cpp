@@ -425,18 +425,18 @@ void PlaybackOsd::update_guide()
 {
     const auto time = static_cast<std::int64_t>(platform::unix_time());
     guide_minute_ = time / 60;
-    now_ = live_ ? tr("Programme guide unavailable") : "";
+    now_ = live_ ? tr("Program guide unavailable") : "";
     next_.clear();
     if (live_)
         if (const auto channel = model_.find(current_id_))
         {
             title_ = display_name(*channel);
             if (const auto programme = model_.guide().now(channel->id, time))
-                now_ = tr("Now  ") + locale::isolate(locale::time_of_day(programme->start)) + "  " +
-                       programme->title;
+                now_ = locale::fill(tr("Now %s · %s"),
+                                    {locale::time_of_day(programme->start), programme->title});
             if (const auto programme = model_.guide().next(channel->id, time))
-                next_ = tr("Next  ") + locale::isolate(locale::time_of_day(programme->start)) +
-                        "  " + programme->title;
+                next_ = locale::fill(tr("Next %s · %s"),
+                                     {locale::time_of_day(programme->start), programme->title});
         }
     dirty_ = true;
 }
@@ -1036,9 +1036,9 @@ int PlaybackOsd::handle(int action, std::uint64_t now)
     {
         const bool stopping = model_.recording();
         model_.toggle_recording(current_id_);
-        now_ = stopping             ? tr("Stopping recording...")
+        now_ = stopping             ? tr("Stopping recording…")
                : model_.recording() ? tr("Recording to USB.")
-                                    : tr("Recording requested; check USB and programme schedules.");
+                                    : tr("Recording requested; check USB and program schedules.");
         banner_until_ = now + 5000000;
         dirty_ = true;
         return 1;
@@ -1241,7 +1241,7 @@ std::vector<SheetRow> PlaybackOsd::menu_options(Setting setting) const
             const auto *title = audio_.titles[i];
             const auto *language = audio_.languages[i];
             std::string label = title[0] ? std::string(title, strnlen(title, 128))
-                                         : tr("Track ") + std::to_string(i + 1);
+                                         : locale::fill(tr("Track %s"), {locale::number(i + 1)});
             if (language[0])
                 label += " (" + std::string(language, strnlen(language, 32)) + ")";
             else if (track.language[0])
@@ -1252,9 +1252,9 @@ std::vector<SheetRow> PlaybackOsd::menu_options(Setting setting) const
                                  : track.stream_type == 3 || track.stream_type == 4 ? "MPEG audio"
                                                                                     : "AAC";
             if (track.audio_type == 2)
-                detail += tr("  Hearing impaired");
+                detail += std::string(" · ") + tr("Hearing impaired");
             if (track.audio_type == 3)
-                detail += tr("  Audio description");
+                detail += std::string(" · ") + tr("Audio description");
             add(label, detail, selected && track.pid == selected);
         }
         break;
@@ -1270,18 +1270,17 @@ std::vector<SheetRow> PlaybackOsd::menu_options(Setting setting) const
         for (unsigned i = 0; i < subtitles_.tracks.size(); ++i)
         {
             const auto &track = subtitles_.tracks[i];
-            std::string label =
-                !track.title.empty() ? track.title : tr("Track ") + std::to_string(i + 1);
+            std::string label = !track.title.empty()
+                                    ? track.title
+                                    : locale::fill(tr("Track %s"), {locale::number(i + 1)});
             if (!track.language.empty())
                 label += " (" + track.language + ")";
             std::string detail;
             if (track.forced)
-                detail += tr("  Forced");
+                detail = tr("Forced");
             if (track.hearing_impaired)
-                detail += tr("  Hearing impaired");
-            const auto begin = detail.find_first_not_of(' ');
-            add(label, begin == std::string::npos ? "" : detail.substr(begin),
-                track.id == subtitles_.selected);
+                detail += std::string(detail.empty() ? "" : " · ") + tr("Hearing impaired");
+            add(label, detail, track.id == subtitles_.selected);
         }
         break;
     case Setting::picture:
@@ -1376,7 +1375,7 @@ std::vector<SheetRow> PlaybackOsd::menu_options(Setting setting) const
 std::string PlaybackOsd::menu_value(Setting setting) const
 {
     if (setting == Setting::audio && audio_.pending && !paused_vod())
-        return tr("Changing audio...");
+        return tr("Changing audio…");
     if (setting == Setting::audio && !audio_.pending && audio_.result < 0 &&
         !paused_audio_request())
         return tr("Could not switch. Choose another track.");
@@ -1523,17 +1522,17 @@ SheetModel PlaybackOsd::menu_model() const
     const char *section = nullptr;
     for (const auto setting : menu_settings())
     {
-        const char *heading = setting == Setting::audio || setting == Setting::delay ? "Sound"
-                              : setting == Setting::picture                          ? "Picture"
+        const char *heading = setting == Setting::audio || setting == Setting::delay ? tr("Sound")
+                              : setting == Setting::picture                          ? tr("Picture")
                               : setting == Setting::chapters || setting == Setting::quality
-                                  ? "Video"
-                                  : "Subtitles";
+                                  ? tr("Video")
+                                  : tr("Subtitles");
         if (heading != section)
         {
             section = heading;
             SheetRow header;
             header.kind = SheetRow::Kind::header;
-            header.label = tr(heading);
+            header.label = heading;
             model.rows.push_back(std::move(header));
         }
         if (setting == setting_)
@@ -1569,8 +1568,9 @@ SheetModel PlaybackOsd::list_model() const
     constexpr unsigned kPage = 9;
     SheetModel model;
     model.picker = true;
-    model.title = std::string(tr("Channels")) + "  " + std::to_string(focus_ + 1) + " / " +
-                  std::to_string(channels_.size());
+    model.title =
+        std::string(tr("Channels")) + "  " +
+        locale::isolate(locale::number(focus_ + 1) + " / " + locale::number(channels_.size()));
     model.confirm = tr("Watch");
     model.back = tr("Close");
     const auto time = static_cast<std::int64_t>(platform::unix_time());
@@ -1604,11 +1604,11 @@ ControlsModel PlaybackOsd::controls_model() const
     model.title = title_;
     model.line = now_;
     const auto hint = [&](Button button, const char *label, Button second = Button::none)
-    { model.hints.push_back({button, second, tr(label)}); };
+    { model.hints.push_back({button, second, label}); };
     if (media_.available)
     {
         const auto percent = media_.speed_percent ? media_.speed_percent : 100;
-        model.chip = buffering_       ? tr("Buffering...")
+        model.chip = buffering_       ? tr("Buffering…")
                      : media_.paused  ? tr("Paused")
                      : percent != 100 ? speed_text(percent)
                                       : "";
@@ -1628,13 +1628,13 @@ ControlsModel PlaybackOsd::controls_model() const
                          clock_text(position >= from ? position - from : from - position);
             model.chip_lit = true;
         }
-        hint(Button::cross, media_.paused ? "Resume" : "Pause");
+        hint(Button::cross, media_.paused ? tr("Resume") : tr("Pause"));
         if (media_.seekable)
         {
-            hint(Button::dpad, "Seek");
-            hint(Button::l1, "1 minute", Button::r1);
-            hint(Button::r2, "Speed");
-            hint(Button::square, "Restart");
+            hint(Button::dpad, tr("Seek"));
+            hint(Button::l1, tr("1 minute"), Button::r1);
+            hint(Button::r2, tr("Speed"));
+            hint(Button::square, tr("Restart"));
         }
     }
     if (live_)
@@ -1648,19 +1648,20 @@ ControlsModel PlaybackOsd::controls_model() const
             model.chip = history_.paused ? tr("Paused") : seconds <= 3 ? tr("Live") : tr("Replay");
             model.chip_lit = !history_.paused && seconds <= 3;
             if (seconds > 3)
-                model.chip += "  " + minutes(seconds * 1000000) + tr(" behind live");
+                model.chip +=
+                    " · " + locale::fill(tr("%s behind live"), {minutes(seconds * 1000000)});
             if (history_.expired)
                 model.detail = tr("Earlier video is no longer retained");
-            hint(Button::cross, history_.paused ? "Resume" : "Pause");
-            hint(Button::dpad, "Seek");
-            hint(Button::r2, "Back to live");
+            hint(Button::cross, history_.paused ? tr("Resume") : tr("Pause"));
+            hint(Button::dpad, tr("Seek"));
+            hint(Button::r2, tr("Back to live"));
         }
-        hint(Button::l2, "Channels");
-        hint(Button::square, "Last channel");
-        hint(Button::touchpad, model_.recording() ? "Stop recording" : "Record");
+        hint(Button::l2, tr("Channels"));
+        hint(Button::square, tr("Last channel"));
+        hint(Button::touchpad, model_.recording() ? tr("Stop recording") : tr("Record"));
     }
-    hint(Button::options, "Menu");
-    hint(Button::circle, "Back");
+    hint(Button::options, tr("Menu"));
+    hint(Button::circle, tr("Back"));
     return model;
 }
 
@@ -1670,8 +1671,8 @@ void PlaybackOsd::paint()
     {
         panel_.reset(80, 100, 760, 860);
         line(tr("Channels"), 28, 54, 32, 700);
-        line(std::to_string(focus_ + 1) + " / " + std::to_string(channels_.size()), 28, 88, 22,
-             700);
+        line(locale::isolate(locale::number(focus_ + 1) + " / " + locale::number(channels_.size())),
+             28, 88, 22, 700);
         const unsigned begin = (focus_ / 9) * 9;
         for (unsigned row = 0; row < 9 && begin + row < channels_.size(); ++row)
         {
@@ -1685,7 +1686,7 @@ void PlaybackOsd::paint()
                      display_name(channel),
                  28, top + 43, 28, 700);
         }
-        line(tr("Up/Down Browse · Left/Right Page"), 28, 800, 22, 700);
+        line(tr("Up and Down Browse · Left and Right Page"), 28, 800, 22, 700);
         line(tr("Cross Watch · Circle Close"), 28, 833, 22, 700);
     }
     else
@@ -1704,13 +1705,14 @@ void PlaybackOsd::paint()
                                    : seconds <= 3  ? tr("Live")
                                                    : tr("Replay");
             if (seconds > 3)
-                position += "  " + std::to_string(seconds / 60) + ":" +
-                            (seconds % 60 < 10 ? "0" : "") + std::to_string(seconds % 60) +
-                            tr(" behind live");
+                position +=
+                    " · " + locale::fill(tr("%s behind live"), {std::to_string(seconds / 60) + ":" +
+                                                                (seconds % 60 < 10 ? "0" : "") +
+                                                                std::to_string(seconds % 60)});
             if (history_.expired)
-                position += tr("  Earlier video is no longer retained");
+                position += std::string(" · ") + tr("Earlier video is no longer retained");
             line(position, 30, 187, 24, 1700);
-            line(tr("Cross Pause / resume  |  Left / Right 30 seconds  |  R2 Back to live"), 30, 231,
+            line(tr("Cross Pause or resume · Left and Right 30 seconds · R2 Back to live"), 30, 231,
                  24, 1700);
         }
         if (media_.available)
@@ -1728,8 +1730,8 @@ void PlaybackOsd::paint()
             char speed[24];
             const auto percent = media_.speed_percent ? media_.speed_percent : 100;
             std::snprintf(speed, sizeof(speed), "  %gx", percent / 100.0);
-            line((buffering_      ? std::string(tr("Buffering...")) + "  "
-                  : media_.paused ? std::string(tr("Paused  "))
+            line((buffering_      ? std::string(tr("Buffering…")) + " · "
+                  : media_.paused ? std::string(tr("Paused")) + " · "
                                   : "") +
                      time(media_.position_us) + " / " +
                      (media_.duration_us ? time(media_.duration_us) : tr("Unknown duration")) +
@@ -1745,9 +1747,9 @@ void PlaybackOsd::paint()
                     std::fill_n(panel_.pixels.begin() + y * panel_.width + 30, width, 210);
                 }
             }
-            line(media_.seekable
-                     ? tr("Left / Right 10s | L1 / R1 1 min | Cross Pause | R2 Speed | Square Restart")
-                     : tr("Seeking unavailable | Cross Pause / resume"),
+            line(media_.seekable ? tr("Left and Right 10 s · L1 and R1 1 min · Cross Pause · R2 "
+                                      "Speed · Square Restart")
+                                 : tr("Seeking unavailable · Cross Pause or resume"),
                  30, 187, 24, 1700);
         }
         line(live_ ? tr("Touchpad Record · Square Last · L2 List · Options Tracks · Triangle "

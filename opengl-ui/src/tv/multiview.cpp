@@ -175,7 +175,7 @@ void Multiview::draw(ui::Canvas &canvas) const
         {
             const char *message = channels_[i].empty()      ? tr("Choose a channel")
                                   : previews_[i].finished() ? tr("Could not open this channel")
-                                                            : tr("Opening channel...");
+                                                            : tr("Opening channel…");
             ui::text(list, fonts.regular, message, picture.cx(), picture.cy(), 26,
                      shared_.theme.text_muted, gfx::Align::center);
         }
@@ -220,7 +220,7 @@ void Multiview::draw_picture_in_picture(ui::Canvas &canvas) const
     else
         ui::text(list, canvas.fonts.regular,
                  previews_[selected_].finished() ? tr("Channel unavailable")
-                                                 : tr("Opening channel..."),
+                                                 : tr("Opening channel…"),
                  picture.cx(), picture.cy(), 22, kWhite, gfx::Align::center);
     const auto &face = face_for(canvas.fonts, canvas.fonts.semibold, names_[selected_]);
     const auto name = face.font->fit(readable(face, names_[selected_]), 20, tile.w - 24);
