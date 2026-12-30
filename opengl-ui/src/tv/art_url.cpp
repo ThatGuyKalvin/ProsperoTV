@@ -101,7 +101,7 @@ std::string_view tmdb_size(ArtRole role)
     case ArtRole::still:
         return "w300";
     case ArtRole::still_header:
-        return "w780"; // 3l: "original", with the scaled decode and an art_smaller_url retry
+        return "original"; // decoded down; too large, it falls back to art_smaller_url
     case ArtRole::backdrop:
         return "w780";
     case ArtRole::logo:

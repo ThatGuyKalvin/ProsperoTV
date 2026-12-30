@@ -2,7 +2,7 @@
 // Copyright (C) 2026 ThatGuyKalvin
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "tv/images.hpp"
+#include "tv/art_pixels.hpp"
 #include "tv/play_request.hpp"
 #include "iptv_native_backend.h"
 

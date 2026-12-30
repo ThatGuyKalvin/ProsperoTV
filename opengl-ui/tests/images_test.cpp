@@ -2,6 +2,7 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/images.hpp"
+#include "tv/art_decode.hpp"
 #include "host_platform.hpp"
 #include <gtest/gtest.h>
 #include <png.h>
@@ -41,9 +42,11 @@ std::vector<std::uint8_t> png_bytes(unsigned width, unsigned height)
 
 TEST(Images, PngKeepsAspectRatioAndTransparencyAndRejectsBadData)
 {
+    using ptv::FetchClass;
     ptv::ImagePixels image;
     const auto bytes = png_bytes(512, 128);
-    ASSERT_TRUE(ptv::decode_image(bytes, &image));
+    const ptv::ArtBox logo = ptv::art_box(ptv::ArtRole::logo);
+    ASSERT_EQ(ptv::decode_to_box(bytes, logo, &image), FetchClass::ok);
     EXPECT_EQ(image.width, 256);
     EXPECT_EQ(image.height, 64);
     ASSERT_EQ(image.rgba.size(), 256u * 64u * 4u);
@@ -51,9 +54,14 @@ TEST(Images, PngKeepsAspectRatioAndTransparencyAndRejectsBadData)
     EXPECT_EQ(image.rgba[1], 255);
     EXPECT_EQ(image.rgba[2], 64);
     EXPECT_EQ(image.rgba[3], 128);
-    EXPECT_FALSE(ptv::decode_image(std::span(bytes).first(bytes.size() / 2), &image));
-    EXPECT_FALSE(ptv::decode_image(png_bytes(1025, 1), &image));
-    EXPECT_FALSE(ptv::decode_image(std::vector<std::uint8_t>(2u * 1024u * 1024u + 1), &image));
+    EXPECT_EQ(ptv::decode_to_box(std::span(bytes).first(bytes.size() / 2), logo, &image),
+              FetchClass::decode_failed);
+    EXPECT_EQ(ptv::decode_to_box(png_bytes(1025, 1), logo, &image), FetchClass::too_large);
+    auto big = png_bytes(8, 8);
+    big.resize(2u * 1024u * 1024u + 1);
+    EXPECT_EQ(ptv::decode_to_box(big, logo, &image), FetchClass::too_large);
+    EXPECT_EQ(ptv::decode_to_box(std::vector<std::uint8_t>(64), logo, &image),
+              FetchClass::decode_failed);
     EXPECT_EQ(image.width, 256); // failed decoding does not replace a good image
 }
 
@@ -81,11 +89,13 @@ TEST(Images, JpegDecodesWithoutAllowingTruncatedPictures)
     }
     jpeg_finish_compress(&encoder);
     ptv::ImagePixels image;
-    EXPECT_TRUE(ptv::decode_image({memory, size}, &image));
+    const ptv::ArtBox logo = ptv::art_box(ptv::ArtRole::logo);
+    EXPECT_EQ(ptv::decode_to_box({memory, size}, logo, &image), ptv::FetchClass::ok);
     EXPECT_EQ(image.width, 8);
     EXPECT_EQ(image.height, 4);
     EXPECT_EQ(image.rgba[3], 255);
-    EXPECT_FALSE(ptv::decode_image({memory, size - 8}, &image));
+    EXPECT_EQ(ptv::decode_to_box({memory, size - 8}, logo, &image),
+              ptv::FetchClass::decode_failed);
     std::free(memory);
     jpeg_destroy_compress(&encoder);
 }

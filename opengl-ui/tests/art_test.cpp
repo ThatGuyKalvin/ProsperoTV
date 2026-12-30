@@ -7,6 +7,7 @@
 #include "host_platform.hpp"
 
 #include <gtest/gtest.h>
+#include <jpeglib.h>
 #include <png.h>
 
 #include <algorithm>
@@ -64,6 +65,44 @@ std::vector<std::uint8_t> png_picture(unsigned width, unsigned height)
               0);
     bytes.resize(size);
     png_image_free(&png);
+    return bytes;
+}
+
+// Noise at quality 95: about 0.75 bytes a pixel, like a photograph.
+std::vector<std::uint8_t> noisy_jpeg(unsigned width, unsigned height, bool progressive = false)
+{
+    jpeg_compress_struct encoder{};
+    jpeg_error_mgr error{};
+    encoder.err = jpeg_std_error(&error);
+    jpeg_create_compress(&encoder);
+    unsigned char *memory = nullptr;
+    unsigned long size = 0;
+    jpeg_mem_dest(&encoder, &memory, &size);
+    encoder.image_width = width;
+    encoder.image_height = height;
+    encoder.input_components = 3;
+    encoder.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&encoder);
+    jpeg_set_quality(&encoder, 95, TRUE);
+    if (progressive)
+        jpeg_simple_progression(&encoder);
+    jpeg_start_compress(&encoder, TRUE);
+    std::vector<unsigned char> row(std::size_t(width) * 3);
+    std::uint32_t seed = 1;
+    while (encoder.next_scanline < encoder.image_height)
+    {
+        for (std::size_t x = 0; x < row.size(); ++x)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            row[x] = static_cast<unsigned char>(96 + ((seed >> 24) & 63) + x % 64);
+        }
+        JSAMPROW rows[] = {row.data()};
+        jpeg_write_scanlines(&encoder, rows, 1);
+    }
+    jpeg_finish_compress(&encoder);
+    std::vector<std::uint8_t> bytes(memory, memory + size);
+    std::free(memory);
+    jpeg_destroy_compress(&encoder);
     return bytes;
 }
 
@@ -149,7 +188,7 @@ TEST(ArtUrl, EverySizeMapsByRole)
     const std::pair<ArtRole, const char *> roles[] = {
         {ArtRole::poster, "w342"},
         {ArtRole::still, "w300"},
-        {ArtRole::still_header, "w780"}, // "original" once 3l decodes it scaled
+        {ArtRole::still_header, "original"},
         {ArtRole::backdrop, "w780"},
     };
     for (const char *from : {"original", "w1280", "w2000", "w600_and_h900_bestv2", "h632", "w"})
@@ -158,10 +197,13 @@ TEST(ArtUrl, EverySizeMapsByRole)
             EXPECT_EQ(ptv::art_fetch_url(tmdb(from), role), tmdb(size)) << from << " " << size;
             EXPECT_EQ(ptv::tmdb_size(role), size);
         }
-    // A size already narrower than the role's is kept; a wider one comes down.
+    // A size already narrower than the role's is kept; a wider one comes down. The header
+    // still's "original" has no width: it is asked for whatever the size.
     for (const char *from : {"w92", "w154", "w185"})
         for (const auto &[role, size] : roles)
-            EXPECT_EQ(ptv::art_fetch_url(tmdb(from), role), tmdb(from)) << from << " " << size;
+            EXPECT_EQ(ptv::art_fetch_url(tmdb(from), role),
+                      tmdb(role == ArtRole::still_header ? "original" : from))
+                << from << " " << size;
     EXPECT_EQ(ptv::art_fetch_url(tmdb("w300"), ArtRole::poster), tmdb("w300"));
     EXPECT_EQ(ptv::art_fetch_url(tmdb("w342"), ArtRole::still), tmdb("w300"));
     EXPECT_EQ(ptv::art_fetch_url(tmdb("w500"), ArtRole::poster), tmdb("w342"));
@@ -568,6 +610,12 @@ void ask_times(ptv::ImageCache &cache, const std::vector<ptv::ArtWant> &wants, i
     int asked = 0;
     ask(cache, wants, [&] { return ++asked > times; });
 }
+long image_jobs()
+{
+    const auto passed = host::checkpoints_passed();
+    return std::count_if(passed.begin(), passed.end(), [](const host::Pass &pass)
+                         { return pass.job == "ptv-image" && pass.point == "start"; });
+}
 long requests_of(const std::string &url)
 {
     const auto urls = host::art_connections().urls;
@@ -580,15 +628,15 @@ TEST_F(ArtFetch, TheCacheDownloadsNoMoreThanTheDecoderTakes)
     constexpr std::size_t mib = 1024u * 1024u;
     const std::string big = std::string(kArt) + "/big.jpg";
     const std::string broken = std::string(kArt) + "/broken.jpg";
-    serve(big, jpeg_like(3 * mib));
-    serve(broken, jpeg_like(mib + mib / 2));
+    serve(big, jpeg_like(5 * mib));
+    serve(broken, jpeg_like(3 * mib));
     Uploads uploads = 0, released = 0;
     ptv::ImageCache cache;
     configure(cache, uploads, released);
     ask(cache, {big}, [&] { return cache.failures().find(big) != nullptr; });
     ASSERT_NE(cache.failures().find(big), nullptr);
     EXPECT_EQ(cache.failures().find(big)->cls, FetchClass::too_large);
-    EXPECT_LE(host::art_connections().delivered, 2 * mib);
+    EXPECT_LE(host::art_connections().delivered, ptv::kArtJpegCap + 64 * 1024);
     // Bytes the decoder refuses are a decode failure, never too_large.
     ask(cache, {broken}, [&] { return cache.failures().find(broken) != nullptr; });
     ASSERT_NE(cache.failures().find(broken), nullptr);
@@ -737,4 +785,160 @@ TEST_F(ArtFetch, AnUnsizedBodyThatDoesNotDecodeIsTransientOnce)
     ask(cache, {url}, [&] { return requests_of(url) == 3; }); // with fetch() above
     ask_times(cache, {url}, 5);
     EXPECT_EQ(cache.failures().find(url)->cls, FetchClass::decode_failed);
+}
+
+TEST_F(ArtFetch, AHeaderStillOfAboutOnePointFiveMbGetsAPicture)
+{
+    const auto asked = tmdb("w300", "still.jpg");
+    const auto bytes = noisy_jpeg(1920, 1080);
+    EXPECT_GT(bytes.size(), 1000u * 1000u);
+    EXPECT_LT(bytes.size(), 2500u * 1000u);
+    serve(tmdb("original", "still.jpg"), bytes);
+    int width = 0, height = 0;
+    ptv::ImageCache cache;
+    cache.configure(
+        [&](const ptv::ImagePixels &pixels)
+        {
+            width = pixels.width;
+            height = pixels.height;
+            return 1u;
+        },
+        [](std::uint32_t) {});
+    ask(cache, {{asked, ArtRole::still_header}}, [&] { return cache.find(asked).id != 0; });
+    EXPECT_NE(cache.find(asked).id, 0u);
+    EXPECT_EQ(width, 480);
+    EXPECT_EQ(height, 270);
+    EXPECT_EQ(requests_of(tmdb("original", "still.jpg")), 1);
+    EXPECT_EQ(requests_of(asked), 0);
+}
+
+TEST_F(ArtFetch, AHeaderStillTooLargeFallsBackToTheRowSizeOnce)
+{
+    constexpr std::size_t mib = 1024u * 1024u;
+    // Over the byte cap, and over the progressive cap: each falls back to w300.
+    const std::vector<std::pair<std::string, std::vector<std::uint8_t>>> originals{
+        {"bytes.jpg", jpeg_like(5 * mib)},
+        {"header.jpg", [] {
+             // A progressive frame header claiming 3000 x 2000.
+             auto bytes = noisy_jpeg(16, 16, true);
+             const std::uint8_t marker[] = {0xff, 0xc2};
+             const auto sof =
+                 std::search(bytes.begin(), bytes.end(), std::begin(marker), std::end(marker));
+             const std::uint8_t size[] = {0x07, 0xd0, 0x0b, 0xb8};
+             std::copy(std::begin(size), std::end(size), sof + 5);
+             return bytes;
+         }()},
+    };
+    for (const auto &[file, original] : originals)
+    {
+        const auto asked = tmdb("w780", file);
+        serve(tmdb("original", file), original);
+        serve(tmdb("w300", file), png_picture(30, 17));
+        Uploads uploads = 0, released = 0;
+        ptv::ImageCache cache;
+        configure(cache, uploads, released);
+        const std::vector<ptv::ArtWant> wants{{asked, ArtRole::still_header}};
+        const auto jobs_before = image_jobs();
+        ask(cache, wants, [&] { return cache.find(asked).id != 0; });
+        EXPECT_NE(cache.find(asked).id, 0u) << file;
+        EXPECT_EQ(image_jobs() - jobs_before, 1) << file; // the fallback is in the same job
+        ASSERT_NE(cache.failures().find(tmdb("original", file)), nullptr) << file;
+        EXPECT_EQ(requests_of(tmdb("original", file)), 1) << file;
+        EXPECT_EQ(requests_of(tmdb("w300", file)), 1) << file;
+        // Asked again, it goes straight to w300.
+        cache.clear();
+        ask(cache, wants, [&] { return cache.find(asked).id != 0; });
+        EXPECT_NE(cache.find(asked).id, 0u) << file;
+        EXPECT_EQ(requests_of(tmdb("original", file)), 1) << file;
+        EXPECT_EQ(requests_of(tmdb("w300", file)), 2) << file;
+    }
+    // A poster has no smaller size to fall back to.
+    const auto poster = tmdb("original", "poster.jpg");
+    serve(tmdb("w342", "poster.jpg"), jpeg_like(5 * mib));
+    serve(tmdb("w300", "poster.jpg"), png_picture(30, 45));
+    Uploads uploads = 0, released = 0;
+    ptv::ImageCache cache;
+    configure(cache, uploads, released);
+    ask(cache, {{poster, ArtRole::poster}},
+        [&] { return cache.failures().find(tmdb("w342", "poster.jpg")) != nullptr; });
+    ask_times(cache, {{poster, ArtRole::poster}}, 20);
+    EXPECT_EQ(cache.failures().find(tmdb("w342", "poster.jpg"))->cls, FetchClass::too_large);
+    EXPECT_EQ(requests_of(tmdb("w300", "poster.jpg")), 0);
+    EXPECT_EQ(uploads, 0u);
+}
+
+TEST_F(ArtFetch, AHeaderStillThatDoesNotDecodeFallsBackToTheRowSize)
+{
+    const auto asked = tmdb("w780", "broken.jpg");
+    serve(tmdb("original", "broken.jpg"), jpeg_like(100 * 1024)); // sized, and not a picture
+    serve(tmdb("w300", "broken.jpg"), png_picture(30, 17));
+    Uploads uploads = 0, released = 0;
+    ptv::ImageCache cache;
+    configure(cache, uploads, released);
+    ask(cache, {{asked, ArtRole::still_header}}, [&] { return cache.find(asked).id != 0; });
+    EXPECT_NE(cache.find(asked).id, 0u);
+    ASSERT_NE(cache.failures().find(tmdb("original", "broken.jpg")), nullptr);
+    EXPECT_EQ(cache.failures().find(tmdb("original", "broken.jpg"))->cls,
+              FetchClass::decode_failed);
+    EXPECT_EQ(requests_of(tmdb("w300", "broken.jpg")), 1);
+}
+
+TEST_F(ArtFetch, AHeaderStillWhoseRowSizeFailsTooWaitsForBoth)
+{
+    constexpr std::size_t mib = 1024u * 1024u;
+    const auto asked = tmdb("w780", "both.jpg");
+    serve(tmdb("original", "both.jpg"), jpeg_like(5 * mib));
+    serve(tmdb("w300", "both.jpg"), jpeg_like(1000));
+    Uploads uploads = 0, released = 0;
+    ptv::ImageCache cache;
+    configure(cache, uploads, released);
+    const std::vector<ptv::ArtWant> wants{{asked, ArtRole::still_header}};
+    ask(cache, wants,
+        [&] { return cache.failures().find(tmdb("w300", "both.jpg")) != nullptr; });
+    ASSERT_NE(cache.failures().find(tmdb("original", "both.jpg")), nullptr);
+    EXPECT_EQ(cache.failures().find(tmdb("original", "both.jpg"))->cls, FetchClass::too_large);
+    ASSERT_NE(cache.failures().find(tmdb("w300", "both.jpg")), nullptr);
+    EXPECT_EQ(cache.failures().find(tmdb("w300", "both.jpg"))->cls, FetchClass::decode_failed);
+    // Neither is asked for again within its wait, and nothing shows.
+    ask_times(cache, wants, 30);
+    EXPECT_EQ(requests_of(tmdb("original", "both.jpg")), 1);
+    EXPECT_EQ(requests_of(tmdb("w300", "both.jpg")), 1);
+    EXPECT_EQ(requests_of(asked), 0);
+    EXPECT_EQ(uploads, 0u);
+}
+
+TEST_F(ArtFetch, AHeaderStillWaitingOutAPassingFailureShowsTheRowSize)
+{
+    // An error page for the original: transient, a minute. w300 shows meanwhile.
+    const auto asked = tmdb("w780", "busy.jpg");
+    serve(tmdb("original", "busy.jpg"), bytes_of("<html>busy</html>"));
+    serve(tmdb("w300", "busy.jpg"), png_picture(30, 17));
+    Uploads uploads = 0, released = 0;
+    ptv::ImageCache cache;
+    configure(cache, uploads, released);
+    ask(cache, {{asked, ArtRole::still_header}}, [&] { return cache.find(asked).id != 0; });
+    EXPECT_NE(cache.find(asked).id, 0u);
+    EXPECT_EQ(cache.failures().find(tmdb("original", "busy.jpg"))->cls, FetchClass::transient);
+    EXPECT_EQ(requests_of(tmdb("original", "busy.jpg")), 1);
+    EXPECT_EQ(requests_of(tmdb("w300", "busy.jpg")), 1);
+}
+
+TEST_F(ArtFetch, AMissingHeaderOriginalGoesBackToTheAskedAddress)
+{
+    const auto asked = tmdb("w780", "gone.jpg");
+    serve(asked, png_picture(78, 44)); // the original is not served: 404
+    serve(tmdb("w300", "gone.jpg"), png_picture(30, 17));
+    Uploads uploads = 0, released = 0;
+    ptv::ImageCache cache;
+    configure(cache, uploads, released);
+    const std::vector<ptv::ArtWant> wants{{asked, ArtRole::still_header}};
+    ask(cache, wants, [&] { return cache.find(asked).id != 0; });
+    EXPECT_NE(cache.find(asked).id, 0u);
+    EXPECT_EQ(cache.failures().find(tmdb("original", "gone.jpg"))->cls, FetchClass::not_found);
+    cache.clear();
+    ask(cache, wants, [&] { return cache.find(asked).id != 0; });
+    EXPECT_NE(cache.find(asked).id, 0u);
+    EXPECT_EQ(requests_of(tmdb("original", "gone.jpg")), 1);
+    EXPECT_EQ(requests_of(asked), 2);
+    EXPECT_EQ(requests_of(tmdb("w300", "gone.jpg")), 0);
 }
