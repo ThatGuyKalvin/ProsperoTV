@@ -157,7 +157,7 @@ struct ViewState
     bool vod_series_adult = false;
 };
 
-class Model
+class Model final : private jobs::Policy
 {
   public:
     static constexpr unsigned kFacetMax = CatalogIndex::kFacetMax;
@@ -170,6 +170,10 @@ class Model
     ~Model();
     Model(const Model &) = delete;
     Model &operator=(const Model &) = delete;
+    // Lets every job go and waits until each thread has ended, so each job's NetworkShutdown runs
+    // before the static destructors. The scheduler stays closed for good: call it only just before
+    // sys::quit(), never to end a menu session (close() does that).
+    void shutdown();
 
     // ---- one menu session ----
     // open() reads the sources, the lists and the saved catalog, and starts a
@@ -286,14 +290,17 @@ class Model
     // After playback: credits `hop_url` when the player moved, else the candidate (1-based).
     void report_playback_host(const PlayRequest &request, unsigned selected,
                               std::string_view hop_url = {});
-    bool probe_busy() const
+    // An address check runs, and was not let go.
+    bool probe_busy() const;
+    // The background jobs' counts, for tests and the diagnostics.
+    jobs::Scheduler::Stats job_stats() const
     {
-        return probe_ != nullptr;
+        return jobs_.stats();
     }
     // An address check let go has not left the network yet: whoever connects next waits.
     bool releasing() const
     {
-        return probe_retired_ != nullptr;
+        return jobs_.view().stopping(jobs::JobClass::address_check) > 0;
     }
     // Turns at the saved lists' files, shared by every worker.
     CacheGate &cache_gate()
@@ -847,7 +854,14 @@ class Model
     void stop_probe();
     struct ProbeJob;
     bool reap_probe();
-    void finish_probe(std::unique_ptr<ProbeJob> job);
+    void finish_probe(ProbeJob &job);
+    bool prepare_probe(ProbeJob &job);
+    // Something wants the network or the stream more than an address check.
+    bool probe_wanted() const;
+    // jobs::Policy (model_jobs.cpp).
+    jobs::Admit admit(const jobs::Job &job, const jobs::View &view) override;
+    bool cancel_running(const jobs::Job &job, const jobs::View &view) override;
+    std::uint32_t order(const jobs::Job &job) const override;
     void mark_visibility();
     bool refresh_needed() const;
     std::uint64_t guide_source_id() const;
@@ -916,7 +930,9 @@ class Model
     // Before the libraries and jobs: the workers use these until they are joined.
     HostRoutes routes_;
     CacheGate cache_gate_;
-    Disposer disposer_;
+    // Before the libraries: it outlives them, and its jobs end before what they use goes.
+    jobs::Scheduler jobs_{this};
+    Disposer disposer_{jobs_};
     VodLibrary vod_;
     VodLibrary home_series_;
     ResumeItem home_playback_;
@@ -954,31 +970,31 @@ class Model
     bool discovery_allowed(const DiscoveryMatch &match,
                            const DiscoverySource *policy = nullptr) const;
     // One search of the other sources' files, with copies of all it needs.
-    struct DiscoveryJob
+    struct DiscoveryJob final : jobs::Job
     {
+        DiscoveryJob() : Job(jobs::JobClass::discovery)
+        {
+        }
         std::vector<DiscoverySource> sources;
         std::string query, country, category, language;
         unsigned quality = 0;
         CacheGate *gate = nullptr;
-        std::atomic<bool> done{false}, stop{false};
-        // The answer, read once done.
+        // The answer, read once ended.
         std::vector<DiscoveryMatch> matches;
         unsigned missing = 0;
         bool truncated = false;
-        void *thread = nullptr;
-        void run();
-        static void *work(void *self)
+        void run() override;
+        void release_results() override
         {
-            static_cast<DiscoveryJob *>(self)->run();
-            return nullptr;
+            matches = {};
         }
     };
     bool discovering() const
     {
-        return discovery_job_ && !discovery_job_->stop.load();
+        return discovery_job_ != nullptr;
     }
-    // At work, or stopped and on its way out; the next one waits for it.
-    std::unique_ptr<DiscoveryJob> discovery_job_;
+    // Queued or at work; one let go is the scheduler's, and the next one waits for it.
+    std::shared_ptr<DiscoveryJob> discovery_job_;
     std::vector<DiscoveryMatch> discovery_matches_;
     std::string discovery_query_, discovery_requested_;
     std::uint64_t discovery_due_ = 0;
@@ -1129,25 +1145,29 @@ class Model
     std::map<std::int64_t, std::string> server_hints_;
     std::uint64_t next_health_flush_us_ = 0;
     // One address check; it owns all it touches.
-    struct ProbeJob
+    struct ProbeJob final : jobs::Job
     {
+        explicit ProbeJob(Model *model) : Job(jobs::JobClass::address_check), model(model)
+        {
+        }
+        Model *model;       // admitted() alone
+        bool taken = false; // the probe is HostRoutes', and is handed back
         HostRoutes::Probe probe;
         std::string url;
         std::vector<std::pair<std::string, std::string>> others; // sign-in URL, address
         SavedSource http;
-        std::atomic<bool> done{false}, stop{false};
-        // The answer, read once done.
+        // The answer, read once ended.
         HostRoutes::ProbeResult result = HostRoutes::ProbeResult::cancelled;
         std::string error;
-        void *thread = nullptr;
-        void run();
-        static void *work(void *self)
+        bool admitted() override
         {
-            static_cast<ProbeJob *>(self)->run();
-            return nullptr;
+            return model->prepare_probe(*this);
         }
+        void run() override;
     };
-    std::unique_ptr<ProbeJob> probe_, probe_retired_;
+    // Queued or running; those let go are reported once they end.
+    std::shared_ptr<ProbeJob> probe_;
+    std::vector<std::shared_ptr<ProbeJob>> probe_retired_;
 
     // ---- playback ----
     bool play_requested_ = false;

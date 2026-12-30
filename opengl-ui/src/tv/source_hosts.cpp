@@ -393,6 +393,23 @@ std::optional<HostRoutes::Probe> HostRoutes::next_probe(std::uint64_t now)
     return std::nullopt;
 }
 
+bool HostRoutes::has_due_probe(std::uint64_t now) const
+{
+    const std::lock_guard lock(mutex_);
+    for (const auto &[id, row] : rows_)
+        if (row.progress.running)
+            return false;
+    for (const auto &[id, row] : rows_)
+    {
+        if (!row.checks.empty())
+            return true;
+        for (std::size_t i = 0; i < row.active && i < row.entries.size(); ++i)
+            if (live(row.entries[i]) && row.entries[i].probe_after <= now)
+                return true;
+    }
+    return false;
+}
+
 void HostRoutes::probe_finished(const Probe &probe, ProbeResult result, std::uint64_t now,
                                 std::string error)
 {
