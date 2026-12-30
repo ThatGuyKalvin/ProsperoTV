@@ -381,6 +381,63 @@ class StageClock
 
 } // namespace
 
+bool SwapInStaged(const std::string &path)
+{
+    const std::string staging = path + ".new", backup = path + ".bak";
+    // A crash may fall between any two steps: a journal always lies beside its own file, or
+    // beside no file while its own is the backup (see LoadCatalog). Renames only ever go to a
+    // free name. No directory sync: RestoreSwapped mends the orders the filesystem keeps. A power
+    // cut that persists the rename of .new before the journal's can leave an old journal beside
+    // the new file: the guide is then not read (Guide::load) and is downloaded again.
+    const std::string backup_journal = JournalOf(backup);
+    const bool had_primary = Exists(path);
+    if (had_primary)
+    {
+        std::remove(backup.c_str());
+        std::remove(backup_journal.c_str());
+    }
+    const bool cleared = !had_primary || std::rename(path.c_str(), backup.c_str()) == 0;
+    if (!cleared || !SettleJournal(path, backup) || std::rename(staging.c_str(), path.c_str()) != 0)
+    {
+        if (had_primary && cleared)
+        {
+            if (Exists(backup_journal))
+                std::rename(backup_journal.c_str(), JournalOf(path).c_str());
+            std::rename(backup.c_str(), path.c_str());
+        }
+        std::remove(staging.c_str());
+        return false;
+    }
+    return true;
+}
+
+void RemoveBackup(const std::string &path)
+{
+    const std::string backup = path + ".bak";
+    std::remove(backup.c_str());
+    std::remove(JournalOf(backup).c_str());
+}
+
+void RestoreSwapped(const std::string &path)
+{
+    const std::string backup = path + ".bak";
+    if (Exists(path))
+    {
+        RemoveBackup(path); // a kill came after the swap, before the backup went
+        return;
+    }
+    if (!Exists(backup))
+        return;
+    if (Exists(JournalOf(backup)) && !Exists(JournalOf(path)))
+        (void)std::rename(JournalOf(backup).c_str(), JournalOf(path).c_str());
+    (void)std::rename(backup.c_str(), path.c_str());
+}
+
+bool HasJournal(const std::string &path)
+{
+    return Exists(JournalOf(path));
+}
+
 StoreStatus SaveCatalog(const std::string &path, const Catalog &catalog, const StoreLimits &limits,
                         StoreReport *report, const StoreExtra &extra)
 {
@@ -392,7 +449,6 @@ StoreStatus SaveCatalog(const std::string &path, const Catalog &catalog, const S
     }
 
     const std::string staging = path + ".new";
-    const std::string backup = path + ".bak";
     std::remove(staging.c_str());
     sqlite3 *database = nullptr;
     int result = sqlite3_open_v2(staging.c_str(), &database,
@@ -457,30 +513,12 @@ StoreStatus SaveCatalog(const std::string &path, const Catalog &catalog, const S
         return StoreStatus::cancelled;
     }
     clock.Lap(); // the wait for its turn is no part of the swap
-    // A crash may fall between any two steps: a journal always lies beside its own file, or
-    // beside no file while its own is the backup (see LoadCatalog).
-    const std::string backup_journal = JournalOf(backup);
-    const bool had_primary = Exists(path);
-    if (had_primary)
+    if (!SwapInStaged(path))
     {
-        std::remove(backup.c_str());
-        std::remove(backup_journal.c_str());
-    }
-    const bool cleared = !had_primary || std::rename(path.c_str(), backup.c_str()) == 0;
-    if (!cleared || !SettleJournal(path, backup) || std::rename(staging.c_str(), path.c_str()) != 0)
-    {
-        if (had_primary && cleared)
-        {
-            if (Exists(backup_journal))
-                std::rename(backup_journal.c_str(), JournalOf(path).c_str());
-            std::rename(backup.c_str(), path.c_str());
-        }
-        std::remove(staging.c_str());
         SetReport(report, StoreStatus::io_error, 0, 0);
         return StoreStatus::io_error;
     }
-    std::remove(backup.c_str());
-    std::remove(backup_journal.c_str());
+    RemoveBackup(path);
     times.swap_ms = clock.Lap();
     if (report)
         *report = times;
@@ -766,6 +804,8 @@ StoreStatus LoadCatalog(const std::string &path, Catalog *catalog, const StoreLi
                         StoreReport *report)
 {
     const StoreStatus primary = LoadCatalogFile(path, catalog, limits, report);
+    if (primary == StoreStatus::ok && limits.remove_backup)
+        RemoveBackup(path); // left by a kill just after a swap
     if (primary == StoreStatus::ok || path.empty() || !catalog)
         return primary;
     // However far it came, the backup takes no saved list's place.

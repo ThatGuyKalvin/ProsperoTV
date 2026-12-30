@@ -46,7 +46,7 @@ namespace ptv
 struct RemoteBrowseView
 {
     const iptv::Catalog *catalog = nullptr;
-    const Guide *guide = nullptr;
+    const Guide *guide = nullptr; // valid for the frame it was made in only
     std::vector<unsigned> order;
     std::vector<std::uint8_t> marks;
     // Borrowed only for a synchronous menu request; playback owns its copies.
@@ -659,13 +659,20 @@ class Model final : private jobs::Policy
     {
         return recorder_.active();
     }
+    // The guide in use: while a save-only job writes it, it is shared with that job.
     const Guide &guide() const
     {
-        return guide_;
+        return guide_saving_ ? *guide_saving_ : guide_;
     }
+    // A download; a save-only job is not one: guide() has every programme meanwhile.
     bool guide_refreshing() const
     {
-        return guide_job_ != nullptr && !guide_job_->let_go();
+        return guide_job_ != nullptr && !guide_job_->let_go() && !guide_job_->unsaved;
+    }
+    // A save-only job has the guide in use, for tests.
+    bool guide_saving() const
+    {
+        return guide_saving_ != nullptr;
     }
     // worded in status_text.cpp; moves to the presenter in L3
     std::string guide_status() const;
@@ -904,6 +911,11 @@ class Model final : private jobs::Policy
     // free worker, which also has the last of the job when it can.
     void put_away(std::shared_ptr<jobs::Job> job);
     void apply_guide(GuideJob &job);
+    void save_guide_again();
+    // A save-only job's guide comes back to guide_; false when it was not that job.
+    bool take_back_guide(GuideJob &job);
+    void end_guide(GuideJob &job, bool let_go);
+    void drop_unsaved_guide();
     ModelStatus guide_ready_status(bool saved) const;
     void load_guide();
     // Nobody but `except` has, or is still letting go of, the app's one network turn.
@@ -1035,6 +1047,7 @@ class Model final : private jobs::Policy
         unsigned missing = 0;
         bool truncated = false;
         void run() override;
+        void save(const Guide &written);
         void release_results() override
         {
             matches = {};
@@ -1104,15 +1117,20 @@ class Model final : private jobs::Policy
         CacheGate *gate = nullptr;
         // The answer, read once ended.
         Guide guide;
-        bool ok = false, saved = false;
+        bool ok = false, saved = false, save_failed = false;
+        // Save-only: the model's guide, written again after a save cut short. Never changed.
+        std::shared_ptr<const Guide> unsaved;
+        bool keep = false; // downloaded whole and not saved: taken in even once let go
         bool admitted() override
         {
             return model->prepare_guide(*this);
         }
         void run() override;
+        void save(const Guide &written);
         void release_results() override
         {
-            guide = {};
+            if (!keep)
+                guide = {};
             channels = {};
         }
     };
@@ -1125,6 +1143,10 @@ class Model final : private jobs::Policy
     // The file was in use when it was wanted; a guide let go after its save is read from it.
     bool guide_load_due_ = false, guide_status_due_ = false;
     std::uint64_t next_guide_check_ = 0, guide_minute_ = 0;
+    // The guide in use is newer than its file: saved again, without a download, when idle.
+    bool guide_unsaved_ = false;
+    unsigned guide_save_tries_ = 0;
+    std::shared_ptr<Guide> guide_saving_; // guide_'s contents while a save-only job runs
 
     // ---- catalog and lists ----
     iptv::Catalog catalog_;
@@ -1205,6 +1227,7 @@ class Model final : private jobs::Policy
             return true;
         }
         void run() override;
+        void save(const Guide &written);
         void release_results() override
         {
             catalog = {};

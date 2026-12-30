@@ -578,6 +578,55 @@ class UiRetired : public UiStall
     {
         return dir + "/prosperotv-xtream-catalog.sqlite3.guide.sqlite3";
     }
+    // 5000 programmes: past the save's first few thousand rows.
+    void big_guide_reply()
+    {
+        guide_time();
+        std::string url, xml = "<tv><channel id=\"one\"><display-name>Channel one</display-name>"
+                               "</channel>";
+        ASSERT_TRUE(iptv::BuildXtreamGuideUrl(account, &url));
+        const auto first = ptv::xmltv_time("20261007000000 +0000");
+        for (std::int64_t i = 0; i < 5000; ++i)
+        {
+            char start[32]{}, stop[32]{};
+            for (const auto &[text, time] : {std::pair{start, first + i * 60},
+                                             std::pair{stop, first + i * 60 + 60}})
+            {
+                const auto seconds = static_cast<std::time_t>(time);
+                std::tm parts{};
+                gmtime_r(&seconds, &parts);
+                std::strftime(text, sizeof(start), "%Y%m%d%H%M%S +0000", &parts);
+            }
+            xml += std::string("<programme channel=\"one\" start=\"") + start + "\" stop=\"" +
+                   stop + "\"><title>Film</title></programme>";
+        }
+        reply(url, xml + "</tv>");
+    }
+    // Downloaded and saved: one programme.
+    static bool saved_guide(ptv::Model &model)
+    {
+        return poll_until(model, [&] { return idle(model) && model.guide().count() == 1u; });
+    }
+    static long passes(const char *point)
+    {
+        const auto all = host::checkpoints_passed();
+        return std::count_if(all.begin(), all.end(), [&](const auto &pass)
+                             { return pass.job == "iptv-guide" && pass.point == point; });
+    }
+    static bool passed(const char *point)
+    {
+        return passes(point) != 0;
+    }
+    // The guide's download, cut short at `point` by the menu closing for the player.
+    void cut_short(ptv::Model &model, const char *point)
+    {
+        const auto held = host::hold({"iptv-guide", point});
+        model.refresh_guide();
+        ASSERT_TRUE(poll_until(model, [&] { return host::held(held); })) << point;
+        model.close();
+        host::release(held);
+        ASSERT_TRUE(settled(model)) << point;
+    }
     static void polls(ptv::Model &model, int frames = 20)
     {
         for (int i = 0; i < frames; ++i)
@@ -2253,6 +2302,281 @@ TEST_F(UiRetired, ALetGoGuideThatSavedIsReadFromItsFile)
     EXPECT_EQ(threads_named("iptv-guide"), 1);
     EXPECT_EQ(model.guide().count(), 1u);
     model.end_search();
+    model.close();
+}
+
+// The reported hang: closing for the player ended the save, whose rollback of the saved guide
+// then took minutes. The new guide is written beside it: ending deletes that file alone.
+TEST_F(UiRetired, AGuideSaveEndedAtAnyStageLeavesTheSavedGuideUntouched)
+{
+    small_lists();
+    for (const char *point : {"save.begin", "batch", "save.swap"})
+    {
+        guide_reply();
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(saved_guide(model)) << point;
+        const auto source = model.guide().source_id;
+        const auto written = std::filesystem::last_write_time(guide_file());
+        big_guide_reply();
+        const auto held = host::hold({"iptv-guide", point});
+        model.refresh_guide();
+        ASSERT_TRUE(poll_until(model, [&] { return host::held(held); })) << point;
+        model.close(); // as the player starts
+        host::release(held);
+        ASSERT_TRUE(settled(model)) << point;
+        ASSERT_TRUE(poll_until(model, [&] { return model.job_stats().alive == 0; })) << point;
+        EXPECT_EQ(std::filesystem::last_write_time(guide_file()), written) << point;
+        EXPECT_FALSE(std::filesystem::exists(guide_file() + ".new")) << point;
+        EXPECT_FALSE(std::filesystem::exists(guide_file() + "-journal")) << point;
+        ptv::Guide saved;
+        ASSERT_TRUE(saved.load(guide_file(), source)) << point;
+        EXPECT_EQ(saved.count(), 1u) << point;
+        std::filesystem::remove(guide_file());
+    }
+}
+
+// As on a full drive: the new guide cannot be written. The saved file stays; the download is
+// shown, and is not fetched again every hour.
+TEST_F(UiRetired, AGuideThatCannotBeSavedIsShownAndNotFetchedAgainHourly)
+{
+    small_lists();
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source{3,
+                                2,
+                                "Test account",
+                                account.server_url,
+                                account.username,
+                                account.password,
+                                {},
+                                ptv::RefreshSchedule::daily};
+        ASSERT_TRUE(library.save_source(&source));
+    }
+    guide_reply();
+    const auto now = static_cast<std::uint64_t>(ptv::xmltv_time("20261008163000 +0000"));
+    host::set_unix_time(now - 2 * 86400); // the saved guide is two days old
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(saved_guide(model));
+    const auto source = model.guide().source_id;
+    std::filesystem::create_directories(guide_file() + ".new/in-the-way");
+    big_guide_reply(); // the clock: now
+    std::string url;
+    ASSERT_TRUE(iptv::BuildXtreamGuideUrl(account, &url));
+    const auto fetched = [&]
+    {
+        const auto all = host::requests();
+        return std::count_if(all.begin(), all.end(), [&](const auto &r) { return r.url == url; });
+    };
+    const auto before = fetched();
+    model.refresh_guide();
+    ASSERT_TRUE(model.guide_refreshing());
+    ASSERT_TRUE(poll_until(model, [&] { return !model.guide_refreshing(); }));
+    EXPECT_EQ(model.guide().count(), 5000u);
+    EXPECT_EQ(model.guide_status(), "Guide loaded, but could not be saved.");
+    ptv::Guide saved;
+    ASSERT_TRUE(saved.load(guide_file(), source));
+    EXPECT_EQ(saved.count(), 1u);
+    EXPECT_EQ(fetched(), before + 1);
+    const auto saves = passes("save.begin");
+    for (const std::uint64_t hours : {2u, 3u, 5u})
+    {
+        host::set_unix_time(now + hours * 3600);
+        polls(model);
+        EXPECT_FALSE(model.guide_refreshing()) << hours;
+    }
+    EXPECT_EQ(fetched(), before + 1);
+    EXPECT_EQ(passes("save.begin"), saves); // nor written again
+    model.close();
+}
+
+// Playback cut the save short: the downloaded guide stays in use and is saved again, with no
+// download, once the menu is back; its time stays the download's.
+TEST_F(UiRetired, AGuideSaveCutShortIsWrittenAgainWithoutADownload)
+{
+    small_lists();
+    guide_reply();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(saved_guide(model));
+    const auto source = model.guide().source_id;
+    model.report_watch(model.channel(0).id);
+    big_guide_reply();
+    const auto downloaded = static_cast<std::uint64_t>(ptv::xmltv_time("20261008163000 +0000"));
+    std::string url;
+    ASSERT_TRUE(iptv::BuildXtreamGuideUrl(account, &url));
+    const auto fetched = [&]
+    {
+        const auto all = host::requests();
+        return std::count_if(all.begin(), all.end(), [&](const auto &r) { return r.url == url; });
+    };
+    ASSERT_NO_FATAL_FAILURE(cut_short(model, "batch"));
+    const auto asked = fetched();
+    EXPECT_EQ(model.guide().count(), 5000u); // in memory
+    ptv::Guide saved;
+    ASSERT_TRUE(saved.load(guide_file(), source));
+    EXPECT_EQ(saved.count(), 1u); // not on disk
+    host::set_unix_time(downloaded + 600);
+    const auto retry = host::hold({"iptv-guide", "batch"});
+    ASSERT_TRUE(model.open()); // the player has stopped
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(retry); }));
+    // Meanwhile the guide in use has every programme, and nothing waits for it.
+    EXPECT_TRUE(model.guide_saving());
+    EXPECT_FALSE(model.guide_refreshing());
+    EXPECT_EQ(model.guide().count(), 5000u);
+    EXPECT_FALSE(model.search_results("Film").empty());
+    EXPECT_NE(model.search_empty(), ptv::ModelStatus::search_wait_guide);
+    ASSERT_FALSE(model.home_items()[2].empty());
+    EXPECT_EQ(model.home_items()[2][0].detail, "Film");
+    host::release(retry);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.guide_saving() && idle(model); }));
+    ASSERT_TRUE(saved.load(guide_file(), source));
+    EXPECT_EQ(saved.count(), 5000u);
+    EXPECT_EQ(saved.saved_unix, downloaded);
+    EXPECT_EQ(fetched(), asked);
+    EXPECT_EQ(model.guide().count(), 5000u);
+    EXPECT_EQ(model.guide_status(), "Guide up to date");
+    EXPECT_FALSE(std::filesystem::exists(guide_file() + ".new"));
+    model.close();
+}
+
+// Cut short each time: written again twice, then left for the next download.
+TEST_F(UiRetired, AGuideSaveCutShortIsWrittenAgainTwiceAtMost)
+{
+    small_lists();
+    guide_reply();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(saved_guide(model));
+    big_guide_reply();
+    ASSERT_NO_FATAL_FAILURE(cut_short(model, "batch"));
+    for (int retry = 0; retry < 2; ++retry)
+    {
+        const auto held = host::hold({"iptv-guide", "batch"});
+        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(poll_until(model, [&] { return host::held(held); })) << retry;
+        model.close();
+        host::release(held);
+        ASSERT_TRUE(settled(model)) << retry;
+    }
+    const auto saves = passes("save.begin");
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    polls(model);
+    EXPECT_EQ(passes("save.begin"), saves);
+    EXPECT_FALSE(model.guide_saving());
+    EXPECT_EQ(model.guide().count(), 5000u);
+    model.close();
+}
+
+// The guide cut short is written again only once no list or search is wanted or read.
+TEST_F(UiRetired, AGuideIsWrittenAgainOnlyOnceListsAndSearchAreIdle)
+{
+    small_lists();
+    guide_reply();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(saved_guide(model));
+    big_guide_reply();
+    for (const bool search : {false, true})
+    {
+        if (search)
+        {
+            ASSERT_TRUE(model.open());
+            ASSERT_TRUE(poll_until(model, [&] { return idle(model) && !model.guide_saving(); }));
+        }
+        ASSERT_NO_FATAL_FAILURE(cut_short(model, "batch")) << search;
+        const auto saves = passes("save.begin"), swaps = passes("save.swap");
+        const auto list = host::hold({"ptv-vod", "network.transfer"});
+        ASSERT_TRUE(model.open());
+        if (search)
+            model.begin_search();
+        else
+            model.vod().select(ptv::VodKind::movies);
+        // Wanted, then read: the save waits throughout.
+        for (int frame = 0; frame < 40 && !host::held(list); ++frame)
+        {
+            model.poll();
+            EXPECT_FALSE(model.guide_saving()) << search << " " << frame;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        ASSERT_TRUE(host::held(list)) << search;
+        polls(model);
+        EXPECT_FALSE(model.guide_saving()) << search;
+        EXPECT_EQ(passes("save.begin"), saves) << search;
+        host::release(list);
+        if (search)
+            model.end_search();
+        ASSERT_TRUE(poll_until(model, [&]
+                               { return passes("save.swap") > swaps && !model.guide_saving(); }))
+            << search;
+        model.close();
+        ASSERT_TRUE(settled(model)) << search;
+    }
+}
+
+// A save-only job let go and reaped while a download waits leaves the guide's status alone.
+TEST_F(UiRetired, AGuideWrittenAgainAndLetGoKeepsADownloadsStatus)
+{
+    small_lists();
+    guide_reply();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(saved_guide(model));
+    big_guide_reply();
+    ASSERT_NO_FATAL_FAILURE(cut_short(model, "batch"));
+    const auto retry = host::hold({"iptv-guide", "batch"});
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(retry); }));
+    // An address check, let go: it keeps the network.
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const auto probe = host::hold({"iptv-probe", "network.transfer"});
+    ASSERT_TRUE(model.check_source_hosts(3));
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(probe); }));
+    model.block_source_check(true);
+    polls(model);
+    ASSERT_TRUE(model.releasing());
+    model.block_source_check(false);
+    const auto swaps = passes("save.swap");
+    ASSERT_TRUE(model.set_guide_url(3, "")); // as it was: lets the save go, asks for a download
+    polls(model);
+    ASSERT_TRUE(model.guide_refreshing());
+    const auto status = model.guide_status();
+    ASSERT_NE(status, "Guide up to date");
+    host::release(retry);
+    ASSERT_TRUE(poll_until(model, [&] { return passes("save.swap") > swaps; }));
+    polls(model);
+    EXPECT_TRUE(model.guide_refreshing());
+    EXPECT_EQ(model.guide_status(), status);
+    host::release(probe);
+    ASSERT_TRUE(poll_until(model, [&] { return !model.guide_refreshing(); }));
+    EXPECT_EQ(model.guide_status(), "Guide up to date");
+    model.close();
+}
+
+// Cut short before its save began (the network just left): the download is kept all the same.
+TEST_F(UiRetired, AGuideCutShortBeforeItsSaveIsKept)
+{
+    small_lists();
+    guide_reply();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(saved_guide(model));
+    const auto source = model.guide().source_id;
+    big_guide_reply();
+    const auto saves = passes("save.begin");
+    ASSERT_NO_FATAL_FAILURE(cut_short(model, "network.end"));
+    EXPECT_EQ(passes("save.begin"), saves);
+    EXPECT_EQ(model.guide().count(), 5000u);
+    const auto swaps = passes("save.swap");
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model,
+                           [&] { return passes("save.swap") > swaps && !model.guide_saving(); }));
+    ptv::Guide saved;
+    ASSERT_TRUE(saved.load(guide_file(), source));
+    EXPECT_EQ(saved.count(), 5000u);
     model.close();
 }
 

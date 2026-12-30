@@ -158,7 +158,7 @@ RemoteBrowseView Model::remote_browse_view(bool snapshot) const
     if (view.parental_prompt || !has_catalog() || refreshing() || home_waiting_)
         return view;
     view.catalog = &catalog_;
-    view.guide = &guide_;
+    view.guide = &guide();
     view.source = std::to_string(selected_source_id_) + ":" + std::to_string(catalog_.source_id);
     if (snapshot)
     {

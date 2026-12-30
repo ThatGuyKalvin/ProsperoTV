@@ -858,6 +858,7 @@ void Model::load_cache()
     const diag::Section timed("frame: saved channel list read");
     const jobs::KnownStall known("load_cache");
     stop_guide();
+    drop_unsaved_guide();
     guide_ = {};
     guide_status_ = ModelStatus::none; // until this source's saved guide is read
     guide_load_due_ = false;
@@ -1068,7 +1069,7 @@ void Model::rebuild_visible()
             const iptv::ChannelView channel = this->channel(index);
             if (!matches_channel_filters(channel, country_, category_, language_) ||
                 (!matches_query(channel, query_, quality) &&
-                 !guide_.matches_now(channel.id, query_, guide_time)))
+                 !guide().matches_now(channel.id, query_, guide_time)))
                 continue;
         }
         int &start = letter_starts_[index_.letters[index]];
@@ -2440,7 +2441,7 @@ std::vector<Model::SearchResult> Model::search_results(std::string_view query,
         if (!channel_visible(at))
             continue;
         const auto item = channel(at);
-        for (const auto &programme : guide_.programmes(item.id))
+        for (const auto &programme : guide().programmes(item.id))
         {
             if (!contains_nocase(programme.title, query))
                 continue;

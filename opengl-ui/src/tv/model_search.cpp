@@ -394,6 +394,7 @@ void Model::DiscoveryJob::run()
         iptv::StoreLimits limits;
         limits.allow_empty = true;
         limits.quick_check = false;
+        limits.remove_backup = true; // read() holds the turn
         const auto &control = store();
         limits.control = &control;
         iptv::StoreReport report;
@@ -538,7 +539,7 @@ bool Model::activate_search_result(const SearchResult &result)
         if (result.kind == SearchResult::Kind::programme)
         {
             const auto at = catalog_.Find(result.id);
-            const auto programmes = guide_.programmes(result.id);
+            const auto programmes = guide().programmes(result.id);
             return at != iptv::Catalog::npos && channel_visible(at) &&
                    std::any_of(programmes.begin(), programmes.end(), [&](const Programme &p)
                                { return p.start == result.programme_start; });
@@ -566,7 +567,7 @@ bool Model::activate_search_result(const SearchResult &result)
     if (result.kind == SearchResult::Kind::programme)
     {
         const auto at = catalog_.Find(result.id);
-        const auto programmes = guide_.programmes(result.id);
+        const auto programmes = guide().programmes(result.id);
         return at != iptv::Catalog::npos && channel_visible(at) &&
                std::any_of(programmes.begin(), programmes.end(),
                            [&](const Programme &p) { return p.start == result.programme_start; });
