@@ -332,10 +332,8 @@ void Model::poll_discovery()
         saved.parental = parental_.enabled();
         saved.kids = parental_.kids_only();
         saved.unlocked = parental_.unlocked();
-        saved.cache = cache_dir_ + (source.id > 3 ? "/prosperotv-source-" +
-                                                        std::to_string(source.id) + ".sqlite3"
-                                    : source.kind == 1 ? "/prosperotv-custom-catalog.sqlite3"
-                                                       : "/prosperotv-xtream-catalog.sqlite3");
+        saved.paths =
+            SourcePaths::of(cache_dir_, source.id, static_cast<iptv::SourceKind>(source.kind));
         auto config = library_.guide_url(source.id);
         for (const auto &[channel, guide] : library_.guide_mapping(source.id))
             config += "\n" + channel + "\n" + guide;
@@ -427,7 +425,7 @@ void Model::DiscoveryJob::run()
                    iptv::LoadCatalog(file, &catalog, limits, &report) == iptv::StoreStatus::ok &&
                    report.catalog_version >= 5 && catalog.source_id == source.fingerprint;
         };
-        const bool live_saved = read(source.cache);
+        const bool live_saved = read(source.paths.catalog);
         if (!live_saved)
         {
             ++missing;
@@ -435,7 +433,7 @@ void Model::DiscoveryJob::run()
         }
         Guide guide;
         {
-            const auto file = source.cache + ".guide.sqlite3";
+            const auto &file = source.paths.guide;
             const Resource held(*this);
             if (const CacheTurn turn(gate, file, stopped); turn)
                 guide.load(file, source.guide_fingerprint, &control);
@@ -483,8 +481,7 @@ void Model::DiscoveryJob::run()
             catalog.Clear();
             for (int kind = 0; kind < 2 && !cancelled(); ++kind)
             {
-                const auto file = source.cache + ".vod-" + std::to_string(kind) + "-" +
-                                  std::to_string(iptv::CustomSourceId({})) + ".sqlite3";
+                const auto file = source.paths.vod(static_cast<VodKind>(kind), {});
                 if (!read(file))
                 {
                     ++missing;

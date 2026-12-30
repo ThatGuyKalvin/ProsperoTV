@@ -79,7 +79,7 @@ void Model::toggle_source_check()
     {
         const jobs::KnownStall known("CheckStore::open");
         const jobs::DiskScope disk(jobs::Disk::bulk, "CheckStore::open");
-        return check_store_.open(cache_path(active_source_) + ".checks.sqlite3", check_source_);
+        return check_store_.open(paths().checks, check_source_);
     }();
     if (!opened)
     {
@@ -104,8 +104,7 @@ void Model::load_source_checks()
         return;
     const jobs::KnownStall known("CheckStore::apply");
     const jobs::DiskScope disk(jobs::Disk::bulk, "CheckStore::apply");
-    CheckStore::apply(cache_path(active_source_) + ".checks.sqlite3", catalog_,
-                      source_check_identity());
+    CheckStore::apply(paths().checks, catalog_, source_check_identity());
 }
 void Model::poll_source_check()
 {

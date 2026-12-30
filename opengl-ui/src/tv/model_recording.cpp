@@ -167,13 +167,11 @@ void Model::poll_programme_jobs()
         if (job.source != selected_source_id_)
         {
             const jobs::KnownStall known("other source catalog");
-            const std::string file =
-                job.source > 3    ? "prosperotv-source-" + std::to_string(job.source) + ".sqlite3"
-                : job.source == 3 ? "prosperotv-xtream-catalog.sqlite3"
-                : job.source == 2 ? "prosperotv-custom-catalog.sqlite3"
-                                  : "prosperotv-catalog.sqlite3";
+            const auto file =
+                SourcePaths::of(cache_dir_, job.source, static_cast<iptv::SourceKind>(source->kind))
+                    .catalog;
             const jobs::DiskScope disk(jobs::Disk::bulk, "LoadCatalog other source");
-            if (iptv::LoadCatalog(cache_dir_ + "/" + file, &cache) != iptv::StoreStatus::ok)
+            if (iptv::LoadCatalog(file, &cache) != iptv::StoreStatus::ok)
             {
                 programme_jobs_.finish(job.id, 3, "The source cache is unavailable");
                 continue;

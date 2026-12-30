@@ -425,10 +425,9 @@ void Model::select_source_record(const SavedSource &source)
                    source.extra_headers};
     if (source.kind >= 4)
         local_source_ = source;
-    vod_.configure(source.kind == 2 ? xtream_ : iptv::XtreamCredentials{},
-                   cache_path(active_source_), schedule_, source.user_agent, source.referrer,
-                   source.extra_headers, source.kind == 2 ? source_id(active_source_) : 0,
-                   source.id);
+    vod_.configure(source.kind == 2 ? xtream_ : iptv::XtreamCredentials{}, paths().catalog,
+                   schedule_, source.user_agent, source.referrer, source.extra_headers,
+                   source.kind == 2 ? source_id(active_source_) : 0, source.id);
     if (source.kind == 1)
         vod_.configure_playlist(&catalog_);
     refresh_counts();
@@ -886,24 +885,23 @@ void Model::on_portal_mac(const char *text, void *self)
 }
 
 // All that was saved for one added source: its channel list, and every file named after that one.
-void Model::remove_cache_files(const std::string &cache) const
+void Model::remove_cache_files(const SourcePaths &paths) const
 {
+    const auto &cache = paths.catalog;
     std::vector<std::string> files;
     for (const char *suffix : {"", "-journal", "-wal", "-shm", ".bak", ".bak-journal", ".new"})
         files.push_back(cache + suffix);
-    const auto slash = cache.find_last_of('/');
-    const auto folder = cache.substr(0, slash), prefix = cache.substr(slash + 1) + ".";
+    const auto folder = cache.substr(0, cache.find_last_of('/')), prefix = paths.prefix();
     if (DIR *entries = opendir(folder.c_str()))
     {
         while (const auto *entry = readdir(entries))
-            if (std::string_view(entry->d_name).starts_with(prefix))
-                files.push_back(folder + "/" + entry->d_name);
+            if (auto file = folder + "/" + entry->d_name; file.starts_with(prefix))
+                files.push_back(std::move(file));
         closedir(entries);
     }
     else // no listing: the names known without one, so all but single shows' episodes
-        for (const auto &list :
-             {vod_cache_file(cache, VodKind::movies), vod_cache_file(cache, VodKind::series),
-              cache + ".guide.sqlite3", cache + ".checks.sqlite3"})
+        for (const auto &list : {paths.vod(VodKind::movies, {}), paths.vod(VodKind::series, {}),
+                                 paths.guide, paths.checks})
             for (const char *suffix : {"", "-journal", ".bak", ".bak-journal", ".new"})
                 files.push_back(list + suffix);
     for (const auto &file : files)
@@ -932,9 +930,8 @@ bool Model::remove_source(std::int64_t id)
     }
     else
         stop_discovery();
-    const auto files = id > 3    ? source_cache_path(id)
-                       : id == 2 ? cache_dir_ + "/prosperotv-custom-catalog.sqlite3"
-                                 : cache_dir_ + "/prosperotv-xtream-catalog.sqlite3";
+    const auto paths = SourcePaths::of(cache_dir_, id, static_cast<iptv::SourceKind>(source->kind));
+    const auto &files = paths.catalog;
     {
         const diag::Section timed("frame: wait for a removed source's files");
         const jobs::KnownStall known("remove_source files");
@@ -957,7 +954,7 @@ bool Model::remove_source(std::int64_t id)
     {
         if (!library_.remove_source(id))
             return false;
-        remove_cache_files(files); // an original slot's stay, as the slot does
+        remove_cache_files(paths); // an original slot's stay, as the slot does
         std::erase_if(interrupted_saves_,
                       [&](const auto &list) { return list.first.starts_with(files); });
     }
@@ -1004,12 +1001,10 @@ bool Model::set_schedule(std::int64_t id, RefreshSchedule schedule)
     if (id == selected_source_id_)
     {
         schedule_ = schedule;
-        vod_.configure(active_source_ == iptv::SourceKind::Xtream ? xtream_
-                                                                  : iptv::XtreamCredentials{},
-                       cache_path(active_source_), schedule_, next.user_agent, next.referrer,
-                       next.extra_headers,
-                       active_source_ == iptv::SourceKind::Xtream ? source_id(active_source_) : 0,
-                       id);
+        vod_.configure(
+            active_source_ == iptv::SourceKind::Xtream ? xtream_ : iptv::XtreamCredentials{},
+            paths().catalog, schedule_, next.user_agent, next.referrer, next.extra_headers,
+            active_source_ == iptv::SourceKind::Xtream ? source_id(active_source_) : 0, id);
         if (active_source_ == iptv::SourceKind::Custom)
             vod_.configure_playlist(&catalog_);
     }
