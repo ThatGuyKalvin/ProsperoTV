@@ -35,9 +35,10 @@ class App
 {
   public:
     // glass_texture is the renderer's blurred copy of the frame (panels frost
-    // it); version is shown on the About tab.
-    App(Model &model, const ui::Fonts &fonts, std::uint32_t glass_texture, const Settings &settings,
-        std::string version);
+    // it); version is shown on the About tab. session outlives the App.
+    App(Model &model, UiSession &session, const ui::Fonts &fonts, std::uint32_t glass_texture,
+        const Settings &settings, std::string version);
+    ~App();
 
     void update(const InputFrame &input, float dt, ui::Feedback &feedback);
     void configure_images(ImageCache::Upload upload, ImageCache::Release release)

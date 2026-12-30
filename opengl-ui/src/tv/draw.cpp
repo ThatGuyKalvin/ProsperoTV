@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "tv/draw.hpp"
+#include "tv/shared.hpp"
 #include "tv/platform.hpp"
 
 #include "ui/components/overlay.hpp"

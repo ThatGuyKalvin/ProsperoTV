@@ -96,7 +96,7 @@ done < "$proto/ps5/kit-files.txt"
 
 # ---- the interface and the console entry point ----
 mkdir -p "$out/src/tv"
-cp "$proto"/src/tv/* "$out/src/tv/"
+cp -r "$proto"/src/tv/* "$out/src/tv/"
 cp -a "$proto/ps5/src/." "$out/src/"
 # The kit's faces, baked with the alphabets channel names need.
 fonts=$(bash "$proto/tools/bake-fonts.sh")

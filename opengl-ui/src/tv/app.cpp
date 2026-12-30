@@ -150,13 +150,14 @@ const char *source_label(iptv::SourceKind source)
 
 } // namespace
 
-App::App(Model &model, const ui::Fonts &fonts, std::uint32_t glass_texture,
+App::App(Model &model, UiSession &session, const ui::Fonts &fonts, std::uint32_t glass_texture,
          const Settings &settings, std::string version)
-    : shared_(model, fonts, settings), multiview_(shared_), browse_(shared_), sources_(shared_),
-      vod_(shared_), home_(shared_), search_(shared_), library_sheet_(shared_),
+    : shared_(model, session, fonts, settings), multiview_(shared_), browse_(shared_),
+      sources_(shared_), vod_(shared_), home_(shared_), search_(shared_), library_sheet_(shared_),
       guide_sheet_(shared_), share_sheet_(shared_), update_(shared_), glass_texture_(glass_texture),
       version_(std::move(version))
 {
+    shared_.session.attach();
     const ui::Theme &theme = shared_.theme;
 
     shared_.toasts.style.theme = theme;
@@ -325,6 +326,11 @@ App::App(Model &model, const ui::Fonts &fonts, std::uint32_t glass_texture,
     lean_.snap(tone::ember);
     lean_dark_.snap(tone::wine);
     tab_changed();
+}
+
+App::~App()
+{
+    shared_.session.detach();
 }
 
 bool App::take_settings_changed()
@@ -698,7 +704,7 @@ void App::apply_settings()
     diag::set_enabled(next.diagnostics);
     if (!shared_.settings.diagnostics && next.diagnostics)
         diag::event("diagnostic log turned on in Settings");
-    shared_.settings = next;
+    shared_.set_settings(next);
     settings_changed_ = true;
     diag::event("settings: reduce motion=%d sounds=%d volume=%d menu sharpness=%d diagnostics=%d "
                 "normalization=%d surround=%d",
