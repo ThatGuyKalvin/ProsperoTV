@@ -13,8 +13,8 @@ namespace ptv
 bool Model::set_guide_timing(std::int64_t source, int guide_minutes, int catchup_minutes)
 {
     const auto *saved = saved_source(source);
-    if (!saved || saved->kind == 0 || !require_parent() || guide_job_ || refreshing() ||
-        guide_minutes < -720 || guide_minutes > 720 || catchup_minutes < -720 ||
+    if (!saved || saved->kind == 0 || !require_parent() || (guide_job_ && !guide_job_->queued()) ||
+        refreshing() || guide_minutes < -720 || guide_minutes > 720 || catchup_minutes < -720 ||
         catchup_minutes > 720)
         return false;
     const auto previous = library_.guide_timing(source);
@@ -53,55 +53,75 @@ std::uint64_t Model::guide_source_id() const
                : iptv::CustomSourceId(std::to_string(catalog_.source_id) + "\n" + config);
 }
 
-void Model::GuideJob::let_go()
+// A guide let go ends on its own; reap_guide() takes what it saved.
+void Model::retire_guide()
 {
-    auto expected = Stage::running;
-    (void)stage.compare_exchange_strong(expected, Stage::cancelled);
-    cancel_request();
+    next_guide_check_ = 0;
+    guide_retired_.push_back(std::exchange(guide_job_, {}));
 }
-void Model::GuideJob::cancel_request() const
-{
-    if (cancelled())
-        platform::network_cancel(this);
-}
-// Takes a finished guide, or lets the running one go; it is reaped by poll().
+// Takes a finished guide, drops a queued one, or lets the running one go.
 void Model::stop_guide()
 {
-    guide_requested_ = false;
     if (!guide_job_)
         return;
-    if (guide_job_->done.load(std::memory_order_acquire))
+    if (guide_job_->let_go()) // by Model::cancel_running, ended or not
     {
-        {
-            const jobs::KnownStall known("stop_guide join");
-            platform::thread_join(guide_job_->thread);
-        }
-        const auto job = std::move(guide_job_);
-        apply_guide(*job);
+        retire_guide();
         return;
     }
-    next_guide_check_ = 0;
-    guide_job_->let_go();
-    guide_retired_ = std::move(guide_job_);
+    if (guide_job_->ended())
+    {
+        auto job = std::exchange(guide_job_, {});
+        if (job->ran())
+            apply_guide(*job);
+        else if (job->prepared)
+            guide_status_ = tr("The guide download could not start.");
+        put_away(std::move(job));
+        return;
+    }
+    if (guide_job_->queued())
+    {
+        put_away(std::exchange(guide_job_, {}));
+        return;
+    }
+    jobs_.cancel(guide_job_);
+    retire_guide();
 }
 bool Model::reap_guide()
 {
-    if (!guide_retired_)
-        return true;
-    if (!guide_retired_->done.load(std::memory_order_acquire))
+    if (guide_job_ && guide_job_->let_go())
+        retire_guide();
+    if (guide_job_ && guide_job_->ended() && !guide_job_->ran()) // dropped, or no thread
     {
-        guide_retired_->cancel_request();
-        return false;
+        if (guide_job_->prepared)
+            guide_status_ = tr("The guide download could not start.");
+        put_away(std::exchange(guide_job_, {}));
     }
+    std::vector<std::shared_ptr<GuideJob>> ended;
+    std::erase_if(guide_retired_,
+                  [&](const auto &job)
+                  {
+                      if (!job->ended())
+                          return false;
+                      ended.push_back(job);
+                      return true;
+                  });
+    for (auto &job : ended)
     {
-        const jobs::KnownStall known("reap_guide join");
-        platform::thread_join(guide_retired_->thread);
+        // Its guide was freed on its thread: one past stopping is read from its file, if that
+        // is the guide chosen now.
+        if (job->ok && job->saved && job->file == guide_path() && job->source == guide_source_id())
+            guide_load_due_ = guide_status_due_ = true;
+        put_away(std::move(job));
     }
-    const auto job = std::move(guide_retired_);
-    apply_guide(*job); // only one past stopping has anything
-    if (job->guide.count() > 5000)
-        disposer_.add(std::make_shared<const Guide>(std::move(job->guide)));
-    return true;
+    return guide_retired_.empty();
+}
+std::string Model::guide_ready_status(bool saved) const
+{
+    return guide_.count() == 0 ? tr("No programmes matched this source's channels.")
+           : guide_.truncated  ? tr("Guide loaded; this provider exceeded the programme limit.")
+           : saved             ? tr("Guide up to date")
+                               : tr("Guide loaded, but could not be saved.");
 }
 // Only the guide of the source and guide settings chosen now; nothing else surfaces.
 void Model::apply_guide(GuideJob &job)
@@ -111,13 +131,9 @@ void Model::apply_guide(GuideJob &job)
     if (guide_.count() > 5000)
         disposer_.add(std::make_shared<const Guide>(std::move(guide_)));
     guide_ = std::move(job.guide);
-    guide_load_due_ = false;
+    guide_load_due_ = guide_status_due_ = false;
     (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);
-    guide_status_ = guide_.count() == 0 ? tr("No programmes matched this source's channels.")
-                    : guide_.truncated
-                        ? tr("Guide loaded; this provider exceeded the programme limit.")
-                    : job.saved ? tr("Guide up to date")
-                                : tr("Guide loaded, but could not be saved.");
+    guide_status_ = guide_ready_status(job.saved);
     rebuild_visible();
 }
 // The saved guide, or later when a download is still writing the file.
@@ -128,29 +144,34 @@ void Model::load_guide()
     if (guide_load_due_)
         return;
     const jobs::KnownStall known("load_guide");
+    Guide read;
     {
         const jobs::DiskScope disk(jobs::Disk::bulk, "guide load");
-        (void)guide_.load(file, guide_source_id());
+        if (read.load(file, guide_source_id()))
+        {
+            if (guide_.count() != 0) // the old one is freed off this thread
+                jobs_.dispose(std::make_shared<const Guide>(std::move(guide_)));
+            guide_ = std::move(read);
+        }
     }
     cache_gate_.release(file);
     (void)guide_.set_time_shift(library_.guide_timing(selected_source_id_).first);
+    if (std::exchange(guide_status_due_, false))
+        guide_status_ = guide_ready_status(true);
 }
 
 void Model::poll_guide()
 {
     const auto now = platform::unix_time();
-    if (guide_job_ && guide_job_->done.load(std::memory_order_acquire))
+    if (guide_job_ && guide_job_->ended() && guide_job_->ran() && !guide_job_->let_go())
     {
-        {
-            const jobs::KnownStall known("poll_guide join");
-            platform::thread_join(guide_job_->thread);
-        }
-        const auto job = std::move(guide_job_);
+        auto job = std::exchange(guide_job_, {});
         apply_guide(*job);
         if (!job->ok)
             guide_status_ = guide_.count()
                                 ? tr("Guide update failed. Showing the saved programmes.")
                                 : tr("The programme guide could not be downloaded.");
+        put_away(std::move(job)); // its guide was moved out, or freed on its thread
     }
     if (now / 60 != guide_minute_)
     {
@@ -163,13 +184,8 @@ void Model::poll_guide()
                 ++revision_; // Refresh Home and guide labels once per minute.
         }
     }
-    if (guide_requested_ && !guide_retired_)
-    {
-        guide_requested_ = false;
-        refresh_guide();
-    }
-    if (network_free() && !guide_job_ && !guide_retired_ && !guide_load_due_ && has_catalog() &&
-        now >= next_guide_check_)
+    if (network_free() && !guide_job_ && guide_retired_.empty() && !guide_load_due_ &&
+        has_catalog() && now >= next_guide_check_)
     {
         next_guide_check_ = now + 3600;
         if (refresh_due(schedule_, guide_.saved_unix, now))
@@ -177,63 +193,62 @@ void Model::poll_guide()
     }
 }
 
+// Queued; Model::admit starts it once the one let go has left the network.
 void Model::refresh_guide()
 {
     if (home_waiting_ || refreshing() || probe_busy() || vod_.busy() || vod_.requested() ||
         search_busy() || search_pending() || guide_job_ || !has_catalog())
         return;
-    if (!network_free() || guide_retired_)
-    {
-        guide_requested_ = true; // begins once the worker let go has left the network
-        return;
-    }
-    auto job = std::make_unique<GuideJob>();
-    job->urls = catalog_.guide_urls;
+    guide_job_ = std::make_shared<GuideJob>(this);
+    jobs_.submit(guide_job_, {guide_path()});
+    jobs_.admit_now(guide_job_); // at once when the network is free, as before
+}
+// As it is admitted: what it needs, copied. False when there is nothing to fetch.
+bool Model::prepare_guide(GuideJob &job)
+{
+    job.urls = catalog_.guide_urls;
     if (active_source_ == iptv::SourceKind::Xtream)
     {
         std::string url;
         if (iptv::BuildXtreamGuideUrl(xtream_, &url))
-            job->urls = {std::move(url)};
+            job.urls = {std::move(url)};
     }
     const auto override_url = library_.guide_url(selected_source_id_);
     if (!override_url.empty())
-        job->urls = {override_url};
+        job.urls = {override_url};
     next_guide_check_ = platform::unix_time() + 3600;
-    if (job->urls.empty())
+    if (job.urls.empty())
     {
         guide_status_ = tr("This source has not supplied a programme guide.");
-        return;
+        return false;
     }
-    job->mapping = library_.guide_mapping(selected_source_id_);
-    job->channels = GuideChannels(catalog_);
-    job->file = guide_path();
-    job->row = active_source_ == iptv::SourceKind::Xtream ? selected_source_id_ : 0;
+    job.mapping = library_.guide_mapping(selected_source_id_);
+    job.channels = GuideChannels(catalog_);
+    job.file = guide_path();
+    job.row = active_source_ == iptv::SourceKind::Xtream ? selected_source_id_ : 0;
     if (const auto *source = saved_source(selected_source_id_))
-        job->http = *source;
-    job->source = guide_source_id();
+        job.http = *source;
+    job.source = guide_source_id();
     if (active_source_ == iptv::SourceKind::Tvheadend)
     {
-        job->authorization = local_tv_authorization(local_source_);
-        job->origin = local_source_.url;
+        job.authorization = local_tv_authorization(local_source_);
+        job.origin = local_source_.url;
     }
-    job->routes = &routes_;
-    job->gate = &cache_gate_;
-    job->thread =
-        platform::thread_start(GuideJob::work, job.get(), 2u * 1024u * 1024u, "iptv-guide");
-    guide_status_ = job->thread ? tr("Downloading the programme guide")
-                                : tr("The guide download could not start.");
-    if (job->thread)
-        guide_job_ = std::move(job);
+    job.routes = &routes_;
+    job.gate = &cache_gate_;
+    job.prepared = true;
+    guide_status_ = tr("Downloading the programme guide");
+    return true;
 }
 void Model::GuideJob::run()
 {
     guide.source_id = channels.source_id;
     guide.saved_unix = platform::unix_time();
-    const iptv::http::RequestControl control{
-        [](void *self) { return static_cast<GuideJob *>(self)->cancelled(); }, this, this};
+    const auto &control = request();
     bool all = false;
     if (!cancelled() && platform::network_init() == iptv::http::Status::ok)
     {
+        const Resource network(*this);
         all = true;
         for (const auto &url : urls)
         {
@@ -266,23 +281,21 @@ void Model::GuideJob::run()
         }
         platform::network_shutdown();
     }
-    left_network.store(true);
+    leave_network();
     if (all)
     {
+        const Resource turn(*this);
         const CacheTurn held(gate, file, [this] { return cancelled(); });
-        auto expected = Stage::running;
-        if (held && stage.compare_exchange_strong(expected, Stage::saving))
+        if (held && begin_save())
         {
+            (void)checkpoint(jobs::point::save_begin);
             guide.source_id = source;
-            const iptv::StoreControl control{
-                [](void *self) { return static_cast<GuideJob *>(self)->interrupted.load(); }, this};
-            saved = guide.save(file, &control);
+            saved = guide.save(file, &store()); // interrupted(): cancelled() ends with the save
             ok = true;
         }
     }
     if (!ok)
         guide = {}; // nobody will look at it: freed here
-    done.store(true, std::memory_order_release);
 }
 
 bool Model::play_programme(unsigned index, const Programme &programme)

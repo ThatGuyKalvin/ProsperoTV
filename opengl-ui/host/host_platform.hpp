@@ -129,6 +129,8 @@ struct StartedThread
 std::vector<StartedThread> started_threads();
 // The next thread_detach() fails and keeps the thread joinable.
 void fail_next_detach();
+// The next thread_start() of a thread with this name fails, as when the console has no thread.
+void fail_next_thread_start(const std::string &name);
 unsigned joins(); // calls of thread_join() since reset()
 // The most workers between network_init() and network_shutdown() at once since reset().
 unsigned most_networks();

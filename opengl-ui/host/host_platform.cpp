@@ -199,6 +199,8 @@ std::mutex g_cancel_hook_mutex;
 std::function<void()> g_cancel_hook;
 std::atomic<unsigned> g_joins{0};
 std::atomic<bool> g_fail_detach{false};
+std::mutex g_fail_start_mutex;
+std::string g_fail_start; // the next thread_start() of this name fails
 std::mutex g_started_mutex;
 std::vector<host::StartedThread> g_started;
 std::atomic<unsigned> g_networks{0}, g_most_networks{0};
@@ -533,6 +535,12 @@ void fail_next_detach()
     g_fail_detach.store(true);
 }
 
+void fail_next_thread_start(const std::string &name)
+{
+    const std::lock_guard lock(g_fail_start_mutex);
+    g_fail_start = name;
+}
+
 unsigned joins()
 {
     return g_joins.load();
@@ -587,6 +595,7 @@ void reset()
     g_most_networks.store(0);
     g_joins.store(0);
     g_fail_detach.store(false);
+    fail_next_thread_start({});
     on_next_cancel({});
     {
         const std::lock_guard lock(g_started_mutex);
@@ -683,6 +692,14 @@ namespace ptv::platform
 void *thread_start(void *(*entry)(void *), void *argument, std::size_t stack_bytes,
                    const char *name)
 {
+    {
+        const std::lock_guard lock(g_fail_start_mutex);
+        if (!g_fail_start.empty() && name && g_fail_start == name)
+        {
+            g_fail_start.clear();
+            return nullptr;
+        }
+    }
     if (g_clock != nullptr)
         return g_clock->thread_start(entry, argument, stack_bytes);
     pthread_attr_t attributes;

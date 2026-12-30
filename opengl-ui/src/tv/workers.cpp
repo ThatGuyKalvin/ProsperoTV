@@ -380,6 +380,10 @@ void dispose_on(const std::shared_ptr<Scheduler::Core> &core, std::shared_ptr<co
 
 // The UI thread is done with a job it copied out of active_. When the job's thread let go of it
 // meanwhile, this copy is the last: ~Job goes to the free worker, never the UI thread.
+// The thread can still let go between the count and the reset, and ~Job then runs here. That is
+// acceptable only because a job's large results never live past run() once let go: they were
+// freed by release_results() on its thread, or moved out by the owner that took it in. Only
+// small members are left.
 void put_down(const std::shared_ptr<Scheduler::Core> &core, std::shared_ptr<Job> &&job)
 {
     if (job && job.use_count() == 1)
@@ -646,6 +650,11 @@ void Scheduler::interrupt(std::string_view prefix)
                         [&](const std::string &file) { return file.starts_with(prefix); }))
             job->interrupted_.store(true, std::memory_order_release);
 }
+void Scheduler::interrupt_one(const std::shared_ptr<Job> &job)
+{
+    if (job)
+        job->interrupted_.store(true, std::memory_order_release);
+}
 
 void Scheduler::resend_cancels()
 {
@@ -680,23 +689,30 @@ void Scheduler::poll()
                          return a != b ? a < b : first->sequence_ < second->sequence_;
                      });
     for (const auto &job : waiting)
+        admit_one(job);
+}
+void Scheduler::admit_now(const std::shared_ptr<Job> &job)
+{
+    if (job && !closed_ && !held_)
+        admit_one(job);
+}
+void Scheduler::admit_one(const std::shared_ptr<Job> &job)
+{
+    if (!job->queued())
+        return;
+    const auto admit = policy_ ? policy_->admit(*job, view()) : Admit::start;
+    if (admit == Admit::wait)
+        return;
+    if (admit == Admit::drop)
     {
-        if (!job->queued())
-            continue;
-        const auto admit = policy_ ? policy_->admit(*job, view()) : Admit::start;
-        if (admit == Admit::wait)
-            continue;
-        if (admit == Admit::drop)
-        {
-            unqueue(*job);
-            job->end_unrun();
-            continue;
-        }
-        if (info(job->job_class()).network_slot && !view().network_free(job->tag()))
-            continue;
         unqueue(*job);
-        launch(job);
+        job->end_unrun();
+        return;
     }
+    if (info(job->job_class()).network_slot && !view().network_free(job->tag()))
+        return;
+    unqueue(*job);
+    launch(job);
 }
 
 void Scheduler::launch(const std::shared_ptr<Job> &job)

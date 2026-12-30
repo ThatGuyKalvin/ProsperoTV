@@ -292,6 +292,9 @@ class Model final : private jobs::Policy
                               std::string_view hop_url = {});
     // An address check runs, and was not let go.
     bool probe_busy() const;
+    // The channel list and guide downloads (below).
+    struct RefreshJob;
+    struct GuideJob;
     // The background jobs' counts, for tests and the diagnostics.
     jobs::Scheduler::Stats job_stats() const
     {
@@ -630,7 +633,7 @@ class Model final : private jobs::Policy
     }
     bool guide_refreshing() const
     {
-        return guide_job_ != nullptr || guide_requested_;
+        return guide_job_ != nullptr && !guide_job_->let_go();
     }
     const std::string &guide_status() const
     {
@@ -688,19 +691,20 @@ class Model final : private jobs::Policy
         return xtream_.server_url;
     }
     bool is_set_up(iptv::SourceKind source) const;
+    // Queued, running, or not taken in yet.
     bool refreshing() const
     {
-        return refresh_thread_ != nullptr || refresh_queued_;
+        return refresh_job_ != nullptr;
     }
     // The download itself has begun; until then the source can still be changed.
     bool refresh_running() const
     {
-        return refresh_thread_ != nullptr;
+        return refresh_job_ != nullptr && !refresh_job_->queued();
     }
     // How many channels the download in progress has read so far.
     unsigned refresh_progress() const
     {
-        return refresh_count_.load(std::memory_order_relaxed);
+        return refresh_job_ ? refresh_job_->count.load(std::memory_order_relaxed) : 0u;
     }
     bool keyboard_ready() const
     {
@@ -826,10 +830,13 @@ class Model final : private jobs::Policy
     void apply_account_password(const char *password);
     void continue_account_form();
     void consume_refresh();
-    bool join_refresh();
-    static void *refresh_entry(void *self);
-    void run_refresh();
-    void save_account_receipt() const;
+    void prepare_refresh(RefreshJob &job);
+    // Lets the download go; close() waits for it with the other workers, then asks whether it
+    // saved.
+    std::shared_ptr<RefreshJob> stop_refresh();
+    // A download waits to begin: queued, or asked for again while one runs.
+    bool refresh_waiting() const;
+    void save_account_receipt(const RefreshJob &job) const;
     void load_library();
     bool save_source_form(std::string_view url, const iptv::XtreamCredentials *account);
     bool commit_source(SavedSource source, bool activate = true);
@@ -867,9 +874,14 @@ class Model final : private jobs::Policy
     std::uint64_t guide_source_id() const;
     void stop_guide();
     void poll_guide();
-    struct GuideJob;
     bool reap_guide();
+    void retire_guide();
+    bool prepare_guide(GuideJob &job);
+    // Done with a job that ended or never began: what is left of its answer is freed on the
+    // free worker, which also has the last of the job when it can.
+    void put_away(std::shared_ptr<jobs::Job> job);
     void apply_guide(GuideJob &job);
+    std::string guide_ready_status(bool saved) const;
     void load_guide();
     // Nobody but `except` has, or is still letting go of, the app's one network turn.
     bool network_free(const VodLibrary *except = nullptr) const;
@@ -878,7 +890,6 @@ class Model final : private jobs::Policy
     void drop_queued_refresh();
     // No other library is reading, downloading or letting go of a list.
     bool lists_idle(const VodLibrary *except = nullptr) const;
-    void start_refresh();
     void say_downloading();
     void poll_libraries();
     void tell_libraries();
@@ -1014,7 +1025,7 @@ class Model final : private jobs::Policy
     // Saved on-demand lists to fetch again after a live refresh, one at a time.
     std::vector<VodKind> vod_refetch_;
     int vod_refetching_ = -1; // the kind downloading now, or -1
-    void refetch_on_demand();
+    void refetch_on_demand(iptv::SourceKind refreshed);
     void poll_refetch();
     void take_saved_lists();
     void refresh_counts(bool inspect = true);
@@ -1031,9 +1042,17 @@ class Model final : private jobs::Policy
     bool queue_home_vod(ResumeItem item);
     bool queue_vod(const iptv::ChannelView &item, const std::string &series,
                    bool inherit_series = true);
-    // One guide download, with copies of all it needs.
-    struct GuideJob
+
+  public:
+    // One guide download, with copies of all it needs; they are taken as it is admitted.
+    // Public, as RefreshJob, for the test of what a job let go keeps.
+    struct GuideJob final : jobs::Job
     {
+        explicit GuideJob(Model *model) : Job(jobs::JobClass::guide), model(model)
+        {
+        }
+        Model *model;          // admitted() alone
+        bool prepared = false; // admitted with an address to fetch
         GuideChannels channels;
         std::vector<std::string> urls;
         std::map<std::string, std::string> mapping;
@@ -1043,36 +1062,28 @@ class Model final : private jobs::Policy
         std::uint64_t source = 0;
         HostRoutes *routes = nullptr;
         CacheGate *gate = nullptr;
-        // Letting go and beginning to save exclude each other.
-        enum class Stage
-        {
-            running,
-            saving,
-            cancelled
-        };
-        std::atomic<Stage> stage{Stage::running};
-        std::atomic<bool> interrupted{false}, left_network{false}, done{false};
-        // The answer, read once done.
+        // The answer, read once ended.
         Guide guide;
         bool ok = false, saved = false;
-        void *thread = nullptr;
-        bool cancelled() const
+        bool admitted() override
         {
-            return stage.load() == Stage::cancelled;
+            return model->prepare_guide(*this);
         }
-        void let_go();
-        void cancel_request() const;
-        void run();
-        static void *work(void *self)
+        void run() override;
+        void release_results() override
         {
-            static_cast<GuideJob *>(self)->run();
-            return nullptr;
+            guide = {};
+            channels = {};
         }
     };
-    std::unique_ptr<GuideJob> guide_job_, guide_retired_;
+
+  private:
+    // Queued, running, or ended and not taken in yet; those let go end on their own.
+    std::shared_ptr<GuideJob> guide_job_;
+    std::vector<std::shared_ptr<GuideJob>> guide_retired_;
     std::string guide_status_;
-    // Asked for while the last one was letting go; the file was in use when it was wanted.
-    bool guide_requested_ = false, guide_load_due_ = false;
+    // The file was in use when it was wanted; a guide let go after its save is read from it.
+    bool guide_load_due_ = false, guide_status_due_ = false;
     std::uint64_t next_guide_check_ = 0, guide_minute_ = 0;
 
     // ---- catalog and lists ----
@@ -1110,36 +1121,64 @@ class Model final : private jobs::Policy
     std::string usb_root_ = "/mnt";
     iptv::XtreamCredentials xtream_;
     iptv::XtreamCredentials account_form_;
-    PortalCredentials portal_, portal_form_, refresh_portal_;
-    SavedSource local_source_, local_form_, refresh_local_, http_form_, refresh_http_;
+    PortalCredentials portal_, portal_form_;
+    SavedSource local_source_, local_form_, http_form_;
     AccountStep account_step_ = AccountStep::none;
     bool account_prompt_pending_ = false;
 
     // ---- the download in progress ----
-    void *refresh_thread_ = nullptr;
-    bool refresh_queued_ = false; // waits for the running one, or for the workers let go
+  public:
+    // One channel list download; the inputs are copied as it is admitted, and it touches
+    // nothing of the Model's but the routes and the file turns.
+    struct RefreshJob final : jobs::Job
+    {
+        RefreshJob(Model *model, std::int64_t row)
+            : Job(jobs::JobClass::channels, row), model(model)
+        {
+        }
+        Model *model; // admitted() alone
+        iptv::SourceKind kind = iptv::SourceKind::BuiltIn;
+        std::int64_t saved_source_id = 0;
+        SavedSource http, local;
+        PortalCredentials portal;
+        iptv::XtreamCredentials account;
+        std::string url, cache_path, usb_root;
+        std::uint64_t source_id = 0;
+        HostRoutes *routes = nullptr;
+        CacheGate *gate = nullptr;
+        std::atomic<unsigned> count{0}; // channels read so far
+        // The answer, read once ended.
+        iptv::http::Status network = iptv::http::Status::not_initialized;
+        iptv::http::FetchResult fetched{};
+        iptv::ParseReport report{};
+        iptv::Catalog catalog{};
+        CatalogIndex index; // of catalog
+        iptv::XtreamStatus account_status = iptv::XtreamStatus::ok;
+        std::string account_stage;
+        AccountInfo account_info{};
+        std::string account_message;
+        bool saved = false;
+        std::string server_hint;
+        bool admitted() override
+        {
+            model->prepare_refresh(*this);
+            return true;
+        }
+        void run() override;
+        void release_results() override
+        {
+            catalog = {};
+            index = {};
+        }
+    };
+
+  private:
+    std::shared_ptr<RefreshJob> refresh_job_;
+    bool refresh_again_ = false; // asked for while one runs: begins once it is taken in
     SourceHealth refresh_before_ = SourceHealth::empty;
     bool refresh_wait_told_ = false;
-    std::atomic<bool> refresh_done_{false};
-    std::atomic<bool> stop_requested_{false};
-    std::atomic<unsigned> refresh_count_{0};
-    iptv::SourceKind refresh_source_ = iptv::SourceKind::BuiltIn;
-    std::string refresh_url_;
-    std::string refresh_cache_path_;
-    std::uint64_t refresh_source_id_ = 0;
-    iptv::XtreamCredentials refresh_account_;
-    iptv::http::Status pending_network_ = iptv::http::Status::not_initialized;
-    iptv::http::FetchResult pending_fetch_{};
-    iptv::ParseReport pending_report_{};
-    iptv::Catalog pending_catalog_{};
-    CatalogIndex pending_index_; // of pending_catalog_
-    iptv::XtreamStatus pending_account_ = iptv::XtreamStatus::ok;
-    std::string pending_account_stage_;
-    AccountInfo pending_account_info_{};
-    std::int64_t refresh_saved_source_id_ = 0;
-    std::string pending_account_message_;
-    bool pending_saved_ = false;
-    std::string pending_server_hint_;
+    // A download let go by close() whose save had completed: its file is read at the next open.
+    std::string saved_after_close_;
 
     // ---- server addresses ----
     std::map<std::int64_t, std::string> server_hints_;
