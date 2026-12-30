@@ -14,6 +14,7 @@
 #   --allow-host NAME     a name, besides localhost, that the page may be opened by
 #   --no-video-preview    no moving test picture where a channel's live preview plays
 #   --intro               play the opening when the first page connects
+#   --large               55,000 more channels and 55,000 more movies in the demo playlist
 #
 # HOST_SANITIZE=1 runs it under AddressSanitizer and UBSan.
 # KIT, TV, HOST_CXX, BUILD_JOBS as for tools/host-snapshots.sh.
@@ -27,7 +28,7 @@ if [[ ${1:-} =~ ^[0-9]+$ ]]; then
 fi
 for argument in "$@"; do
     if [[ $argument == -h || $argument == --help ]]; then
-        sed -n '6,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        sed -n '6,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
         exit 0
     fi
 done

@@ -508,6 +508,9 @@ char latin_base(std::uint32_t code)
 
 std::string sort_key(const iptv::ChannelView &channel)
 {
+    // No name: under '#' in every language, not under the English fallback's U.
+    if (!has_name(channel))
+        return "#";
     const std::string name = display_name(channel);
     std::string folded;
     folded.reserve(name.size());

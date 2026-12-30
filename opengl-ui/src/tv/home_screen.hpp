@@ -30,6 +30,6 @@ class HomeScreen
     std::array<std::vector<Model::HomeItem>, 3> rows_;
     std::array<int, 3> focus_{}, top_{};
     int column_ = 0;
-    unsigned revision_ = ~0u;
+    unsigned revision_ = ~0u, lists_revision_ = ~0u;
 };
 } // namespace ptv

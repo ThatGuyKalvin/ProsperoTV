@@ -1029,6 +1029,7 @@ void Model::adopt_catalog(bool inspect)
 // most, each found in the catalog at once, whatever its size.
 void Model::mark_lists()
 {
+    ++lists_revision_;
     marks_.assign(catalog_.size(), 0);
     const auto mark = [this](const std::vector<std::string> &ids, std::uint8_t bit)
     {
@@ -1180,6 +1181,7 @@ void Model::rebuild_visible()
         std::stable_sort(visible_.begin(), visible_.end(),
                          [&](unsigned a, unsigned b) { return ranks[a] < ranks[b]; });
     }
+    name_ordered_ = !ranked && saved_order.empty();
     if (ranked || !saved_order.empty())
     {
         letter_starts_.fill(-1);

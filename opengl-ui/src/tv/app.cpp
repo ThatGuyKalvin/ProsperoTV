@@ -615,6 +615,14 @@ void App::handle_tabs(const InputFrame &input, ui::Feedback &feedback)
         open_search(feedback);
         return;
     }
+    // And a search that emptied it, which leaves the focus here, is cleared by Back here.
+    if (searchable_from_tabs() && shared_.model.narrowed() && input.is_pressed(Action::back))
+    {
+        shared_.model.clear_narrowing();
+        feedback.play(audio::Cue::back);
+        shared_.toasts.push(ui::StatusKind::info, tr("Search cleared"));
+        return;
+    }
     if (input.nav != Direction::none || input.is_pressed(Action::confirm))
         tabs_forced_ = false; // the viewer is on the tab bar now
     if (search_focused_)
@@ -767,6 +775,22 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
     if (tabs_.active() == kSources && sources_.owns_input())
     {
         sources_.handle(input, feedback);
+        return;
+    }
+    // The letter jump is a layer over its list: it owns the controller until Cross or Circle.
+    if (letters_open())
+    {
+        if (input.is_pressed(Action::back))
+        {
+            if (browsing())
+                browse_.back(feedback);
+            else if (vod_.back())
+                feedback.play(audio::Cue::back);
+        }
+        else if (browsing())
+            browse_.handle(input, feedback);
+        else
+            vod_.handle(input, feedback);
         return;
     }
     if (multiview_.choosing() && (input.is_pressed(Action::back) || input.is_pressed(Action::l3)))
@@ -1409,7 +1433,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     if (!connection_busy)
         multiview_.update(dt);
     if (tabs_.active() == kVod)
-        vod_.update();
+        vod_.update(dt);
     if (tabs_.active() == kHome)
         home_.update();
     shared_.images.update(browsing()                ? browse_.image_urls()
@@ -1798,6 +1822,8 @@ void App::draw_hints(ui::Canvas &canvas) const
         case kLive:
         case kFavorites:
             count = browse_.hints(hints, 5);
+            if (browse_.on_letters())
+                break;
             hints[count++] = {ui::Button::touchpad,
                               tabs_.active() == kFavorites ? tr("Folders") : tr("Categories")};
             hints[count++] = {ui::Button::left_stick,
@@ -1822,8 +1848,7 @@ void App::draw_hints(ui::Canvas &canvas) const
         }
     }
     const bool own_hints =
-        tabs_focused_ ||
-        (tabs_.active() == kSources && sources_.owns_input());
+        tabs_focused_ || letters_open() || (tabs_.active() == kSources && sources_.owns_input());
     if (!own_hints && tabs_.active() < kSettings && tabs_.active() != kVod)
         hints[count++] = {ui::Button::options, tr("Update")};
     ui::HintLayout layout;

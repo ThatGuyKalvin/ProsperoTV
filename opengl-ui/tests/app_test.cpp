@@ -702,18 +702,24 @@ TEST_F(AppTest, OnDemandAlphabetRailKeepsUpAndBackInsideTheCurrentList)
     model_->view.tab = 2;
     model_->view.vod_kind = static_cast<int>(ptv::VodKind::movies);
     model_->view.vod_all = true;
+    model_->view.vod_sort = 1; // sorted by title: the letter jump is there
     make_app();
     move(Direction::right);
     move(Direction::right);
-    move(Direction::right); // From the incomplete last row to the letter bar.
+    move(Direction::right); // From the incomplete last row onto the letter jump.
     ASSERT_EQ(model_->view.vod_sort, 1);
     ASSERT_EQ(model_->view.vod_focus, 2);
-    move(Direction::up); // G -> B, even though the posters are in the first row.
+    move(Direction::left); // G -> B, past the letters with nothing under them.
+    move(Direction::up);   // the jump's top row: Up stays in it, not on the tab bar
     EXPECT_FALSE(app_->tabs_focused());
-    EXPECT_EQ(model_->view.vod_focus, 1);
-    press(Action::back);
+    press(Action::back); // Circle closes the jump only, the list where it was.
     EXPECT_EQ(app_->tab(), 2);
-    EXPECT_TRUE(model_->view.vod_all); // Circle only exits the letters.
+    EXPECT_EQ(model_->view.vod_focus, 2);
+    EXPECT_TRUE(model_->view.vod_all);
+    move(Direction::right);
+    move(Direction::left);
+    press(Action::confirm); // Cross jumps to B
+    EXPECT_EQ(model_->view.vod_focus, 1);
     press(Action::back);
     EXPECT_FALSE(model_->view.vod_all); // The next Circle returns to categories.
 }
@@ -2561,44 +2567,110 @@ TEST_F(AppTest, RightFromTheLastColumnLeadsOntoTheLetters)
     EXPECT_TRUE(app_->on_letters());
     EXPECT_EQ(position(), 4); // nothing moved yet: Alder 2 is under A
 
-    // Down goes to the next letter that has channels: C, then M, then T.
-    move(Direction::down);
+    // Right goes to the next letter that has channels, C; Cross jumps there and closes.
+    move(Direction::right);
+    EXPECT_EQ(position(), 4); // the list waits for Cross
+    press(Action::confirm);
+    EXPECT_FALSE(app_->on_letters());
     EXPECT_EQ(position(), model_->letter_start(3));
     EXPECT_EQ(model_->channel(model_->visible(static_cast<unsigned>(position()))).name, "Cedar 0");
-    move(Direction::down);
-    EXPECT_EQ(position(), model_->letter_start(13));
-    move(Direction::down);
-    EXPECT_EQ(position(), model_->letter_start(20));
-    move(Direction::down); // nothing after T
-    EXPECT_EQ(position(), model_->letter_start(20));
-    move(Direction::up);
-    EXPECT_EQ(position(), model_->letter_start(13));
 
+    // Down goes to the next row's nearest letter: from C to M, then T, and no further.
+    for (int i = 0; i < 6 && !app_->on_letters(); ++i)
+        move(Direction::right);
+    ASSERT_TRUE(app_->on_letters());
+    move(Direction::down);
+    move(Direction::down);
+    move(Direction::down); // nothing after T
+    move(Direction::up);
     // Cross on a letter does not play: it hands the focus to its channels.
     press(Action::confirm);
     ptv::PlayRequest request;
     EXPECT_FALSE(model_->take_play_request(&request));
     EXPECT_FALSE(app_->on_letters());
+    EXPECT_EQ(position(), model_->letter_start(13));
     press(Action::confirm);
     ASSERT_TRUE(model_->take_play_request(&request));
     EXPECT_EQ(request.channel_name, "Moss 0");
 }
 
-TEST_F(AppTest, CircleAndLeftLeaveTheLetters)
+TEST_F(AppTest, ALetterJumpSurvivesAListChangeInTheSameFrame)
 {
     use_playlist(lettered_playlist());
     for (int i = 0; i < 5; ++i)
         move(Direction::right);
     ASSERT_TRUE(app_->on_letters());
-    move(Direction::up); // '#'
-    EXPECT_EQ(position(), 0);
-    press(Action::back);
+    move(Direction::down); // M
+    // The list is rebuilt just before the frame that jumps (a read taken in by the poll):
+    // the jump stands, the old place does not come back.
+    const unsigned quality = model_->quality();
+    model_->set_quality((quality + 1) % ptv::kQualityCount);
+    model_->set_quality(quality);
+    press(Action::confirm);
     EXPECT_FALSE(app_->on_letters());
-    EXPECT_EQ(app_->tab(), 1);
+    EXPECT_EQ(position(), model_->letter_start(13));
+}
+
+TEST_F(AppTest, ARankedListHasNoRailAndNoLetterJump)
+{
+    use_playlist(lettered_playlist());
+    EXPECT_TRUE(model_->name_ordered());
+    model_->set_group(ptv::Group::recently_added);
+    ASSERT_GT(model_->visible_count(), 5u);
+    EXPECT_FALSE(model_->name_ordered()); // ranked: the rail is not drawn
+    for (int i = 0; i < 4; ++i)
+        move(Direction::right);
+    hui::InputFrame input; // the last column's Right: refused, nothing opens
+    input.connected = true;
+    input.nav = Direction::right;
+    feedback_.clear();
+    app_->update(input, kDt, feedback_);
+    EXPECT_FALSE(app_->on_letters());
+    EXPECT_TRUE(std::any_of(feedback_.cues.begin(), feedback_.cues.end(),
+                            [](const auto &cue) { return cue.cue == hui::audio::Cue::error; }));
+    EXPECT_TRUE(std::none_of(feedback_.cues.begin(), feedback_.cues.end(),
+                             [](const auto &cue) { return cue.cue == hui::audio::Cue::open; }));
+    model_->set_group(ptv::Group::all);
+    EXPECT_TRUE(model_->name_ordered());
+}
+
+TEST_F(AppTest, OneLetterIsNoJumpAndTheEdgeRefuses)
+{
+    // Every channel of the test list is under C.
+    for (int i = 0; i < 4; ++i)
+        move(Direction::right);
+    ASSERT_EQ(position(), 4);
+    const int before = cues_;
+    hui::InputFrame input;
+    input.connected = true;
+    input.nav = Direction::right;
+    feedback_.clear();
+    app_->update(input, kDt, feedback_);
+    EXPECT_FALSE(app_->on_letters());
+    EXPECT_EQ(position(), 4);
+    EXPECT_TRUE(std::any_of(feedback_.cues.begin(), feedback_.cues.end(),
+                            [](const auto &cue) { return cue.cue == hui::audio::Cue::error; }));
+    (void)before;
+}
+
+TEST_F(AppTest, CircleLeavesTheLettersAndLeftStaysInThem)
+{
+    use_playlist(lettered_playlist());
     for (int i = 0; i < 5; ++i)
         move(Direction::right);
     ASSERT_TRUE(app_->on_letters());
+    move(Direction::left); // '#'
+    EXPECT_EQ(position(), 4);
+    press(Action::back); // one layer: the list where it was, the tab kept
+    EXPECT_FALSE(app_->on_letters());
+    EXPECT_EQ(app_->tab(), 1);
+    EXPECT_EQ(position(), 4);
+    move(Direction::right);
+    ASSERT_TRUE(app_->on_letters());
     move(Direction::left);
+    move(Direction::left); // at '#': Left and Right never close anything
+    EXPECT_TRUE(app_->on_letters());
+    press(Action::back);
     EXPECT_FALSE(app_->on_letters());
     // A held Right stops at the end of the row instead of slipping onto them.
     hui::InputFrame input;
@@ -2717,16 +2789,16 @@ TEST_F(AppTest, AListOfMoreThanAHundredThousandChannelsIsOneScreenAtATime)
     const int after_pages = position();
     EXPECT_GT(after_pages, 100000);
 
-    // The letters: from the last column onto the rail, then to another letter.
+    // The letters: from the last column onto the letter jump, then to another letter.
     for (int i = 0; i < 6 && !app_->on_letters(); ++i)
         move(Direction::right);
     ASSERT_TRUE(app_->on_letters());
     const int letter = model_->letter_at(static_cast<unsigned>(position()));
-    move(Direction::up);
+    move(Direction::left);
+    press(Action::confirm);
     idle(30);
     EXPECT_EQ(model_->letter_at(static_cast<unsigned>(position())), letter - 1);
     EXPECT_EQ(position(), model_->letter_start(letter - 1));
-    press(Action::back);
 
     // A search narrows it and the grid follows.
     model_->set_query("net 077777");
@@ -3696,7 +3768,7 @@ TEST_F(FocusRing, ExactlyOneRingPerFrame)
     press(Action::back, 40);
     press(Action::back, 40);
     // The letters: the ring goes round the plate, off the tile.
-    make_app();
+    use_playlist(lettered_playlist()); // more than one letter: the jump opens
     for (int i = 0; i < 6 && !app_->on_letters(); ++i)
         move(Direction::right);
     ASSERT_TRUE(app_->on_letters());
@@ -3964,7 +4036,47 @@ TEST_F(FocusRing, HomeKeepsItsColumnAfterPlayback)
     EXPECT_NE(third, second);
 }
 
-TEST_F(FocusRing, FavoritesEmptiedByASearchKeepTheScreenAndBackClearsIt)
+TEST_F(FocusRing, ClearingASearchReturnsToTheOldPlace)
+{
+    move(Direction::down);
+    move(Direction::right);
+    move(Direction::right);
+    const std::string item = model_->view.focused_channel;
+    const int place = position();
+    ASSERT_GT(place, 0);
+    model_->set_query("Channel 4");
+    idle(30);
+    ASSERT_GT(model_->visible_count(), 1u);
+    EXPECT_EQ(position(), 0); // a search opens at its first result
+    move(Direction::right);
+    ASSERT_NE(model_->view.focused_channel, item);
+    press(Action::back); // clears it
+    ASSERT_TRUE(model_->query().empty());
+    EXPECT_EQ(model_->view.focused_channel, item);
+    EXPECT_EQ(position(), place);
+}
+
+TEST_F(FocusRing, HomesFavoritesFollowAStarGivenInLiveTv)
+{
+    model_->view.tab = 0;
+    make_app();
+    ASSERT_EQ(app_->tab(), 0);
+    press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 1);
+    move(Direction::right);
+    const std::string starred = model_->view.focused_channel;
+    press(Action::west);
+    ASSERT_TRUE(model_->is_favorite(model_->channel(model_->visible(1))));
+    press(Action::page_prev);
+    ASSERT_EQ(app_->tab(), 0);
+    move(Direction::right); // the Favorites column
+    press(Action::confirm, 120);
+    ptv::PlayRequest request;
+    ASSERT_TRUE(model_->take_play_request(&request));
+    EXPECT_EQ(request.channel_id, starred);
+}
+
+TEST_F(FocusRing, FavoritesEmptiedByASearchLeaveTheTabBarAndBackClearsIt)
 {
     model_->toggle_favorite(model_->visible(3));
     model_->set_query("nothing is called this");
@@ -3973,7 +4085,8 @@ TEST_F(FocusRing, FavoritesEmptiedByASearchKeepTheScreenAndBackClearsIt)
     press(Action::page_next);
     ASSERT_EQ(app_->tab(), 3);
     ASSERT_EQ(model_->visible_count(), 0u);
-    EXPECT_FALSE(app_->tabs_focused());
+    EXPECT_TRUE(app_->tabs_focused()); // nothing on the screen to hold the ring
+    EXPECT_EQ(rings(), 1u) << where();
     press(Action::back);
     EXPECT_TRUE(model_->query().empty());
     EXPECT_EQ(model_->visible_count(), 1u);
@@ -4078,6 +4191,51 @@ TEST_F(FocusRing, AHiddenChannelHandsTheFocusToItsNeighbour)
     idle(30);
     EXPECT_EQ(model_->view.focused_channel, next); // not the first: no search changed
     EXPECT_EQ(position(), 4);
+}
+
+TEST_F(FocusRing, AnEmptySearchLeavesOneFocus)
+{
+    // Live TV: a search that matches nothing puts the focus on the chips, where arrows work.
+    move(Direction::right);
+    model_->set_query("Quillwort Nowhere");
+    idle(30);
+    ASSERT_EQ(model_->visible_count(), 0u);
+    EXPECT_EQ(rings(), 1u) << where();
+    EXPECT_FALSE(app_->tabs_focused());
+    const auto group = model_->group();
+    move(Direction::right);
+    EXPECT_NE(model_->group(), group); // the chips answer the arrows
+    move(Direction::left);
+    EXPECT_EQ(rings(), 1u) << where();
+    // Back clears the search; the chips the viewer used keep the focus, over a full list.
+    press(Action::back, 30);
+    EXPECT_FALSE(model_->narrowed());
+    EXPECT_GT(model_->visible_count(), 0u);
+    EXPECT_EQ(rings(), 1u) << where();
+    move(Direction::down);
+    EXPECT_EQ(position(), 1); // the grid, where it was before the search
+    EXPECT_EQ(rings(), 1u) << where();
+    // A search that matches nothing and is cleared untouched gives the grid its focus back.
+    model_->set_query("Quillwort Nowhere");
+    idle(30);
+    model_->clear_narrowing();
+    idle(30);
+    EXPECT_EQ(rings(), 1u) << where();
+    move(Direction::right);
+    EXPECT_EQ(position(), 2);
+    // Favorites: no chips there, so the tab bar has the focus, and Back there clears it.
+    model_->toggle_favorite(model_->visible(3));
+    model_->view.tab = 3;
+    make_app();
+    ASSERT_FALSE(app_->tabs_focused());
+    model_->set_query("Quillwort Nowhere");
+    idle(30);
+    EXPECT_EQ(rings(), 1u) << where();
+    EXPECT_TRUE(app_->tabs_focused());
+    press(Action::back, 30);
+    EXPECT_FALSE(model_->narrowed());
+    EXPECT_FALSE(app_->tabs_focused());
+    EXPECT_EQ(rings(), 1u) << where();
 }
 
 TEST_F(FocusRing, TriangleSearchesFromAnEmptyFavoritesList)

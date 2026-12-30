@@ -2988,6 +2988,7 @@ TEST_F(VodTest, ControllerFiltersByProviderGenreAndYearSortsAndOpensDetails)
     move(hui::Direction::right);
     move(hui::Direction::right);
     EXPECT_EQ(model.view.vod_sort, 3); // Newest year
+    EXPECT_EQ(screen.result_titles().front(), "Beta");
     press(hui::Action::confirm);
     press(hui::Action::west);
     EXPECT_TRUE(screen.details_open());
@@ -2997,7 +2998,7 @@ TEST_F(VodTest, ControllerFiltersByProviderGenreAndYearSortsAndOpensDetails)
     press(hui::Action::confirm);
     ptv::PlayRequest request;
     ASSERT_TRUE(model.take_play_request(&request));
-    EXPECT_EQ(request.channel_name, "Beta");
+    EXPECT_EQ(request.channel_name, "Alpha"); // each sort kept the focused title
     model.close();
 }
 
@@ -3625,14 +3626,16 @@ TEST_F(VodTest, PosterGridNavigatesRowsAndIncompleteLastRow)
     {
         if (i)
             titles += ",";
-        titles += "{\"stream_id\":" + std::to_string(i + 100) + ",\"name\":\"Film " +
-                  std::to_string(i) + "\",\"container_extension\":\"mp4\"}";
+        titles += "{\"stream_id\":" + std::to_string(i + 100) + ",\"name\":\"" +
+                  (i < 7 ? "Fen " : "Gorse ") + std::to_string(i) +
+                  "\",\"container_extension\":\"mp4\"}";
     }
     response("get_vod_streams", titles + "]");
     ptv::Model model(dir);
     ASSERT_TRUE(model.open());
     model.view.vod_kind = static_cast<int>(ptv::VodKind::movies);
     model.view.vod_all = true;
+    model.view.vod_sort = 1; // the letter jump is for a list sorted by title
     hui::ui::Fonts fonts;
     ptv::UiSession ui_session;
     ptv::Shared shared(model, ui_session, fonts, {});
@@ -3664,8 +3667,11 @@ TEST_F(VodTest, PosterGridNavigatesRowsAndIncompleteLastRow)
     move(hui::Direction::right);
     EXPECT_EQ(model.view.vod_focus, 12);
     EXPECT_TRUE(screen.on_letters());
-    move(hui::Direction::left);
+    move(hui::Direction::left); // inside the letter jump: Left never closes it
+    EXPECT_TRUE(screen.on_letters());
+    ASSERT_TRUE(screen.back());
     EXPECT_FALSE(screen.on_letters());
+    EXPECT_EQ(model.view.vod_focus, 12);
     move(hui::Direction::up);
     EXPECT_EQ(model.view.vod_focus, 7);
     model.close();
@@ -3701,7 +3707,28 @@ TEST_F(VodTest, AlphabetRailWorksForMoviesAndShowsAndSkipsEmptyLetters)
         ASSERT_TRUE(settle(model));
         screen.update();
         ASSERT_EQ(screen.result_count(), names.size());
+        EXPECT_EQ(screen.result_titles().front(), "Zulu"); // newest first
+        // Newest first: no rail, the letters are not together. The edge still opens the
+        // letter jump, over the list in title order; Back leaves it newest first again.
+        EXPECT_FALSE(screen.rail_shown());
+        hui::ui::Feedback probe;
+        for (int i = 0; i < 5; ++i)
+        {
+            hui::InputFrame input;
+            input.nav = hui::Direction::right;
+            screen.handle(input, probe);
+        }
+        ASSERT_TRUE(screen.on_letters());
+        EXPECT_EQ(model.view.vod_sort, 1);
+        EXPECT_TRUE(screen.rail_shown());
+        EXPECT_EQ(screen.result_titles().front(), "007 Mission");
+        ASSERT_TRUE(screen.back());
+        EXPECT_EQ(model.view.vod_sort, 0);
         EXPECT_EQ(screen.result_titles().front(), "Zulu");
+        model.view.vod_sort = 1;
+        model.view.vod_focus = 0;
+        screen.enter();
+        screen.update();
         hui::ui::Feedback feedback;
         const auto move = [&](hui::Direction direction)
         {
@@ -3709,31 +3736,38 @@ TEST_F(VodTest, AlphabetRailWorksForMoviesAndShowsAndSkipsEmptyLetters)
             input.nav = direction;
             screen.handle(input, feedback);
         };
+        EXPECT_EQ(screen.result_titles(),
+                  (std::vector<std::string>{"007 Mission", "日本ドラマ", "alpha", "bravo", "Éclair",
+                                            "Zulu"}));
         for (int i = 0; i < 5; ++i)
             move(hui::Direction::right);
         ASSERT_TRUE(screen.on_letters());
         EXPECT_FALSE(screen.at_top());
         EXPECT_EQ(model.view.vod_sort, 1);
-        EXPECT_EQ(model.view.vod_focus, 0); // The focused numeric title survives the reorder.
-        EXPECT_EQ(screen.result_titles(),
-                  (std::vector<std::string>{"007 Mission", "日本ドラマ", "alpha", "bravo", "Éclair",
-                                            "Zulu"}));
-        move(hui::Direction::up); // '#' is the first group.
-        EXPECT_EQ(model.view.vod_focus, 0);
+        EXPECT_EQ(model.view.vod_focus, 4);  // Éclair: the list stays where it was
+        EXPECT_EQ(screen.letter_focus(), 5); // E, including accented letters
+        move(hui::Direction::left);
+        EXPECT_EQ(screen.letter_focus(), 2); // B
+        move(hui::Direction::left);
+        EXPECT_EQ(screen.letter_focus(), 1); // A
+        move(hui::Direction::left);
+        EXPECT_EQ(screen.letter_focus(), 0); // '#' is the first group
+        move(hui::Direction::left);
+        EXPECT_EQ(screen.letter_focus(), 0);
+        move(hui::Direction::right);
+        move(hui::Direction::right);
+        move(hui::Direction::right);
+        EXPECT_EQ(screen.letter_focus(), 5);
+        move(hui::Direction::right); // Z is on another row: the row's end stops here
+        EXPECT_EQ(screen.letter_focus(), 5);
         move(hui::Direction::down);
-        EXPECT_EQ(model.view.vod_focus, 2); // A
-        move(hui::Direction::down);
-        EXPECT_EQ(model.view.vod_focus, 3); // B
-        move(hui::Direction::down);
-        EXPECT_EQ(model.view.vod_focus, 4); // E, including accented letters
-        move(hui::Direction::down);
-        EXPECT_EQ(model.view.vod_focus, 5); // Z
-        move(hui::Direction::down);
-        EXPECT_EQ(model.view.vod_focus, 5);
+        EXPECT_EQ(screen.letter_focus(), 26); // Z
+        EXPECT_EQ(model.view.vod_focus, 4);   // the list waits for Cross
         hui::InputFrame confirm;
         confirm.pressed = hui::action_bit(hui::Action::confirm);
         screen.handle(confirm, feedback);
         EXPECT_FALSE(screen.on_letters());
+        EXPECT_EQ(model.view.vod_focus, 5); // Zulu
         EXPECT_EQ(model.view.vod_kind, static_cast<int>(kind));
         ptv::PlayRequest request;
         EXPECT_FALSE(model.take_play_request(&request));
@@ -3772,6 +3806,7 @@ TEST_F(VodTest, AlphabetRailStaysWithinNestedMovieAndShowCategories)
         ASSERT_TRUE(model.hide_category("Genres / Hidden", true));
         model.view.vod_kind = static_cast<int>(kind);
         model.view.vod_category = "Genres";
+        model.view.vod_sort = 1;
         hui::ui::Fonts fonts;
         ptv::UiSession ui_session;
         ptv::Shared shared(model, ui_session, fonts, {});
@@ -3797,14 +3832,17 @@ TEST_F(VodTest, AlphabetRailStaysWithinNestedMovieAndShowCategories)
         move(hui::Direction::right);
         move(hui::Direction::right); // Hidden remains available for restoring the category.
         ASSERT_TRUE(screen.on_letters());
-        EXPECT_EQ(model.view.vod_focus, 1); // Comedy; the hidden category is not a letter target.
-        move(hui::Direction::down);
-        EXPECT_EQ(model.view.vod_focus, 2); // Drama
-        move(hui::Direction::down);
-        EXPECT_EQ(model.view.vod_focus, 2);
-        move(hui::Direction::up);
-        EXPECT_EQ(model.view.vod_focus, 1); // Comedy
-        confirm();                          // Return to the category without opening it yet.
+        EXPECT_EQ(model.view.vod_focus, 3);  // the list stays on the hidden category
+        EXPECT_EQ(screen.letter_focus(), 3); // which is no letter's: the jump opens on C
+        move(hui::Direction::right);
+        EXPECT_EQ(screen.letter_focus(), 4); // Drama
+        move(hui::Direction::right);
+        EXPECT_EQ(screen.letter_focus(), 4);
+        move(hui::Direction::left);
+        EXPECT_EQ(screen.letter_focus(), 3); // Comedy
+        confirm();                           // Return to the category without opening it yet.
+        EXPECT_FALSE(screen.on_letters());
+        EXPECT_EQ(model.view.vod_focus, 1);
         EXPECT_EQ(model.view.vod_category, "Genres");
         confirm();
         ASSERT_EQ(model.view.vod_category, "Genres / Comedy");
@@ -3812,10 +3850,13 @@ TEST_F(VodTest, AlphabetRailStaysWithinNestedMovieAndShowCategories)
         for (int i = 0; i < 4; ++i)
             move(hui::Direction::right);
         ASSERT_TRUE(screen.on_letters());
+        EXPECT_EQ(screen.letter_focus(), 26); // Zulu
         move(hui::Direction::up);
-        EXPECT_EQ(model.view.vod_focus, 2); // Beta; nothing from Drama or Other.
-        move(hui::Direction::up);
-        EXPECT_EQ(model.view.vod_focus, 1); // Alpha; Browse all is not indexed.
+        EXPECT_EQ(screen.letter_focus(), 2); // Beta; nothing from Drama or Other.
+        move(hui::Direction::left);
+        EXPECT_EQ(screen.letter_focus(), 1); // Alpha; Browse all is not indexed.
+        move(hui::Direction::left);
+        EXPECT_EQ(screen.letter_focus(), 1);
         EXPECT_TRUE(screen.back());
         EXPECT_FALSE(screen.on_letters());
         EXPECT_EQ(model.view.vod_category, "Genres / Comedy");
@@ -3845,10 +3886,12 @@ TEST_F(VodTest, AlphabetRailUsesFilteredTitlesAndDoesNotReorderEpisodes)
         input.nav = direction;
         screen.handle(input, feedback);
     };
+    model.view.vod_sort = 1;
+    screen.enter();
+    screen.update();
     move(hui::Direction::right);
-    ASSERT_TRUE(screen.on_letters());
-    move(hui::Direction::down);
-    EXPECT_EQ(model.view.vod_focus, 0); // Beta is outside the search.
+    EXPECT_FALSE(screen.on_letters()); // one letter, Alpha's: Beta is outside the search
+    EXPECT_EQ(model.view.vod_focus, 0);
     ASSERT_TRUE(model.hide_category("US", true));
     screen.update();
     EXPECT_EQ(screen.result_count(), 0u);
@@ -3871,6 +3914,352 @@ TEST_F(VodTest, AlphabetRailUsesFilteredTitlesAndDoesNotReorderEpisodes)
     EXPECT_EQ(model.view.vod_sort, 0);
     EXPECT_EQ(screen.result_titles(), episodes);
     model.close();
+}
+
+// Thirty invented films, five under each of A to F, in two categories taken in turn.
+// dated: each film has a date added, so newest first is not the order of titles.
+std::string lettered_films(bool dated = false)
+{
+    std::string titles = "[";
+    const char *words[] = {"Aspen", "Birch", "Cedar", "Dune", "Elm", "Fern"};
+    for (int i = 0; i < 30; ++i)
+    {
+        if (i)
+            titles += ",";
+        titles += "{\"stream_id\":" + std::to_string(300 + i) + ",\"name\":\"" + words[i / 5] +
+                  " " + std::to_string(i % 5) +
+                  "\",\"category_id\":" + std::to_string(i % 2 == 0 ? 2 : 3) +
+                  (dated ? ",\"added\":" + std::to_string(2000 + (i * 7) % 30) : std::string()) +
+                  ",\"container_extension\":\"mp4\"}";
+    }
+    return titles + "]";
+}
+
+class VodLists : public VodTest
+{
+  protected:
+    void SetUp() override
+    {
+        VodTest::SetUp();
+        response(
+            "get_vod_categories",
+            R"([{"category_id":2,"category_name":"Coast"},{"category_id":3,"category_name":"Inland"}])");
+        response("get_vod_streams", lettered_films(dated_));
+        model = std::make_unique<ptv::Model>(dir);
+        ASSERT_TRUE(model->open());
+        model->view.vod_kind = static_cast<int>(ptv::VodKind::movies);
+        model->view.vod_all = true;
+        model->view.vod_sort = sort_;
+        shared = std::make_unique<ptv::Shared>(*model, ui_session, fonts, ptv::Settings{});
+        screen = std::make_unique<ptv::VodScreen>(*shared);
+        screen->enter();
+        ASSERT_TRUE(settle(*model));
+        frame();
+        ASSERT_EQ(screen->result_count(), 30u);
+    }
+    void TearDown() override
+    {
+        screen.reset();
+        shared.reset();
+        model->close();
+        model.reset();
+        VodTest::TearDown();
+    }
+    void frame(int frames = 1)
+    {
+        for (int i = 0; i < frames; ++i)
+            screen->update(1.0f / 60.0f);
+    }
+    void input(const hui::InputFrame &in)
+    {
+        feedback.clear();
+        screen->handle(in, feedback);
+        frame();
+    }
+    void move(hui::Direction direction)
+    {
+        hui::InputFrame in;
+        in.nav = direction;
+        input(in);
+    }
+    void press(hui::Action action)
+    {
+        hui::InputFrame in;
+        in.pressed = hui::action_bit(action);
+        in.held = in.pressed;
+        input(in);
+    }
+    std::string focused_title() const
+    {
+        return screen->result_titles()[static_cast<std::size_t>(model->view.vod_focus)];
+    }
+    bool played(hui::audio::Cue cue) const
+    {
+        return std::any_of(feedback.cues.begin(), feedback.cues.end(),
+                           [&](const auto &event) { return event.cue == cue; });
+    }
+    // The edge of the grid at the end of the second row, settled.
+    void last_column_of_row_two()
+    {
+        for (int i = 0; i < 4; ++i)
+            move(hui::Direction::right);
+        move(hui::Direction::down);
+        frame(90);
+    }
+    void bump_the_model()
+    {
+        const unsigned quality = model->quality();
+        model->set_quality((quality + 1) % ptv::kQualityCount);
+        model->set_quality(quality);
+    }
+    bool dated_ = false;
+    int sort_ = 1;
+    hui::ui::Fonts fonts;
+    ptv::UiSession ui_session;
+    std::unique_ptr<ptv::Model> model;
+    std::unique_ptr<ptv::Shared> shared;
+    std::unique_ptr<ptv::VodScreen> screen;
+    hui::ui::Feedback feedback;
+};
+
+// Newest first: each film has a date.
+class DatedVodLists : public VodLists
+{
+  protected:
+    void SetUp() override
+    {
+        dated_ = true;
+        sort_ = 0;
+        VodLists::SetUp();
+    }
+};
+
+// A list without dates under the default sort: already in title order.
+class UndatedVodLists : public VodLists
+{
+  protected:
+    void SetUp() override
+    {
+        sort_ = 0;
+        VodLists::SetUp();
+    }
+};
+
+TEST_F(VodLists, TheLetterJumpLeavesTheScrollAndAListChangeLeavesAGlide)
+{
+    // The last column, row 2 at the top of the view (down to row 3, then up a row).
+    for (int i = 0; i < 4; ++i)
+        move(hui::Direction::right);
+    for (int i = 0; i < 3; ++i)
+        move(hui::Direction::down);
+    move(hui::Direction::up);
+    frame(90);
+    const int focus = model->view.vod_focus;
+    const float scroll = screen->grid_top();
+    move(hui::Direction::right); // the last column: the letter jump
+    ASSERT_TRUE(screen->on_letters());
+    frame(90);
+    EXPECT_EQ(screen->grid_top(), scroll);
+    ASSERT_TRUE(screen->back());
+    frame(90);
+    EXPECT_FALSE(screen->on_letters());
+    EXPECT_EQ(model->view.vod_focus, focus);
+    EXPECT_EQ(screen->grid_top(), scroll);
+    EXPECT_EQ(model->view.vod_sort, 1);
+
+    // A glide under way, then the model changes (a sync): the glide goes on, not snapped.
+    move(hui::Direction::down); // row 3: still in view
+    frame(90);
+    move(hui::Direction::down); // row 4: the view scrolls
+    const float gliding = screen->grid_top();
+    const unsigned quality = model->quality();
+    model->set_quality((quality + 1) % ptv::kQualityCount);
+    model->set_quality(quality);
+    frame();
+    const float after = screen->grid_top();
+    frame(90);
+    const float settled = screen->grid_top();
+    ASSERT_NE(gliding, settled);
+    EXPECT_NE(after, settled);
+    EXPECT_LT(std::abs(after - gliding), std::abs(settled - gliding));
+}
+
+TEST_F(VodLists, ClearingASearchReturnsToTheSameTitleOrItsNeighbour)
+{
+    for (int i = 0; i < 2; ++i)
+        move(hui::Direction::down);
+    move(hui::Direction::right);
+    move(hui::Direction::right);
+    const std::string title = focused_title();
+    ASSERT_EQ(title, "Cedar 2");
+    // A search, cleared some other way than Back: the same title, by what it is, not where.
+    model->view.vod_query = "Birch";
+    screen->enter();
+    frame();
+    EXPECT_EQ(model->view.vod_focus, 0); // a search opens at its first result
+    model->view.vod_query.clear();
+    ASSERT_TRUE(model->hide_category("Inland", true)); // the list shrinks above it
+    screen->enter();
+    frame();
+    EXPECT_EQ(focused_title(), title);
+    ASSERT_TRUE(model->hide_category("Inland", false));
+    screen->enter();
+    frame();
+    ASSERT_EQ(focused_title(), title);
+
+    // The title gone while the search was on: its neighbour, not the first title.
+    model->view.vod_query = "Dune";
+    screen->enter();
+    frame();
+    model->view.vod_query.clear();
+    ASSERT_TRUE(model->hide_category("Coast", true)); // Cedar 2 is on the coast
+    screen->enter();
+    frame();
+    const std::string neighbour = focused_title();
+    EXPECT_TRUE(neighbour == "Cedar 1" || neighbour == "Cedar 3") << neighbour;
+}
+
+TEST_F(VodLists, KeepsItsPlaceLeavingTheListAndComingBack)
+{
+    for (int i = 0; i < 3; ++i)
+        move(hui::Direction::down);
+    move(hui::Direction::right);
+    const std::string title = focused_title();
+    ASSERT_TRUE(screen->back()); // to the categories, Browse all in focus
+    frame();
+    EXPECT_FALSE(model->view.vod_all);
+    EXPECT_EQ(model->view.vod_focus, 0);
+    press(hui::Action::confirm); // Browse all again
+    frame();
+    ASSERT_TRUE(model->view.vod_all);
+    EXPECT_EQ(focused_title(), title);
+}
+
+TEST_F(VodLists, PagesSoundAsLiveTvsDo)
+{
+    press(hui::Action::jump_next);
+    EXPECT_EQ(model->view.vod_focus, 10);
+    EXPECT_TRUE(played(hui::audio::Cue::tab));
+    EXPECT_FALSE(played(hui::audio::Cue::focus)); // one cue, the grid's
+    press(hui::Action::jump_next);
+    press(hui::Action::jump_next);
+    ASSERT_EQ(model->view.vod_focus, 29);
+    press(hui::Action::jump_next); // at the end: a refusal
+    EXPECT_EQ(model->view.vod_focus, 29);
+    EXPECT_TRUE(played(hui::audio::Cue::error));
+    // The bottom row's Down refuses too, as in Live TV.
+    move(hui::Direction::down);
+    EXPECT_TRUE(played(hui::audio::Cue::error));
+}
+
+TEST_F(VodLists, AJumpAndAMoveSurviveAListChangeInTheSameFrame)
+{
+    last_column_of_row_two();
+    move(hui::Direction::right);
+    ASSERT_TRUE(screen->on_letters());
+    move(hui::Direction::right); // B to D
+    move(hui::Direction::right);
+    const int letter = screen->letter_focus();
+    // The list is rebuilt in the frame that jumps: the jump stands.
+    bump_the_model();
+    press(hui::Action::confirm);
+    EXPECT_FALSE(screen->on_letters());
+    EXPECT_EQ(focused_title()[0], ptv::letter_char(letter));
+    // And a plain move, the same way.
+    const int focus = model->view.vod_focus;
+    bump_the_model();
+    move(hui::Direction::right);
+    EXPECT_EQ(model->view.vod_focus, focus + 1);
+}
+
+TEST_F(VodLists, AListReplacedBeforeTheFrameIsNotReadThroughItsOldRows)
+{
+    for (int i = 0; i < 3; ++i)
+        press(hui::Action::jump_next);
+    ASSERT_EQ(model->view.vod_focus, 29);
+    // The library takes in a shorter list; the screen's rows still name the old one's titles
+    // when the next input comes, before the frame that would sync.
+    response("get_vod_streams",
+             R"([{"stream_id":901,"name":"Gale 0","category_id":2,"container_extension":"mp4"},)"
+             R"({"stream_id":902,"name":"Gale 1","category_id":3,"container_extension":"mp4"}])");
+    model->vod().select(ptv::VodKind::movies, {}, true);
+    ASSERT_TRUE(settle(*model));
+    ASSERT_EQ(model->vod().catalog().size(), 2u) << model->vod().status();
+    for (const auto direction : {hui::Direction::left, hui::Direction::up})
+    {
+        hui::InputFrame in;
+        in.nav = direction;
+        screen->handle(in, feedback);
+    }
+    frame();
+    EXPECT_EQ(screen->result_count(), 2u);
+    EXPECT_LT(model->view.vod_focus, 2);
+}
+
+TEST_F(DatedVodLists, TheLetterJumpListsByTitleAndBackRestoresTheSortAndThePlace)
+{
+    EXPECT_FALSE(screen->rail_shown());
+    EXPECT_NE(screen->result_titles().front(), "Aspen 0");
+    last_column_of_row_two();
+    const int focus = model->view.vod_focus;
+    const std::string title = focused_title();
+    const float scroll = screen->grid_top();
+    move(hui::Direction::right);
+    ASSERT_TRUE(screen->on_letters());
+    // Title order while it is open, on the same title.
+    EXPECT_EQ(model->view.vod_sort, 1);
+    EXPECT_TRUE(screen->rail_shown());
+    EXPECT_EQ(screen->result_titles().front(), "Aspen 0");
+    EXPECT_EQ(focused_title(), title);
+    EXPECT_EQ(ptv::letter_char(screen->letter_focus()), title[0]);
+    ASSERT_TRUE(screen->back());
+    frame(90);
+    EXPECT_FALSE(screen->on_letters());
+    EXPECT_EQ(model->view.vod_sort, 0);
+    EXPECT_FALSE(screen->rail_shown());
+    EXPECT_EQ(model->view.vod_focus, focus);
+    EXPECT_EQ(focused_title(), title);
+    EXPECT_EQ(screen->grid_top(), scroll);
+}
+
+TEST_F(DatedVodLists, CrossJumpsAndKeepsTheTitleSort)
+{
+    last_column_of_row_two();
+    move(hui::Direction::right);
+    ASSERT_TRUE(screen->on_letters());
+    move(hui::Direction::right);
+    const int letter = screen->letter_focus();
+    press(hui::Action::confirm);
+    EXPECT_FALSE(screen->on_letters());
+    EXPECT_EQ(model->view.vod_sort, 1); // the subtitle says Title A-Z
+    EXPECT_TRUE(screen->rail_shown());
+    EXPECT_EQ(focused_title()[0], ptv::letter_char(letter));
+    EXPECT_EQ(screen->result_titles().front(), "Aspen 0");
+}
+
+TEST_F(DatedVodLists, ASortChangeKeepsTheFocusedTitle)
+{
+    last_column_of_row_two();
+    const std::string title = focused_title();
+    press(hui::Action::r3); // Filter and sort: down to the sort, Title A-Z
+    move(hui::Direction::down);
+    move(hui::Direction::down);
+    move(hui::Direction::right);
+    press(hui::Action::confirm);
+    ASSERT_EQ(model->view.vod_sort, 1);
+    EXPECT_EQ(focused_title(), title);
+}
+
+TEST_F(UndatedVodLists, AListWithoutDatesIsInTitleOrderWithoutASwitch)
+{
+    EXPECT_TRUE(screen->rail_shown());
+    EXPECT_EQ(screen->result_titles().front(), "Aspen 0");
+    last_column_of_row_two();
+    move(hui::Direction::right);
+    ASSERT_TRUE(screen->on_letters());
+    EXPECT_EQ(model->view.vod_sort, 0);
+    ASSERT_TRUE(screen->back());
+    EXPECT_EQ(model->view.vod_sort, 0);
 }
 
 TEST_F(VodTest, SearchChecksInactiveParentalRulesBeforeCappingAndReadsVodWithoutLiveCache)

@@ -8,6 +8,7 @@
 #include "iptv_xtream.h"
 #include "tv/library.hpp"
 
+#include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -55,9 +56,40 @@ void write_guide(std::ostream &out)
     out << "</tv>";
 }
 
+// Invented names for --large, each one different: "Amber Harbor 004211".
+std::string invented(unsigned index)
+{
+    static constexpr const char *kFirst[] = {
+        "Amber",   "Birch",   "Cobalt", "Dune",   "Ember",  "Fable", "Garnet", "Hollow", "Iris",
+        "Juniper", "Kestrel", "Linen",  "Meadow", "Nimbus", "Opal",  "Pebble", "Quill",  "Russet",
+        "Saffron", "Tidal",   "Umber",  "Velvet", "Willow", "Xenon", "Yarrow", "Zephyr"};
+    static constexpr const char *kSecond[] = {"Harbor", "Valley",   "Lantern", "Orchard",
+                                              "Signal", "Meridian", "Current", "Beacon"};
+    char text[64];
+    std::snprintf(text, sizeof(text), "%s %s %06u", kFirst[index % 26], kSecond[index / 26 % 8],
+                  index);
+    return text;
+}
+
+void write_large(std::ostream &out)
+{
+    constexpr unsigned kCount = 55000;
+    for (unsigned i = 0; i < kCount; ++i)
+        out << "#EXTINF:-1 tvg-id=\"large" << i << "\" group-title=\"Large / "
+            << (i % 3 == 0   ? "Sports"
+                : i % 3 == 1 ? "News"
+                             : "Family")
+            << "\"," << invented(i) << "\nhttps://stream.example.invalid/live/large/" << i
+            << ".ts\n";
+    for (unsigned i = 0; i < kCount; ++i)
+        out << "#EXTINF:-1 group-title=\"" << (i % 2 != 0 ? "Drama" : "Family") << "\","
+            << invented(i * 7u + 3u) << " (" << 1990 + i % 36 << ")"
+            << "\nhttps://stream.example.invalid/movie/u/p/large" << i << ".mp4\n";
+}
+
 // Demo channels with logos, a guide and catch-up, films and episodes, then the sample's
 // thousands of channels.
-bool write_playlist(std::ostream &out, const std::string &sample)
+bool write_playlist(std::ostream &out, const std::string &sample, bool large)
 {
     out << "#EXTM3U x-tvg-url=\"" << kGuide << "\"\n";
     for (int i = 0; i < kChannels; ++i)
@@ -91,6 +123,8 @@ bool write_playlist(std::ostream &out, const std::string &sample)
                 out << "#EXTINF:-1 tvg-logo=\"" << kLogo << "\" group-title=\"Documentaries\","
                     << show << " S0" << season << "E0" << episode
                     << "\nhttps://stream.example.invalid/series/u/p/" << ++id << ".mp4\n";
+    if (large)
+        write_large(out);
     std::ifstream in(sample, std::ios::binary);
     std::string header;
     std::getline(in, header);
@@ -101,7 +135,7 @@ bool write_playlist(std::ostream &out, const std::string &sample)
 } // namespace
 
 bool prepare_demo(const std::string &folder, const std::string &sample_playlist,
-                  const std::string &logo)
+                  const std::string &logo, bool large)
 {
     std::error_code error;
     std::filesystem::create_directories(folder, error);
@@ -114,7 +148,8 @@ bool prepare_demo(const std::string &folder, const std::string &sample_playlist,
         out.close();
         ok = ok && !out.fail();
     };
-    save(playlist, [&](std::ostream &out) { ok = write_playlist(out, sample_playlist) && ok; });
+    save(playlist,
+         [&](std::ostream &out) { ok = write_playlist(out, sample_playlist, large) && ok; });
     save(guide, write_guide);
 
     host::reset();

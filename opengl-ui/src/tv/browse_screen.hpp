@@ -5,7 +5,8 @@
 #pragma once
 
 #include "tv/shared.hpp"
-#include "ui/components/grid.hpp"
+#include "tv/widgets/grid.hpp"
+#include "tv/widgets/letter_jump.hpp"
 #include "ui/components/stat.hpp"
 #include "ui/components/tabs.hpp"
 #include "ui/glyphs.hpp"
@@ -64,10 +65,10 @@ class BrowseScreen
     {
         selection_mode_ = value;
     }
-    // The focus is on the letters at the right of the list.
+    // The letter jump is open over the list.
     bool on_letters() const
     {
-        return zone_ == Zone::rail;
+        return letters_.is_open();
     }
 
   private:
@@ -75,13 +76,35 @@ class BrowseScreen
     {
         grid,
         groups,
-        rail, // the letters at the right
+    };
+    // The visible channels, as the grid reads them: only its window.
+    struct Channels final : widgets::WindowSource
+    {
+        explicit Channels(const Model &the_model) : model(the_model)
+        {
+        }
+        std::size_t size_hint() const override;
+        bool row(std::size_t index, widgets::RowView *out) override;
+        void want(std::size_t, std::size_t) override
+        {
+        }
+        const Model &model;
     };
 
     unsigned focused_index() const;
     int current_letter() const;
-    // L2 or R2 this frame: a press, or one more step of a hold.
-    int page_turn(const InputFrame &input, bool *repeat);
+    int count() const
+    {
+        return static_cast<int>(grid_.count());
+    }
+    // Which letters have channels under them, and whether the jump is worth opening.
+    std::array<bool, kLetterCount> leads() const;
+    bool letters_worth_opening() const;
+    // '#' at the end of the rail: the list sorts it after the letters.
+    bool hash_last() const;
+    float rail_y(int letter) const;
+    // The focus moved in handle(): what the next update() keeps when the list changes.
+    void note_focus();
     // The focus went from `before` to where it is: the hero follows, with its
     // hand-over or (in a run of steps) at once.
     void show_focus(int before, bool animate);
@@ -101,13 +124,16 @@ class BrowseScreen
     void remember_focus();
     // The remembered place in the current row, if any. False when there is none.
     bool restore_focus();
-    // Rows between the top of the view and the focused one.
-    int view_offset() const;
-    // Focus on index with `offset` rows above it in the view, as far as the list allows.
-    void place(int index, int offset);
-
     Shared &shared_;
-    ui::GridView grid_;
+    Channels channels_;
+    widgets::Grid grid_;
+    widgets::LetterJump letters_;
+    // Live TV's search was on: when it ends, the list opens where it was before it.
+    bool was_narrowed_ = false;
+    // A search that matched nothing put the focus on the chips: back to the list once it fills.
+    bool emptied_by_search_ = false;
+    // The focused name's scroll, on its tile and in the hero.
+    widgets::Marquee marquee_;
     ui::TabBar groups_;
     // The chips after All and Recent: the provider's own top categories when
     // the source has any, otherwise News, Sports and Kids.
@@ -123,11 +149,7 @@ class BrowseScreen
     std::string seen_search_;
     bool keep_place_ = false; // the list is about to lose the focused channel: stay put
     std::string focused_id_;
-    FocusSpot remembered_; // what remember_focus() last wrote
-    // The row it was written for, to skip building the key when nothing moved.
-    std::int64_t remembered_source_ = -1;
-    int remembered_group_ = -1;
-    std::string remembered_category_;
+    FocusSpot remembered_; // what remember_focus() last wrote, row included
     float age_ = 10.0f;
     // The hero changes hands when the focus moves: the channel that leaves
     // and how far along the hand-over is.
@@ -141,12 +163,6 @@ class BrowseScreen
     // The plate under the letter of the channel in focus glides along the rail.
     tween::Spring rail_y_;
     tween::Spring rail_focus_;
-    // A held L2 or R2 keeps turning pages: which way, for how long, and when
-    // the next page is due.
-    int page_dir_ = 0;
-    float page_hold_ = 0.0f;
-    float page_due_ = 0.0f;
-    bool handled_ = false;
 };
 
 } // namespace ptv

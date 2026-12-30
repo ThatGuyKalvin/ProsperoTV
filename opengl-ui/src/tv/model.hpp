@@ -560,6 +560,11 @@ class Model final : private jobs::Policy
     std::optional<iptv::ChannelView> find(std::string_view channel_id) const;
     // The letter (0 for '#', 1 to 26) the channel at a position is filed under.
     int letter_at(unsigned position) const;
+    // The list is in the order of names: not ranked (Recently added, Most watched) or arranged.
+    bool name_ordered() const
+    {
+        return name_ordered_;
+    }
     // The position of the first channel of that list under a letter, or -1.
     int letter_start(int letter) const
     {
@@ -592,6 +597,11 @@ class Model final : private jobs::Policy
     unsigned revision() const
     {
         return revision_;
+    }
+    // Bumped when favorites or recents change, though the visible list may not (Home reads it).
+    unsigned lists_revision() const
+    {
+        return lists_revision_;
     }
 
     // ---- groups ----
@@ -1311,7 +1321,9 @@ class Model final : private jobs::Policy
     std::vector<std::uint32_t> visible_;
     unsigned visible_count_ = 0;
     std::array<int, kLetterCount> letter_starts_{};
+    bool name_ordered_ = true;
     unsigned revision_ = 0;
+    unsigned lists_revision_ = 0;
     Group group_ = Group::all;
     std::array<unsigned, kGroupCount> group_sizes_{};
 

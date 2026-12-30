@@ -13,10 +13,12 @@ namespace ptv
 {
 void HomeScreen::update()
 {
-    if (revision_ == shared_.model.revision())
+    // A star given in Live TV changes no visible list, only the favorites: Home follows both.
+    if (revision_ == shared_.model.revision() && lists_revision_ == shared_.model.lists_revision())
         return;
     const bool first = revision_ == ~0u;
     revision_ = shared_.model.revision();
+    lists_revision_ = shared_.model.lists_revision();
     std::array<std::string, 3> selected;
     for (unsigned i = 0; i < rows_.size(); ++i)
         if (!rows_[i].empty())
@@ -187,12 +189,6 @@ void HomeScreen::draw(ui::Canvas &canvas) const
                 }
             }
         }
-        if (!rows_[column].empty())
-            ui::text(
-                list, fonts.regular,
-                locale::isolate(locale::number(static_cast<std::uint64_t>(focus_[column] + 1)) +
-                                " / " + locale::number(rows_[column].size())),
-                x, 864, 19, theme.text_muted);
     }
     const auto *source = shared_.model.saved_source(shared_.model.selected_source_id());
     const std::string scope = locale::fill(
