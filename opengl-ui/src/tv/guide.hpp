@@ -7,6 +7,7 @@
 #include "iptv_store.h"
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <map>
 #include <span>
@@ -44,7 +45,20 @@ class Guide
     const Programme *now(std::string_view channel_id, std::int64_t time) const;
     const Programme *next(std::string_view channel_id, std::int64_t time) const;
     bool matches_now(std::string_view channel_id, std::string_view query, std::int64_t time) const;
-    bool save(const std::string &path, const iptv::StoreControl *control = nullptr) const;
+    // Its job's points in a save: rows, every few thousand written; swap, with the new file whole,
+    // false keeps the old one; swapped, before the old one is deleted.
+    struct SaveSteps
+    {
+        std::function<void()> rows;
+        std::function<bool()> swap;
+        std::function<void()> swapped;
+    };
+    // Written beside the old file, which stays readable, then swapped in. A cancel deletes the
+    // new file: nothing is rolled back.
+    bool save(const std::string &path, const iptv::StoreControl *control = nullptr,
+              const SaveSteps &steps = {}) const;
+    // A file an older version was writing in place when it stopped (its journal is still there)
+    // is not read: rolling it back takes minutes on the console. It is downloaded again.
     bool load(const std::string &path, std::uint64_t expected_source,
               const iptv::StoreControl *control = nullptr);
 

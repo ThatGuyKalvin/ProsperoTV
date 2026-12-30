@@ -5,6 +5,8 @@
 #include <sqlite3.h>
 #include <cstdint>
 #include <new>
+#include <string>
+#include <vector>
 
 namespace io_vfs
 {
@@ -16,6 +18,8 @@ inline Counts counts;
 // The write or sync, counted from 1, from which every one fails; 0 for none.
 inline std::uint64_t fail_from = 0;
 inline sqlite3_vfs *real_vfs = nullptr;
+// Every file SQLite opened, journals included.
+inline std::vector<std::string> opened;
 
 struct File
 {
@@ -94,6 +98,8 @@ inline int open(sqlite3_vfs *, const char *name, sqlite3_file *file, int flags, 
     auto *mine = new (file) File{};
     mine->real = reinterpret_cast<sqlite3_file *>(mine + 1);
     mine->real->pMethods = nullptr;
+    if (name)
+        opened.emplace_back(name);
     const int result = real_vfs->xOpen(real_vfs, name, mine->real, flags, out);
     mine->base.pMethods = mine->real->pMethods ? &methods : nullptr;
     return result;
@@ -113,6 +119,7 @@ class Scope
         sqlite3_vfs_register(&vfs_, 1);
         counts = {};
         fail_from = 0;
+        opened.clear();
     }
     ~Scope()
     {

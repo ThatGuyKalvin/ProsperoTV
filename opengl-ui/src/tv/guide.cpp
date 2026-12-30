@@ -293,23 +293,36 @@ void watch(sqlite3 *db, const iptv::StoreControl *control)
             { return cancelled(static_cast<const iptv::StoreControl *>(context)) ? 1 : 0; },
             const_cast<iptv::StoreControl *>(control));
 }
-} // namespace
-bool Guide::save(const std::string &path, const iptv::StoreControl *control) const
+// What a save cut short left: never read, removed by the next save.
+void discard(const std::string &file)
 {
+    std::remove(file.c_str());
+    std::remove((file + "-journal").c_str());
+}
+} // namespace
+bool Guide::save(const std::string &path, const iptv::StoreControl *control,
+                 const SaveSteps &steps) const
+{
+    const auto staging = path + ".new";
+    discard(staging);
+    if (cancelled(control))
+        return false;
     sqlite3 *db = nullptr;
-    if (sqlite3_open(path.c_str(), &db) != SQLITE_OK)
+    if (sqlite3_open_v2(staging.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                        nullptr) != SQLITE_OK)
     {
         sqlite3_close(db);
+        discard(staging);
         return false;
     }
-    sqlite3_busy_timeout(db, 1000);
     watch(db, control);
+    // A new file needs no journal on disk: one in memory, and a single sync at the commit.
     bool ok = sqlite3_exec(db,
-                           "BEGIN IMMEDIATE;CREATE TABLE IF NOT EXISTS info(source INTEGER,saved "
-                           "INTEGER,truncated INTEGER);"
-                           "CREATE TABLE IF NOT EXISTS programmes(channel TEXT,start INTEGER,end "
-                           "INTEGER,title TEXT,description TEXT,catchup_id TEXT);"
-                           "DELETE FROM info;DELETE FROM programmes;",
+                           "PRAGMA page_size=32768;PRAGMA journal_mode=MEMORY;"
+                           "PRAGMA synchronous=FULL;BEGIN IMMEDIATE;"
+                           "CREATE TABLE info(source INTEGER,saved INTEGER,truncated INTEGER);"
+                           "CREATE TABLE programmes(channel TEXT,start INTEGER,end "
+                           "INTEGER,title TEXT,description TEXT,catchup_id TEXT);",
                            nullptr, nullptr, nullptr) == SQLITE_OK;
     {
         Statement info(db, "INSERT INTO info VALUES(?,?,?)");
@@ -324,6 +337,7 @@ bool Guide::save(const std::string &path, const iptv::StoreControl *control) con
             ok = false;
         Statement row(db, "INSERT INTO programmes VALUES(?,?,?,?,?,?)");
         ok = ok && row.p;
+        std::size_t written = 0;
         for (const auto &[id, entries] : channels)
         {
             if (!ok)
@@ -340,23 +354,39 @@ bool Guide::save(const std::string &path, const iptv::StoreControl *control) con
                 row.text(6, p.catchup_id);
                 ok = sqlite3_step(row.p) == SQLITE_DONE;
                 sqlite3_reset(row.p);
+                if (ok && ++written % 4096 == 0)
+                {
+                    if (steps.rows)
+                        steps.rows();
+                    ok = !cancelled(control);
+                }
                 if (!ok)
                     break;
             }
         }
     }
-    if (ok)
-        ok = !cancelled(control) &&
-             sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK;
+    ok = ok && !cancelled(control) &&
+         sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK;
     sqlite3_progress_handler(db, 0, nullptr, nullptr);
+    sqlite3_close(db); // an open transaction ends with it, in memory
+    ok = ok && !cancelled(control) && (!steps.swap || steps.swap()) && !cancelled(control) &&
+         iptv::SwapInStaged(path);
     if (!ok)
-        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
-    sqlite3_close(db);
-    return ok;
+    {
+        discard(staging);
+        return false;
+    }
+    if (steps.swapped)
+        steps.swapped();
+    iptv::RemoveBackup(path); // readers need not wait for it
+    return true;
 }
 bool Guide::load(const std::string &path, std::uint64_t expected_source,
                  const iptv::StoreControl *control)
 {
+    iptv::RestoreSwapped(path);
+    if (iptv::HasJournal(path))
+        return false;
     sqlite3 *db = nullptr;
     if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
     {

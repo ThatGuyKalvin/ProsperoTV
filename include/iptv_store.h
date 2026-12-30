@@ -54,6 +54,9 @@ struct StoreLimits
     bool allow_empty = false;
     // SQLite's whole-file quick_check after the read; off for caches rebuilt on any failure.
     bool quick_check = true;
+    // The caller holds the file's turn (CacheGate): a backup a kill left after a swap goes once
+    // the file reads.
+    bool remove_backup = false;
     const StoreControl *control = nullptr;
 };
 
@@ -94,6 +97,18 @@ struct StoreExtra
 StoreStatus SaveCatalog(const std::string &path, const Catalog &catalog,
                         const StoreLimits &limits = StoreLimits{}, StoreReport *report = nullptr,
                         const StoreExtra &extra = StoreExtra{});
+
+// Puts `path`.new, whole and closed, in place of `path`. The old file and a journal beside it go
+// aside as `path`.bak first, so no journal ever lies beside a file not its own. False keeps the
+// old file and removes the new one. Nobody may have either open.
+bool SwapInStaged(const std::string &path);
+// The backup SwapInStaged left, and its journal; it may be open by nobody.
+void RemoveBackup(const std::string &path);
+// After a crash in or just after SwapInStaged: with no file at `path`, the backup takes its
+// place, its journal first; with one, a backup still there is removed.
+void RestoreSwapped(const std::string &path);
+// A journal beside the file: a write in place was cut short.
+bool HasJournal(const std::string &path);
 
 StoreStatus LoadCatalog(const std::string &path, Catalog *catalog,
                         const StoreLimits &limits = StoreLimits{}, StoreReport *report = nullptr);

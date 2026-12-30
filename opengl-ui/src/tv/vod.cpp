@@ -1810,7 +1810,10 @@ static bool read_vod_cache(const std::string &path, std::uint64_t source_id, ipt
     const auto started = platform::monotonic_us();
     const bool ok =
         iptv::LoadCatalog(path, catalog,
-                          {.allow_empty = true, .quick_check = false, .control = control},
+                          {.allow_empty = true,
+                           .quick_check = false,
+                           .remove_backup = true, // VodJob::read holds the turn
+                           .control = control},
                           &report) == iptv::StoreStatus::ok &&
         report.catalog_version >= 5 && catalog->source_id == source_id;
     const auto read = platform::monotonic_us();

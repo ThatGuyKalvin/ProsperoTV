@@ -86,7 +86,7 @@ void Model::toggle_recording(std::string_view channel)
     if (index == iptv::Catalog::npos)
         return;
     const auto now = static_cast<std::int64_t>(platform::unix_time());
-    if (const auto *p = guide_.now(channel, now))
+    if (const auto *p = guide().now(channel, now))
     {
         schedule_programme(static_cast<unsigned>(index), *p, true);
         return;

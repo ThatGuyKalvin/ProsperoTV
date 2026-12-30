@@ -489,7 +489,7 @@ std::string Model::search_status() const
            " / " + status_text(ModelStatus::search_shows) + ": " + state(search_shows_) + " / " +
            status_text(ModelStatus::search_guide) + ": " +
            status_text(guide_refreshing() ? ModelStatus::search_guide_loading
-                       : guide_.count()   ? ModelStatus::search_guide_saved
+                       : guide().count()   ? ModelStatus::search_guide_saved
                                           : ModelStatus::search_guide_missing);
 }
 std::string Model::search_empty_text() const
