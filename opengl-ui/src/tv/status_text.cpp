@@ -5,6 +5,7 @@
 #include "tv/i18n.hpp"
 #include "tv/locale_format.hpp"
 #include "tv/model.hpp"
+#include "tv/persisted_text.hpp"
 #include "tv/vod.hpp"
 #include <optional>
 #include <string_view>
@@ -162,6 +163,7 @@ const Key<ModelStatus> kModel[] = {
     {ModelStatus::failure_offline, "The channel may be offline right now."},
     {ModelStatus::already_saved, "This account is already saved as %s."},
     {ModelStatus::verbatim, nullptr}, // the first value, as it is
+    {ModelStatus::saved_source, nullptr},
     {ModelStatus::using_source, "Using %s"},
     {ModelStatus::now_using_source, "Now using %s"},
     {ModelStatus::downloading_source, "Downloading %s"},
@@ -185,7 +187,8 @@ enum class Body : std::uint8_t
 {
     key,  // its own key, or nothing
     arg,  // the first value, as it is
-    job,  // the first value, a job's result
+    job,  // the first value, a failed job's result
+    file, // the first value, a path: its file
     line, // the first line, worded, if there is one
 };
 struct NoticeKey
@@ -221,7 +224,7 @@ const NoticeKey kNotice[] = {
      "Keep ProsperoTV running; the console cannot wake for a program."},
     {NoticeCode::recording_stopping, "Stopping recording", nullptr},
     {NoticeCode::programme_job_removed, "Program job removed", nullptr},
-    {NoticeCode::recording_saved, "Recording saved", nullptr, Body::job},
+    {NoticeCode::recording_saved, "Recording saved", nullptr, Body::file},
     {NoticeCode::recording_failed, "Recording failed", nullptr, Body::job},
     {NoticeCode::programme_starting, "Program starting", nullptr, Body::arg},
     {NoticeCode::recording_conflict, "Recording conflict", nullptr, Body::arg},
@@ -300,39 +303,6 @@ const NoticeKey kNotice[] = {
      "Check the PIN and available storage. Five failed attempts require a 30-second wait."},
 };
 
-// What a scheduled job can say when it ends (recording.cpp, model_recording.cpp, tv_recording.cpp).
-const char *const kJobResults[] = {
-    "Stopping recording",
-    "Missed while the app was closed",
-    "Interrupted when the app closed",
-    "Parental controls locked this program",
-    "This source was removed",
-    "Reminder shown",
-    "Another recording is running",
-    "The source cache is unavailable",
-    "The source changed since this program was scheduled",
-    "This source or channel was removed",
-    "The selected USB drive is unavailable",
-    "Recording",
-    "Recording could not start",
-    "Cannot create recording on the USB drive",
-    "The portal recording address could not be resolved",
-    "USB recording stopped: drive disconnected, full, or file size limit reached",
-    "Recording failed; a partial file was retained",
-    "Recording network initialization failed",
-    "The recording stream could not be opened",
-    "The recording stream returned no media",
-    "The stream or USB recording write failed",
-    "This stream format cannot be recorded",
-    "The stream ended before the recording finished",
-};
-// The jobs database keeps these two in their first spelling.
-constexpr std::pair<const char *, const char *> kSavedSpelling[] = {
-    {"Parental controls locked this programme", "Parental controls locked this program"},
-    {"The source changed since this programme was scheduled",
-     "The source changed since this program was scheduled"},
-};
-
 template <class Code, std::size_t N> const Key<Code> *find(const Key<Code> (&table)[N], Code code)
 {
     for (const auto &key : table)
@@ -396,6 +366,10 @@ std::string status_text(ModelStatus code, const std::vector<std::string> &args)
 }
 std::string status_text(const StatusLine<ModelStatus> &line)
 {
+    if (line.code == ModelStatus::saved_source && line.args.size() == 3)
+        return source_display_name(static_cast<std::int64_t>(digits(line.args[1]).value_or(0)),
+                                   static_cast<int>(digits(line.args[2]).value_or(0)),
+                                   line.args[0]);
     const bool after_problem = line.code == ModelStatus::update_failed_detail;
     auto values = line.args;
     if (!after_problem)
@@ -407,17 +381,6 @@ std::string status_text(const StatusLine<ModelStatus> &line)
     for (const ModelStatus then : line.then)
         text += " " + status_text(then);
     return text;
-}
-std::string job_result_text(const std::string &saved)
-{
-    std::string_view result = saved;
-    for (const auto &[first, now] : kSavedSpelling)
-        if (result == first)
-            result = now;
-    for (const char *text : kJobResults)
-        if (result == text)
-            return tr(text);
-    return locale::isolate(saved); // the recording's path
 }
 NoticeText notice_text(const Notice &notice)
 {
@@ -431,7 +394,8 @@ NoticeText notice_text(const Notice &notice)
         notice.lines.empty() ? std::string{} : status_text(notice.lines.front());
     return {key->title ? std::string(tr(key->title)) : line,
             key->from == Body::arg    ? arg
-            : key->from == Body::job  ? job_result_text(arg)
+            : key->from == Body::file ? file_name_text(arg)
+            : key->from == Body::job  ? job_result_text(3, arg)
             : key->from == Body::line ? line
             : key->body               ? std::string(tr(key->body))
                                       : std::string{}};

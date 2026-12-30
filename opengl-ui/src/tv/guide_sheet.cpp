@@ -6,7 +6,7 @@
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
 #include "tv/platform.hpp"
-#include "tv/status_text.hpp"
+#include "tv/persisted_text.hpp"
 #include <algorithm>
 
 namespace ptv
@@ -314,9 +314,11 @@ void GuideSheet::draw(ui::Canvas &canvas) const
             ui::text(list, face, face.font->fit(label, 24, 1040), 465, y, 24, theme.text);
         }
         if (jobs_ && action_row_ < jobs.size())
-            ui::text(list, fonts.regular,
-                     fonts.regular.font->fit(job_result_text(jobs[action_row_].result), 21, 1040),
-                     460, 760, 21, theme.text_muted);
+            ui::text(
+                list, fonts.regular,
+                fonts.regular.font->fit(
+                    job_result_text(jobs[action_row_].state, jobs[action_row_].result), 21, 1040),
+                460, 760, 21, theme.text_muted);
         const ui::Hint hints[] = {
             {ui::Button::cross, jobs_ ? tr("Remove or stop selected job") : tr("Select")},
             {ui::Button::circle, tr("Back")}};

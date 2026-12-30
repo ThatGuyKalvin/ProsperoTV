@@ -1,6 +1,7 @@
 // ProsperoTV - Server address failover, health, probes and stored URL rewriting.
 // Copyright (C) 2026 ThatGuyKalvin
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "tv/diag.hpp"
 #include "tv/model.hpp"
 #include "tv/source_hosts.hpp"
 #include "tv/vod.hpp"
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <thread>
 
 namespace
@@ -344,6 +346,141 @@ TEST_F(SourceHostsTest, ARefusedSignInNeverMovesOnOrMarksTheAddress)
     EXPECT_NE(hosts[0].health, ptv::HostHealth::unhealthy);
     EXPECT_EQ(hosts[0].last_error, "Refused (401)");
     EXPECT_EQ(hosts[1].health, ptv::HostHealth::unknown);
+}
+
+std::vector<std::string> g_lines;
+std::mutex g_lines_lock; // the workers log too
+void keep_line(const char *line)
+{
+    const std::lock_guard lock(g_lines_lock);
+    g_lines.emplace_back(line);
+}
+
+std::vector<std::string> host_lines()
+{
+    const std::lock_guard lock(g_lines_lock);
+    std::vector<std::string> lines;
+    for (const auto &line : g_lines)
+        if (line.find("[hosts]") != std::string::npos)
+            lines.push_back(line.substr(line.find("[hosts]")));
+    return lines;
+}
+// The app log, with the diagnostic log off.
+class AppLog
+{
+  public:
+    AppLog() : before_(ptv::diag::set_log(keep_line))
+    {
+        ptv::diag::set_enabled(false);
+        const std::lock_guard lock(g_lines_lock);
+        g_lines.clear();
+    }
+    ~AppLog()
+    {
+        ptv::diag::set_log(before_);
+    }
+
+  private:
+    ptv::diag::Sink before_;
+};
+
+TEST_F(SourceHostsTest, TheNumberTheScreenLeavesOutIsLogged)
+{
+    const AppLog log;
+    host::set_host_status(kA, 401);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(settle(model));
+    model.refresh();
+    ASSERT_TRUE(settle(model));
+    ASSERT_TRUE(model.check_source_hosts(3));
+    for (int i = 0; i < 500 && (model.source_hosts_check(3).total != 0 || model.probe_busy()); ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    model.close();
+    // Once, though every request was refused. No address and no login.
+    EXPECT_EQ(host_lines(), std::vector<std::string>{"[hosts] an address failed: Refused (401)"});
+}
+
+TEST(SourceHosts, EveryErrorIsLoggedOnceARun)
+{
+    const AppLog log;
+    ptv::HostRoutes routes;
+    std::vector<ptv::SourceHost> hosts(2);
+    hosts[0].url = kA;
+    hosts[1].url = kB;
+    hosts[1].health = ptv::HostHealth::unhealthy;
+    hosts[1].last_error = "Refused (403)"; // saved by an earlier run, which said it in its own log
+    routes.configure(3, hosts);
+    using Result = ptv::HostRoutes::ProbeResult;
+    for (int i = 0; i < 2; ++i)
+        routes.report_fail(3, kB, 100, "Refused (403)");
+    routes.configure(3, hosts); // the sources were read again
+    routes.report_fail(3, kB, 100, "Refused (403)");
+    for (int i = 0; i < 2; ++i)
+        routes.report_ok(3, kA, 100, true, "Refused (401)");
+    for (int i = 0; i < 2; ++i)
+        routes.report_fail(3, kA, 100, "server error 503");
+    for (int i = 0; i < 2; ++i)
+        routes.report_broke(3, kA, 100, "connection dropped");
+    for (int i = 0; i < 2; ++i)
+        routes.probe_finished({3, kA, false}, Result::failed, 100, "not found (404)");
+    for (int i = 0; i < 2; ++i)
+        routes.probe_finished({3, kA, false}, Result::refused, 100, {});
+    routes.probe_finished({3, kA, false}, Result::offline, 100, "connection refused");
+    EXPECT_EQ(host_lines(),
+              (std::vector<std::string>{"[hosts] an address failed: Refused (403)",
+                                        "[hosts] an address failed: Refused (401)",
+                                        "[hosts] an address failed: server error 503",
+                                        "[hosts] an address failed: connection dropped",
+                                        "[hosts] an address failed: not found (404)",
+                                        "[hosts] an address failed: Sign-in refused"}));
+}
+
+TEST(SourceHosts, AnAddressThatComesAndGoesDoesNotFillTheLog)
+{
+    const AppLog log;
+    ptv::HostRoutes routes;
+    std::vector<ptv::SourceHost> hosts(1);
+    hosts[0].url = kA;
+    routes.configure(3, hosts);
+    using Result = ptv::HostRoutes::ProbeResult;
+    const std::string line = "[hosts] an address failed: ";
+    for (std::uint64_t now = 1000; now < 1600; now += 10)
+    {
+        routes.report_fail(3, kA, now, "timed out");
+        routes.report_fail(3, kA, now, "server error 503");
+        routes.report_ok(3, kA, now, true);
+        routes.probe_finished({3, kA, false}, Result::ok, now, {});
+    }
+    EXPECT_EQ(host_lines(),
+              (std::vector<std::string>{line + "timed out", line + "server error 503"}));
+    // Without a success, time alone does not repeat it.
+    routes.report_fail(3, kA, 9000, "timed out");
+    EXPECT_EQ(host_lines().size(), 2u);
+    routes.report_ok(3, kA, 9000, true);
+    routes.report_fail(3, kA, 9001, "timed out");
+    EXPECT_EQ(host_lines().size(), 3u);
+    routes.probe_finished({3, kA, false}, Result::ok, 20000, {});
+    routes.report_fail(3, kA, 20001, "timed out");
+    EXPECT_EQ(host_lines().size(), 4u);
+}
+
+TEST(SourceHosts, WhatWasLoggedIsNotSomethingToSave)
+{
+    const AppLog log;
+    ptv::HostRoutes routes;
+    std::vector<ptv::SourceHost> hosts(1);
+    hosts[0].url = kA;
+    hosts[0].health = ptv::HostHealth::healthy;
+    hosts[0].last_error = "Refused (401)";
+    hosts[0].last_ok = 1000;
+    routes.configure(3, hosts);
+    routes.report_ok(3, kA, 1001, true, "Refused (401)");
+    EXPECT_EQ(host_lines().size(), 1u);
+    EXPECT_FALSE(routes.has_dirty());
 }
 
 TEST_F(SourceHostsTest, AnOfflineConsoleMarksNothing)

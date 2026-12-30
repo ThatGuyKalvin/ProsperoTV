@@ -310,6 +310,7 @@ struct LastPlayback
     std::string channel_name;
     int result = 0;
     unsigned attempts = 0;
+    bool numbered_episode = false;
 };
 
 struct StorageJob
@@ -436,7 +437,8 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
     const bool model_ready = model.open();
     if (last.result < 0)
         model.report_playback_failure(last.channel_id.c_str(), last.channel_name.c_str(),
-                                      last.result, last.attempts, iptv_player_last_error());
+                                      last.result, last.attempts, iptv_player_last_error(),
+                                      last.numbered_episode);
     say("[TV] menu ready display=%dx%d pad=%d audio=%d sounds=%d keyboard=%d model=%d "
         "catalog=%u in %lld ms",
         display.width(), display.height(), pad_ready ? 1 : 0, audio_ready ? 1 : 0, bank.files,
@@ -1785,6 +1787,7 @@ int main()
             last.channel_id = request.record_channel_result ? request.channel_id : std::string();
             last.channel_name = request.channel_name;
             last.attempts = outcome.attempts;
+            last.numbered_episode = request.numbered_episode;
         }
         iptv_player_media_state_t media{};
         iptv_player_media_state(&media);

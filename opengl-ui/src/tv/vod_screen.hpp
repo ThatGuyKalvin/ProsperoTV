@@ -38,7 +38,8 @@ class VodScreen
         return letters_focused_;
     }
     unsigned result_count() const;
-    std::vector<std::string> result_titles() const; // in the order they are listed
+    std::vector<std::string> result_titles() const;   // in the order they are listed
+    std::vector<std::string> category_titles() const; // as shown
 
   private:
     enum class Kind
@@ -75,6 +76,7 @@ class VodScreen
     bool focused_plays() const;
     Shared &shared_;
     std::vector<Row> rows_;
+    std::string category_text_; // view.vod_category, to show
     unsigned revision_ = ~0u, model_revision_ = ~0u, counts_revision_ = ~0u;
     int top_ = 0;
     std::array<int, kLetterCount> letter_starts_{};

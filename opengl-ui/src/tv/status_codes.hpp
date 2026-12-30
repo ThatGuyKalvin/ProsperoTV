@@ -107,7 +107,8 @@ enum class ModelStatus : std::uint8_t
     search_wait_guide,
     search_no_matches,
     // The channel list and its source.
-    verbatim, // the value, as it is
+    verbatim,     // the value, as it is
+    saved_source, // a source's saved name, its ID and kind
     starting,
     no_source,
     saved_copy,

@@ -31,22 +31,16 @@ constexpr RegisteredKeys kRegisteredKeys[] = {
      "kSubtitleSizes ="},
     {"src/tv/playback_osd.cpp", "kSubtitleColors [ color ]", 1, "src/tv/playback_osd.cpp",
      "kSubtitleColors ="},
-    {"src/tv/sources_screen.cpp", "schedule_name ( schedule )", 1, "src/tv/library.cpp",
-     "schedule_name"},
-    {"src/tv/sources_screen.cpp", "defaults [ source . id - 1 ]", 1, "src/tv/sources_screen.cpp",
-     "defaults ="},
-    {"src/tv/sources_screen.cpp", "pattern", 1, "src/tv/source_hosts.cpp", "failure_text"},
-    {"src/tv/sources_screen.cpp", "error . c_str ( )", 1, "src/tv/source_hosts.cpp",
-     "failure_text"},
-    {"src/tv/sources_screen.cpp", "error . c_str ( )", 1, "src/tv/source_hosts.cpp",
-     "last_error ="},
-    {"src/tv/sources_screen.cpp", "error . c_str ( )", 1, "src/tv/model.cpp", "error ="},
     {"src/tv/vod_screen.cpp", "kSorts [ sort ]", 1, "src/tv/vod_screen.cpp", "kSorts ="},
     {"src/tv/status_text.cpp", "key -> english", 1, "src/tv/status_text.cpp", "kVod ="},
     {"src/tv/status_text.cpp", "key -> english", 1, "src/tv/status_text.cpp", "kModel ="},
     {"src/tv/status_text.cpp", "key -> title", 1, "src/tv/status_text.cpp", "kNotice ="},
     {"src/tv/status_text.cpp", "key -> body", 1, "src/tv/status_text.cpp", "kNotice ="},
-    {"src/tv/status_text.cpp", "text", 1, "src/tv/status_text.cpp", "kJobResults ="},
+    {"src/tv/persisted_text.cpp", "text . english", 2, "src/tv/persisted_text.cpp", "kOutcomes ="},
+    {"src/tv/persisted_text.cpp", "text . english", 2, "src/tv/persisted_text.cpp",
+     "kHostErrors ="},
+    {"src/tv/persisted_text.cpp", "kSlots [ id - 1 ]", 1, "src/tv/persisted_text.cpp", "kSlots ="},
+    {"src/tv/persisted_text.cpp", "kKinds [ kind ]", 1, "src/tv/persisted_text.cpp", "kKinds ="},
 };
 
 // The same for locale::count() and tr_plural(), given anything but two literals. The wordings must
@@ -63,15 +57,21 @@ constexpr RegisteredCounts kRegisteredCounts[] = {
     {"src/tv/locale_format.cpp", "tr_plural ( one , other", 1},
 };
 
-// A scheduled job's results are saved in English: each must be one status_text.cpp words.
-struct JobResults
+// Where English is saved: each takes its texts from persisted_keys.hpp, none written in place.
+struct SavedTexts
 {
-    const char *source, *table;
+    const char *source, *table; // as in RegisteredKeys
 };
-constexpr JobResults kJobResultSources[] = {
+constexpr SavedTexts kSavedTexts[] = {
+    {"src/tv/model.cpp", "finish"},
+    {"src/tv/model.cpp", "error ="},
     {"src/tv/model_recording.cpp", "finish"},
     {"src/tv/recording.cpp", "result_ ="},
     {"ps5/src/tv_recording.cpp", "error ="},
+    {"src/tv/source_hosts.cpp", "failure_text"},
+    {"src/tv/source_hosts.cpp", "last_error ="},
+    {"src/tv/library.cpp", "name ="},
+    {"src/tv/model_library.cpp", "original_source"},
 };
 
 // Names: the same in all nine languages, so they need no row in the tables.

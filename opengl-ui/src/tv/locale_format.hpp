@@ -33,4 +33,6 @@ std::string list_from(std::int64_t unix, std::int64_t now);
 std::string duration(unsigned minutes);
 // In Arabic and Hebrew, a formatted value between FSI and PDI, for joining into other text.
 std::string isolate(const std::string &value);
+// The text without them, to search in.
+std::string without_isolates(std::string text);
 } // namespace ptv::locale

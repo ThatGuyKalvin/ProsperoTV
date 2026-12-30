@@ -7,6 +7,8 @@
 
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
+#include "tv/persisted_text.hpp"
+#include "tv/title_text.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -28,8 +30,12 @@ constexpr float kRowGap = 12.0f;
 
 std::string search_result_line(const Model::SearchResult &result)
 {
+    const auto detail = group_text(result.id, result.detail);
     auto line =
-        result.source_name.empty() ? result.detail : result.source_name + " · " + result.detail;
+        result.source_name.empty()
+            ? detail
+            : source_display_name(result.saved_source_id, result.source_kind, result.source_name) +
+                  " · " + detail;
     if (result.kind == Model::SearchResult::Kind::programme)
         line += " · " + locale::isolate(locale::date_time(result.programme_start));
     return line;

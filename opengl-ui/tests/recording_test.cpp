@@ -1,14 +1,17 @@
 // ProsperoTV - Real file writes, durable schedules and cancellation regressions.
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "tv/diag.hpp"
 #include "tv/recording.hpp"
 #include "tv/model.hpp"
 #include "host_platform.hpp"
 #include "iptv_store.h"
 #include "iptv_xtream.h"
 #include <gtest/gtest.h>
+#include <sqlite3.h>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <thread>
 #include <atomic>
 #include <chrono>
@@ -308,5 +311,134 @@ TEST_F(RecordingTest, AnAccountsNewAddressStillRecordsButANewPasswordDoesNot)
     fs::remove(dir + "/prosperotv-library.sqlite3");
     schedule("changed");
     EXPECT_EQ(result(), "The source changed since this programme was scheduled");
+}
+TEST_F(RecordingTest, AnEmptyResultIsSavedAsEmptyText)
+{
+    ptv::ProgrammeJobs jobs;
+    ASSERT_TRUE(jobs.open(dir + "/jobs.sqlite3"));
+    ptv::ProgrammeJob job;
+    job.source = 1;
+    job.channel = "a";
+    job.title = "A title";
+    job.start = 1000;
+    job.end = 1100;
+    ASSERT_TRUE(jobs.save(job));
+    EXPECT_TRUE(jobs.finish(job.id, 3, std::string_view{}));
+    ASSERT_EQ(jobs.list().size(), 1u);
+    EXPECT_EQ(jobs.list()[0].state, 3);
+    EXPECT_EQ(jobs.list()[0].result, "");
+}
+
+std::vector<std::string> g_lines;
+std::mutex g_lines_lock; // workers log too
+TEST_F(RecordingTest, AReasonWithoutWordsIsLogged)
+{
+    const auto before = ptv::diag::set_log(
+        [](const char *line)
+        {
+            const std::lock_guard lock(g_lines_lock);
+            g_lines.emplace_back(line);
+        });
+    ptv::diag::set_enabled(false);
+    ptv::Recorder recorder;
+    ptv::RecordingInput input;
+    input.url = "https://test.invalid/live.ts";
+    // One of the app's own first: the screen says it whole.
+    std::ofstream(dir + "/usb0/ProsperoTV-1000-6.ts.partial") << "earlier";
+    ASSERT_TRUE(recorder.start(input, dir + "/usb0", 1100, 1000, 6));
+    wait(recorder);
+    EXPECT_EQ(recorder.result(), "Cannot create recording on the USB drive");
+    host::set_network(false, "");
+    ASSERT_TRUE(recorder.start(input, dir + "/usb0", 1100, 1000, 7));
+    wait(recorder);
+    EXPECT_FALSE(recorder.succeeded());
+    ptv::diag::set_log(before);
+    const std::lock_guard lock(g_lines_lock);
+    std::vector<std::string> said;
+    for (const auto &line : g_lines)
+        if (const auto at = line.find("[recording]"); at != line.npos)
+            said.push_back(line.substr(at));
+    EXPECT_EQ(said, std::vector<std::string>{"[recording] failed: Recording stream failed"});
+}
+
+// Typed out: a constant in another one's place would save the wrong reason.
+TEST_F(RecordingTest, EachReasonNotToRecordIsSavedAsItself)
+{
+    const auto catalog =
+        iptv::ParseExtendedM3u("#EXTM3U\n#EXTINF:-1,Channel\nhttps://list.invalid/live.ts\n",
+                               iptv::CustomSourceId("https://list.invalid/list.m3u"));
+    const auto file = dir + "/prosperotv-programmes.sqlite3";
+    const auto cache = dir + "/prosperotv-source-4.sqlite3";
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source{4,  1,  "A list", "https://list.invalid/list.m3u",
+                                {}, {}, {},       ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&source));
+        source = {5,  1,  "In use", "https://used.invalid/list.m3u",
+                  {}, {}, {},       ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&source));
+        ASSERT_TRUE(library.select_source(5)); // the other one is read from its saved list
+    }
+    const auto results = [&](std::string_view channel, int jobs_wanted)
+    {
+        fs::remove(file);
+        {
+            ptv::ProgrammeJobs jobs;
+            EXPECT_TRUE(jobs.open(file));
+            for (int i = 0; i < jobs_wanted; ++i)
+            {
+                ptv::ProgrammeJob job;
+                job.source = 4;
+                job.channel = channel;
+                job.title = "A title";
+                job.start = 900 + i * 50;
+                job.end = 950 + i * 50;
+                job.recording = true;
+                job.drive = dir + "/usb0";
+                EXPECT_TRUE(jobs.save(job));
+            }
+        }
+        // Both on at once, which the schedule itself does not allow.
+        sqlite3 *db = nullptr;
+        EXPECT_EQ(sqlite3_open(file.c_str(), &db), SQLITE_OK);
+        EXPECT_EQ(sqlite3_exec(db, "UPDATE jobs SET end=1100", nullptr, nullptr, nullptr),
+                  SQLITE_OK);
+        sqlite3_close(db);
+        {
+            ptv::Model model(dir);
+            model.set_usb_root(dir);
+            EXPECT_TRUE(model.open());
+            model.poll_programme_jobs();
+            model.close();
+        }
+        std::vector<std::string> saved;
+        EXPECT_EQ(sqlite3_open(file.c_str(), &db), SQLITE_OK);
+        sqlite3_exec(
+            db, "SELECT result FROM jobs ORDER BY id",
+            [](void *out, int, char **row, char **)
+            {
+                static_cast<std::vector<std::string> *>(out)->emplace_back(row[0] ? row[0] : "");
+                return 0;
+            },
+            &saved, nullptr);
+        sqlite3_close(db);
+        return saved;
+    };
+    using Saved = std::vector<std::string>;
+    EXPECT_EQ(results("gone", 1), Saved{"The source cache is unavailable"});
+    ASSERT_EQ(iptv::SaveCatalog(cache, catalog), iptv::StoreStatus::ok);
+    EXPECT_EQ(results("gone", 1), Saved{"This source or channel was removed"});
+    host::fail_next_thread_start("iptv-record");
+    EXPECT_EQ(results(catalog[0].id, 1), Saved{"Recording could not start"});
+    const auto both = results(catalog[0].id, 2);
+    ASSERT_EQ(both.size(), 2u);
+    EXPECT_EQ(both[1], "Another recording is running");
+    {
+        ptv::Parental parental;
+        ASSERT_TRUE(parental.load(dir + "/prosperotv-parental-v1.txt"));
+        ASSERT_TRUE(parental.set_pin("1234"));
+    }
+    EXPECT_EQ(results(catalog[0].id, 1), Saved{"Parental controls locked this programme"});
 }
 } // namespace

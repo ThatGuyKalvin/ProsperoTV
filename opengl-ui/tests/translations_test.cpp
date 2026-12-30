@@ -563,29 +563,55 @@ TEST_F(Translations, CountsWithoutLiteralWordingsAreDynamic)
     EXPECT_EQ(literal_pairs.size(), 1u);
 }
 
-TEST_F(Translations, EveryJobResultIsWorded)
+// A text written in place would be saved with no code to word it by.
+TEST_F(Translations, SavedEnglishComesFromItsConstants)
 {
-    std::set<std::string> results;
-    for (const auto &from : ptv::kJobResultSources)
+    for (const auto &from : ptv::kSavedTexts)
     {
-        const auto found = texts(from.source, from.table);
-        EXPECT_FALSE(found.empty()) << from.source << " has no texts in " << from.table;
-        results.insert(found.begin(), found.end());
+        const auto *writer = source(from.source);
+        ASSERT_TRUE(writer) << from.source;
+        std::string_view name = from.table;
+        if (name.ends_with(" ="))
+            name.remove_suffix(2);
+        EXPECT_TRUE(std::any_of(writer->tokens.begin(), writer->tokens.end(),
+                                [&](const Token &token)
+                                { return token.kind == Token::name && token.value == name; }))
+            << from.source << " has no " << name;
+        for (const auto &text : texts(from.source, from.table))
+            ADD_FAILURE() << from.source << " saves \"" << text << "\" in " << from.table;
     }
-    // One is set by an SQL statement.
-    std::smatch match;
-    const std::regex assigned("result='([^']+)'");
-    const auto *recording = source("src/tv/recording.cpp");
-    ASSERT_TRUE(recording);
-    const auto before = results.size();
-    for (const auto &token : recording->tokens)
-        if (token.kind == Token::text && std::regex_search(token.value, match, assigned))
-            results.insert(match[1]);
-    EXPECT_GT(results.size(), before);
-    ptv::set_console_language(4);
-    for (const auto &result : results)
-        EXPECT_NE(ptv::job_result_text(result), result);
-    ptv::set_console_language(1);
+}
+
+// The console's recorder is not compiled here: which reason it saves where, read from its source.
+TEST_F(Translations, TheConsolesRecorderSavesEachReasonInItsPlace)
+{
+    const auto *recorder = source("ps5/src/tv_recording.cpp");
+    ASSERT_TRUE(recorder);
+    const auto &tokens = recorder->tokens;
+    const std::pair<const char *, const char *> reasons[] = {
+        {"NetworkInit", "kNetworkFailed"}, {"open", "kStreamNotOpened"},
+        {"prefix_size", "kStreamEmpty"},   {"write", "kStreamWriteFailed"},
+        {"else", "kFormatUnsupported"},    {"cancelled", "kStreamEnded"},
+    };
+    std::vector<std::string> saved;
+    std::vector<std::size_t> places;
+    for (std::size_t i = 0; i + 4 < tokens.size(); ++i)
+        if (tokens[i].value == "error" && tokens[i + 1].is("=") && tokens[i + 2].value == "saved")
+        {
+            saved.push_back(tokens[i + 4].value);
+            places.push_back(i);
+        }
+    ASSERT_EQ(saved.size(), std::size(reasons));
+    for (std::size_t i = 0; i < saved.size(); ++i)
+    {
+        EXPECT_EQ(saved[i], reasons[i].second);
+        // What it follows is still the check it stands for.
+        const auto from = tokens.begin() + static_cast<long>(i ? places[i - 1] : 0);
+        EXPECT_TRUE(std::any_of(from, tokens.begin() + static_cast<long>(places[i]),
+                                [&](const Token &token)
+                                { return token.value == reasons[i].first; }))
+            << saved[i];
+    }
 }
 
 // "%s %d" in order, or "%1$s" by position; empty when a "%" stands for nothing fill() knows.
@@ -664,9 +690,9 @@ TEST_F(Translations, PrintfFormatsAreLiterals)
 {
     const std::pair<const char *, std::size_t> printers[] = {
         {"printf", 0}, {"fprintf", 1}, {"sprintf", 1}, {"snprintf", 2}, {"sqlite3_mprintf", 0}};
-    // The dates' own table, and the English patterns a saved error is compared with.
-    const std::set<std::string> known{"src/tv/locale_format.cpp: kDayMonth [ at ] [ year ? 1 : 0 ]",
-                                      "src/tv/sources_screen.cpp: pattern"};
+    // The dates' own table.
+    const std::set<std::string> known{
+        "src/tv/locale_format.cpp: kDayMonth [ at ] [ year ? 1 : 0 ]"};
     unsigned checked = 0;
     for (const auto &source : sources)
         for (std::size_t i = 0; i < source.tokens.size(); ++i)

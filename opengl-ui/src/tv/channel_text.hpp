@@ -55,10 +55,13 @@ const char *codec_label(const iptv::ChannelView &channel);
 // ("Not 24/7") when the caller wants them.
 std::string display_name(const iptv::ChannelView &channel,
                          std::vector<std::string> *notes = nullptr);
+// False when display_name() is "Unnamed channel" for want of one.
+bool has_name(const iptv::ChannelView &channel);
 // Two capitals for a channel that has no picture.
 std::string monogram(const iptv::ChannelView &channel);
 // "Movies", or "Uncategorized".
 std::string category_of(const iptv::ChannelView &channel);
+inline constexpr std::string_view kWorld = "World";
 // "World", or the country, then the language when the record has one.
 std::string place_line(const iptv::ChannelView &channel);
 

@@ -6,6 +6,7 @@
 #include "tv/category_path.hpp"
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
+#include "tv/title_text.hpp"
 #include <chrono>
 #include <algorithm>
 #include <map>
@@ -112,14 +113,17 @@ void VodScreen::sync()
     const auto &vod = model.vod();
     model.set_vod_overview(view.vod_kind < 0);
     rows_.clear();
+    category_text_ = view.vod_category;
     if (view.vod_kind < 0)
         rows_ = {{Kind::movies, tr("Movies"), {}, 0, model.vod_count(VodKind::movies)},
                  {Kind::shows, tr("TV shows"), {}, 0, model.vod_count(VodKind::series)}};
     else
     {
         const auto &catalog = vod.catalog();
+        const bool episodes = view.vod_kind == static_cast<int>(VodKind::episodes);
         std::map<std::string, std::string> categories;
         std::vector<Row> items;
+        bool location_worded = view.vod_category.empty();
         for (unsigned i = 0; i < catalog.size(); ++i)
         {
             const auto item = catalog[i];
@@ -128,6 +132,13 @@ void VodScreen::sync()
             if (!view.vod_category.empty() &&
                 !category_belongs(item.group_title, view.vod_category))
                 continue;
+            // The group stays the key; an account's season is worded to show.
+            const auto season = episodes ? season_text(item) : std::string{};
+            if (!location_worded && item.group_title == view.vod_category)
+            {
+                category_text_ = season.empty() ? group_text(item.id, item.group_title) : season;
+                location_worded = true;
+            }
             const auto &details = vod.details(item.id);
             const auto genres = vod_genres(details.genre);
             if ((!view.vod_genre.empty() &&
@@ -143,25 +154,36 @@ void VodScreen::sync()
                     child = category_parent(child);
                 if (!child.empty() && child != view.vod_category)
                 {
-                    categories.emplace(std::string(child), std::string(category_leaf(child)));
+                    categories.emplace(std::string(child),
+                                       !season.empty() ? season
+                                       : child == item.group_title && category_leaf(child) == child
+                                           ? group_text(item.id, child)
+                                           : std::string(category_leaf(child)));
                     continue;
                 }
             }
-            if (!model.category_hidden(item.group_title) &&
-                contains_nocase(item.name, view.vod_query))
-                items.push_back({Kind::item, std::string(item.name), {}, i});
+            if (model.category_hidden(item.group_title))
+                continue;
+            const bool found = contains_nocase(item.name, view.vod_query);
+            if (!episodes)
+            {
+                if (found)
+                    items.push_back({Kind::item, std::string(item.name), {}, i});
+                continue;
+            }
+            // An episode is also found by the words the screen shows.
+            auto name = episode_text(item);
+            if (found || contains_nocase(locale::without_isolates(name), view.vod_query))
+                items.push_back({Kind::item, std::move(name), {}, i});
         }
         const bool plain = !view.vod_all && view.vod_query.empty() && view.vod_genre.empty() &&
                            view.vod_year.empty();
         // Where the show was left, above its seasons.
-        const auto resume = plain && view.vod_category.empty() &&
-                                    view.vod_kind == static_cast<int>(VodKind::episodes)
-                                ? model.series_resume()
-                                : std::nullopt;
+        const auto resume =
+            plain && view.vod_category.empty() && episodes ? model.series_resume() : std::nullopt;
         if (resume)
         {
-            auto label =
-                std::string(tr("Continue")) + " · " + std::string(catalog[resume->index].name);
+            auto label = std::string(tr("Continue")) + " · " + episode_text(catalog[resume->index]);
             if (resume->position_us)
                 label += " (" +
                          locale::count("%s min watched", "%s min watched",
@@ -173,7 +195,7 @@ void VodScreen::sync()
             rows_.push_back({Kind::all, tr("Browse all"), {}, 0});
         std::vector<std::pair<std::string, std::string>> ordered(categories.begin(),
                                                                  categories.end());
-        if (view.vod_kind == static_cast<int>(VodKind::episodes))
+        if (episodes)
             std::sort(ordered.begin(), ordered.end(),
                       [](const auto &left, const auto &right)
                       {
@@ -183,7 +205,9 @@ void VodScreen::sync()
                       });
         for (const auto &[path, name] : ordered)
             rows_.push_back({Kind::category, name, path, 0});
-        const bool episodes = view.vod_kind == static_cast<int>(VodKind::episodes);
+        // Episodes sort by the saved name, in one order for every language.
+        const auto key = [&](const Row &row)
+        { return episodes ? catalog[row.item].name : std::string_view(row.text); };
         std::stable_sort(items.begin(), items.end(),
                          [&](const Row &left, const Row &right)
                          {
@@ -202,7 +226,7 @@ void VodScreen::sync()
                                      return false;
                              }
                              if (view.vod_sort == 2)
-                                 return left.text > right.text;
+                                 return key(left) > key(right);
                              if (view.vod_sort == 3 && a.year != b.year)
                                  return a.year > b.year;
                              if (view.vod_sort == 4 && std::strtof(a.rating.c_str(), nullptr) !=
@@ -212,7 +236,7 @@ void VodScreen::sync()
                              if (episodes && view.vod_sort != 1)
                                  return catalog[left.item].source_line <
                                         catalog[right.item].source_line;
-                             return left.text < right.text;
+                             return key(left) < key(right);
                          });
         rows_.insert(rows_.end(), std::make_move_iterator(items.begin()),
                      std::make_move_iterator(items.end()));
@@ -582,7 +606,7 @@ void VodScreen::draw(ui::Canvas &canvas) const
              3);
     ui::text(draw, face, face.font->fit(readable(face, heading), 46, 1180), kMargin, 219, 46,
              white);
-    std::string location = view.vod_category.empty() ? tr("All categories") : view.vod_category;
+    std::string location = view.vod_category.empty() ? tr("All categories") : category_text_;
     if (!view.vod_query.empty())
         location += " · " + view.vod_query;
     if (!view.vod_genre.empty())
@@ -688,7 +712,9 @@ void VodScreen::draw(ui::Canvas &canvas) const
                     metadata += (metadata.empty() ? "" : " · ") + details.genre;
                 plot = details.plot;
                 if (plot.empty())
-                    plot = item.group_title;
+                    plot = season_text(item);
+                if (plot.empty())
+                    plot = group_text(item.id, item.group_title);
             }
             else
             {
@@ -812,6 +838,14 @@ std::vector<std::string> VodScreen::result_titles() const
             titles.push_back(row.text);
     return titles;
 }
+std::vector<std::string> VodScreen::category_titles() const
+{
+    std::vector<std::string> titles;
+    for (const auto &row : rows_)
+        if (row.kind == Kind::category)
+            titles.push_back(row.text);
+    return titles;
+}
 void VodScreen::handle_filters(const InputFrame &input)
 {
     auto &view = shared_.model.view;
@@ -912,9 +946,9 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
     const auto &details = model.vod().details(item.id);
     auto &list = canvas.list;
     list.rounded_rect({90, 120, 1740, 815}, 24, Color::rgb(0x11121c));
-    const auto &title = face_for(canvas.fonts, canvas.fonts.semibold, item.name);
-    ui::text(list, title, title.font->fit(readable(title, item.name), 36, 1610), 140, 183, 36,
-             kWhite);
+    const auto name = episode_text(item);
+    const auto &title = face_for(canvas.fonts, canvas.fonts.semibold, name);
+    ui::text(list, title, title.font->fit(readable(title, name), 36, 1610), 140, 183, 36, kWhite);
     const std::string summary =
         details.year + (details.genre.empty() ? "" : "  /  " + details.genre) +
         (details.rating.empty()

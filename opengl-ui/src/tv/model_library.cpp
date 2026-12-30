@@ -9,6 +9,7 @@
 #include "tv/platform.hpp"
 #include "tv/settings.hpp"
 #include "tv/local_tv.hpp"
+#include "tv/persisted_keys.hpp"
 #include "tv/diag.hpp"
 #include "tv/source_identity.hpp"
 #include "iptv_origin.h"
@@ -25,13 +26,17 @@ namespace
 {
 SavedSource original_source(std::int64_t id)
 {
-    constexpr const char *names[] = {"No source", "Custom playlist", "Xtream Codes account",
-                                     "MAC-code portal"};
     SavedSource source;
     source.id = id;
     source.kind = static_cast<int>(id - 1);
-    source.name = names[id - 1];
+    source.name = saved::source_name(source.id, source.kind);
     return source;
+}
+// The source's name as a line, which words the names the app gave.
+StatusLine<ModelStatus> name_line(const SavedSource &source)
+{
+    return say(ModelStatus::saved_source,
+               {source.name, std::to_string(source.id), std::to_string(source.kind)});
 }
 } // namespace
 
@@ -613,7 +618,7 @@ void Model::warn_account_expiry()
     const int days = account_expiry_notice(source->account, platform::unix_time());
     if (days)
         notify(Level::warning, days < 0 ? NoticeCode::expiry_passed : NoticeCode::expiry_soon, {},
-               {say(ModelStatus::expiry_detail, {source->name})});
+               {say(ModelStatus::expiry_detail, {}, {name_line(*source)})});
 }
 
 void Model::use_saved_source(std::int64_t id)
@@ -655,9 +660,8 @@ void Model::use_saved_source(std::int64_t id)
         set_source_text(say(ModelStatus::no_channels_yet), say(ModelStatus::add_source));
         return;
     }
-    set_source_text(
-        say(ModelStatus::verbatim, {source->name}),
-        say(catalog_loaded_ ? ModelStatus::showing_saved_list : ModelStatus::downloading_first));
+    set_source_text(name_line(*source), say(catalog_loaded_ ? ModelStatus::showing_saved_list
+                                                            : ModelStatus::downloading_first));
     if (refresh_needed())
         refresh();
     else
@@ -808,7 +812,7 @@ bool Model::commit_source(SavedSource source, bool activate)
     {
         std::vector<StatusLine<ModelStatus>> body;
         if (const auto *other = duplicate ? saved_source(duplicate) : nullptr)
-            body.push_back(say(ModelStatus::already_saved, {other->name}));
+            body.push_back(say(ModelStatus::already_saved, {}, {name_line(*other)}));
         notify(Level::error, NoticeCode::source_not_saved, {}, std::move(body));
         return false;
     }
@@ -1074,6 +1078,10 @@ bool Model::queue_vod(const iptv::ChannelView &item, const std::string &series, 
     apply_source_http(play_request_);
     play_request_.record_channel_result = false;
     play_request_.on_demand = true;
+    // One saved for Home has no source_line: its name tells.
+    play_request_.numbered_episode =
+        account_episode(item.id, item.tvg_id) &&
+        (!inherit_series || item.source_line % kEpisodesPerSeason != 0);
     play_request_.start_position_us = library_.playback_progress(item.id).first;
     play_request_.series_id = series;
     play_requested_ = true;

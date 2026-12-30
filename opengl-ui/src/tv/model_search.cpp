@@ -383,7 +383,7 @@ void Model::DiscoveryJob::run()
             return;
         }
         matches.push_back({{kind, std::string(item.id), std::move(title), std::move(detail), start,
-                            source.fingerprint, source.id, source.name},
+                            source.fingerprint, source.id, source.name, source.kind},
                            item.Copy()});
     };
     for (const auto &source : sources)

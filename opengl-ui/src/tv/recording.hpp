@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 struct sqlite3;
 namespace ptv
@@ -27,7 +28,7 @@ class ProgrammeJobs
     bool close();
     std::vector<ProgrammeJob> list() const;
     bool save(ProgrammeJob &job);
-    bool finish(std::int64_t id, int state, const std::string &result);
+    bool finish(std::int64_t id, int state, std::string_view result);
     // Pending again: it starts at the next poll if its programme is still on.
     bool restart(std::int64_t id);
     bool remove(std::int64_t id);

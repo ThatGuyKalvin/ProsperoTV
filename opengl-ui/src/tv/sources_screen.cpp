@@ -7,6 +7,8 @@
 #include "tv/usb_playlist.hpp"
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
+#include "tv/persisted_text.hpp"
+#include "tv/source_text.hpp"
 #include "tv/stream_sniff.hpp"
 #include "tv/platform.hpp"
 #include "tv/workers.hpp"
@@ -62,24 +64,6 @@ std::string ago(std::int64_t stamp, std::int64_t now)
     return locale::count("%s day ago", "%s days ago", static_cast<std::uint64_t>(seconds / 86400));
 }
 
-// An address's last failure, as the failover code words it, in the interface language.
-std::string host_error(const std::string &error)
-{
-    for (const char *pattern : {"server error %d", "not found (%d)", "Refused (%d)",
-                                "connection failed (%d)", "failed (%d)"})
-    {
-        int number = 0;
-        char check[96]{};
-        if (std::sscanf(error.c_str(), pattern, &number) != 1)
-            continue;
-        std::snprintf(check, sizeof(check), pattern, number);
-        if (error != check)
-            continue;
-        return locale::fill(tr(pattern), {std::to_string(number)});
-    }
-    return tr(error.c_str());
-}
-
 std::string host_status(const SourceHost &host, std::int64_t now)
 {
     if (!host.enabled)
@@ -95,7 +79,7 @@ std::string host_status(const SourceHost &host, std::int64_t now)
     else if (host.last_error.empty())
         text = tr("Not checked yet");
     if (!host.last_error.empty())
-        text += (text.empty() ? "" : " \xc2\xb7 ") + host_error(host.last_error);
+        text += (text.empty() ? "" : " \xc2\xb7 ") + host_error_text(host.last_error);
     return text;
 }
 
@@ -129,20 +113,6 @@ void draw_menu(ui::Canvas &canvas, const ui::Theme &theme, float left, float wid
     }
 }
 
-const char *schedule_label(RefreshSchedule schedule)
-{
-    return tr(schedule_name(schedule));
-}
-
-const char *source_title(const SavedSource &source)
-{
-    static constexpr const char *defaults[] = {"No source", "Custom playlist",
-                                               "Xtream Codes account", "MAC-code portal"};
-    if (source.id >= 1 && source.id <= 4 && source.kind == source.id - 1 &&
-        source.name == defaults[source.id - 1])
-        return tr(defaults[source.id - 1]);
-    return source.name.c_str();
-}
 } // namespace
 
 SourcesScreen::SourcesScreen(Shared &shared) : shared_(shared)
@@ -175,13 +145,13 @@ void SourcesScreen::sync()
         if (source.kind == 0 || source.kind > 5)
             continue;
         ui::ListItem row;
-        row.title = source_title(source);
+        row.title = source_display_name(source);
         row.badge = source.id == model.selected_source_id() ? tr("In use") : "";
         std::vector<std::string> status;
         if (needs_setup(&source))
             status.emplace_back(tr("Not set up"));
         else
-            status.push_back(locale::fill(tr("Refresh: %s"), {schedule_label(source.schedule)}));
+            status.push_back(locale::fill(tr("Refresh: %s"), {schedule_text(source.schedule)}));
         if (source.kind == 2 && !needs_setup(&source))
         {
             const auto &info = source.account;
@@ -612,7 +582,7 @@ void SourcesScreen::remove(std::int64_t id, ui::Feedback &feedback)
     if (!model.require_parent())
         return;
     const bool updating = model.refreshing(); // remove_source says so itself
-    std::string name = source_title(*source);
+    std::string name = source_display_name(*source);
     const int row = list_.focus();
     const bool removed = model.remove_source(id);
     if (!removed && updating)
@@ -1025,7 +995,7 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     const auto id = focused_id();
     const auto *source = model.saved_source(id);
     const std::string title = id == kSourceCheckRow ? tr("Check active source")
-                              : source != nullptr   ? source_title(*source)
+                              : source != nullptr   ? source_display_name(*source)
                                                     : tr("Add a source");
     ui::text(draw, fonts.display, fonts.display.font->fit(title, 36, width), left, 315, 36,
              theme.text);
@@ -1137,7 +1107,7 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
             labels.emplace_back(tr("Server addresses"), "");
             break;
         case Act::schedule:
-            labels.emplace_back(tr("Refresh schedule"), schedule_label(source->schedule));
+            labels.emplace_back(tr("Refresh schedule"), schedule_text(source->schedule));
             break;
         case Act::timing:
             labels.emplace_back(tr("Guide timing"), "");

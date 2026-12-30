@@ -2,6 +2,8 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/recording.hpp"
+#include "tv/diag.hpp"
+#include "tv/persisted_keys.hpp"
 #include "tv/platform.hpp"
 #include "tv/portal.hpp"
 #include "tv/workers.hpp"
@@ -40,13 +42,14 @@ bool ProgrammeJobs::open(const std::string &path)
         return false;
     }
     sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, 16384);
-    const char *sql =
+    const std::string sql =
         "CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,source INTEGER NOT "
         "NULL,channel TEXT NOT NULL,title TEXT NOT NULL,start INTEGER NOT NULL,end INTEGER NOT "
         "NULL,drive TEXT NOT NULL,recording INTEGER NOT NULL,state INTEGER NOT NULL DEFAULT "
         "0,result TEXT NOT NULL DEFAULT '');"
-        "UPDATE jobs SET state=3,result='Interrupted when the app closed' WHERE state=1;";
-    if (sqlite3_exec(db_, sql, nullptr, nullptr, nullptr) == SQLITE_OK)
+        "UPDATE jobs SET state=3,result='" +
+        std::string(saved::kInterrupted) + "' WHERE state=1;";
+    if (sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK)
         return true;
     sqlite3_close(db_);
     db_ = nullptr;
@@ -119,7 +122,7 @@ bool ProgrammeJobs::save(ProgrammeJob &j)
         j.id = sqlite3_last_insert_rowid(db_);
     return ok;
 }
-bool ProgrammeJobs::finish(std::int64_t id, int state, const std::string &result)
+bool ProgrammeJobs::finish(std::int64_t id, int state, std::string_view result)
 {
     const jobs::DiskScope disk(jobs::Disk::small, "ProgrammeJobs::finish");
     if (state < 1 || state > 4 || result.size() > 4096)
@@ -129,7 +132,9 @@ bool ProgrammeJobs::finish(std::int64_t id, int state, const std::string &result
         SQLITE_OK)
         return false;
     sqlite3_bind_int(s, 1, state);
-    sqlite3_bind_text(s, 2, result.c_str(), -1, SQLITE_TRANSIENT);
+    // An empty view may have no data, which would bind NULL.
+    sqlite3_bind_text(s, 2, result.empty() ? "" : result.data(), static_cast<int>(result.size()),
+                      SQLITE_TRANSIENT);
     sqlite3_bind_int64(s, 3, id);
     const bool ok = sqlite3_step(s) == SQLITE_DONE && sqlite3_changes(db_) == 1;
     sqlite3_finalize(s);
@@ -206,8 +211,12 @@ void Recorder::finish()
     if (!done())
         return;
     auto job = std::exchange(job_, {});
-    result_ = job->ran() ? std::move(job->result_) : "Recording could not start";
+    result_ = job->ran() ? std::move(job->result_) : std::string(saved::kNotStarted);
     success_ = job->ran() && job->success_;
+    // The screen has only general words for these. None has an address: they are fixed texts, or
+    // one with a libav error, a track number and a timestamp.
+    if (!success_ && !saved::is_result(result_))
+        diag::log("[recording] failed: %s", result_.c_str());
     bytes_ = job->bytes_.load();
     jobs().dispose(std::move(job)); // ~Job off the UI thread
 }
@@ -254,7 +263,7 @@ void Recorder::Job::run()
     const int fd = mounted ? ::open(partial.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600) : -1;
     if (fd < 0)
     {
-        r.result_ = "Cannot create recording on the USB drive";
+        r.result_ = saved::kNoFile;
         return;
     }
     struct Sink
@@ -324,7 +333,7 @@ void Recorder::Job::run()
             platform::network_shutdown();
         }
         if (!ready)
-            r.result_ = "The portal recording address could not be resolved";
+            r.result_ = saved::kPortalUnresolved;
     }
     if (ready)
         status = platform::record_stream(r.input_, output, control, r.result_);
@@ -341,10 +350,9 @@ void Recorder::Job::run()
     {
         r.success_ = false;
         if (sink.failed || !flushed || !closed)
-            r.result_ =
-                "USB recording stopped: drive disconnected, full, or file size limit reached";
+            r.result_ = saved::kDriveStopped;
         if (r.result_.empty())
-            r.result_ = "Recording failed; a partial file was retained";
+            r.result_ = saved::kPartialKept;
     }
 }
 } // namespace ptv
