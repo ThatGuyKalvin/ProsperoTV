@@ -5,6 +5,7 @@
 #include "iptv_origin.h"
 #include "iptv_xtream.h"
 #include "tv/diag.hpp"
+#include "tv/persisted_keys.hpp"
 #include "tv/platform.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -14,6 +15,7 @@ namespace ptv
 namespace
 {
 constexpr std::int64_t kLastOkWriteSeconds = 15 * 60;
+constexpr std::uint64_t kSayAgainSeconds = 60 * 60;
 
 std::uint64_t backoff_seconds(unsigned step)
 {
@@ -107,51 +109,77 @@ bool offline_failure(const iptv::http::FetchResult &result)
 std::string failure_text(const iptv::http::FetchResult &result, bool shape_ok)
 {
     using iptv::http::Status;
-    char text[64];
     switch (result.status)
     {
     case Status::ok:
     case Status::stopped:
         if (!shape_ok)
-            return result.bytes == 0 ? "empty answer" : "not a server answer";
+            return std::string(result.bytes == 0 ? saved::kEmptyAnswer : saved::kNotAServer);
         return {};
     case Status::request_failed:
         switch (result.native_error)
         {
         case -10006:
-            return "server name not found";
+            return std::string(saved::kNameNotFound);
         case -10007:
         case -1:
-            return "connection refused";
+            return std::string(saved::kConnectionRefused);
         case -10028:
-            return "timed out";
+            return std::string(saved::kTimedOut);
         case -10035:
         case -10060:
-            return "secure connection failed";
+            return std::string(saved::kSecureFailed);
         default:
-            std::snprintf(text, sizeof(text), "connection failed (%d)", result.native_error);
-            return text;
+            return saved::kConnectionFailed.with(result.native_error);
         }
     case Status::deadline_exceeded:
-        return "timed out";
+        return std::string(saved::kTimedOut);
     case Status::read_failed:
-        return "connection dropped";
+        return std::string(saved::kDropped);
     case Status::redirect_error:
-        return "redirect loop";
+        return std::string(saved::kRedirectLoop);
     case Status::http_status_error:
-        std::snprintf(text, sizeof(text),
-                      result.http_status >= 500                                ? "server error %d"
-                      : result.http_status == 404 || result.http_status == 405 ? "not found (%d)"
-                                                                               : "Refused (%d)",
-                      result.http_status);
-        return text;
+        return (result.http_status >= 500                                ? saved::kServerError
+                : result.http_status == 404 || result.http_status == 405 ? saved::kNotFound
+                                                                         : saved::kRefused)
+            .with(result.http_status);
     default:
-        std::snprintf(text, sizeof(text), "failed (%d)", static_cast<int>(result.status));
-        return text;
+        return saved::kFailed.with(static_cast<int>(result.status));
     }
 }
 
 // ---- HostRoutes ----
+// Says each error of an address once, with the number the screen leaves out. Declared before the
+// lock, so the app log is written once the lock is gone.
+class HostRoutes::ErrorLog
+{
+  public:
+    ~ErrorLog()
+    {
+        if (!text_.empty())
+            diag::log("[hosts] an address failed: %s", text_.c_str());
+    }
+    // No error is a success: the same errors may be said again, but not from an address that
+    // keeps coming and going.
+    void note(Entry &entry, const std::string &error, std::uint64_t now)
+    {
+        auto &said = entry.logged;
+        if (error.empty())
+        {
+            if (now >= entry.logged_at + kSayAgainSeconds)
+                said.clear();
+        }
+        else if (std::find(said.begin(), said.end(), error) == said.end())
+        {
+            said.push_back(error);
+            entry.logged_at = now;
+            text_ = error;
+        }
+    }
+
+  private:
+    std::string text_;
+};
 
 bool HostRoutes::live(const Entry &entry)
 {
@@ -277,12 +305,14 @@ std::vector<SourceHost> HostRoutes::hosts(std::int64_t id) const
 void HostRoutes::report_ok(std::int64_t id, std::string_view url, std::uint64_t now,
                            bool make_active, std::string refused)
 {
+    ErrorLog log;
     const std::lock_guard lock(mutex_);
     const auto row = rows_.find(id);
     Entry *entry = row != rows_.end() ? find(row->second, url) : nullptr;
     if (!entry)
         return;
     auto &host = entry->host;
+    log.note(*entry, refused, now);
     const bool changed =
         host.health != HostHealth::healthy || host.last_error != refused || host.failures != 0;
     host.health = HostHealth::healthy;
@@ -315,20 +345,26 @@ void HostRoutes::fail(Row &, Entry &entry, std::uint64_t now, std::string error)
 void HostRoutes::report_fail(std::int64_t id, std::string_view url, std::uint64_t now,
                              std::string error)
 {
-    const std::lock_guard lock(mutex_);
-    const auto row = rows_.find(id);
-    if (Entry *entry = row != rows_.end() ? find(row->second, url) : nullptr)
-        fail(row->second, *entry, now, std::move(error));
-}
-
-void HostRoutes::report_broke(std::int64_t id, std::string_view url, std::uint64_t now,
-                              std::string error)
-{
+    ErrorLog log;
     const std::lock_guard lock(mutex_);
     const auto row = rows_.find(id);
     Entry *entry = row != rows_.end() ? find(row->second, url) : nullptr;
     if (!entry)
         return;
+    log.note(*entry, error, now);
+    fail(row->second, *entry, now, std::move(error));
+}
+
+void HostRoutes::report_broke(std::int64_t id, std::string_view url, std::uint64_t now,
+                              std::string error)
+{
+    ErrorLog log;
+    const std::lock_guard lock(mutex_);
+    const auto row = rows_.find(id);
+    Entry *entry = row != rows_.end() ? find(row->second, url) : nullptr;
+    if (!entry)
+        return;
+    log.note(*entry, error, now);
     auto &entries = row->second.entries;
     const auto index = static_cast<std::size_t>(entry - entries.data());
     std::size_t other = entries.size();
@@ -417,6 +453,7 @@ bool HostRoutes::has_due_probe(std::uint64_t now) const
 void HostRoutes::probe_finished(const Probe &probe, ProbeResult result, std::uint64_t now,
                                 std::string error)
 {
+    ErrorLog log;
     const std::lock_guard lock(mutex_);
     const auto row = rows_.find(probe.row);
     if (row == rows_.end())
@@ -442,6 +479,12 @@ void HostRoutes::probe_finished(const Probe &probe, ProbeResult result, std::uin
         entry->probe_step = std::min<unsigned>(entry->probe_step + 1, 5);
         entry->probe_after = now + backoff_seconds(entry->probe_step);
     };
+    if (result == ProbeResult::refused && error.empty())
+        error = saved::kSignInRefused;
+    if (result == ProbeResult::refused || result == ProbeResult::failed)
+        log.note(*entry, error, now);
+    else if (result == ProbeResult::ok)
+        log.note(*entry, {}, now);
     switch (result)
     {
     case ProbeResult::ok:
@@ -462,7 +505,7 @@ void HostRoutes::probe_finished(const Probe &probe, ProbeResult result, std::uin
         break;
     }
     case ProbeResult::refused:
-        host.last_error = error.empty() ? "Sign-in refused" : std::move(error);
+        host.last_error = std::move(error);
         entry->dirty = true;
         later();
         break;

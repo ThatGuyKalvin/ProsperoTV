@@ -8,6 +8,7 @@
 #include "tv/theme.hpp"
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
+#include "tv/title_text.hpp"
 #include "tv/platform.hpp"
 #include "core/save_file.hpp"
 #include "iptv_input.h"
@@ -354,8 +355,8 @@ bool VideoPanel::composite(void *surface, std::size_t bytes, unsigned pitch, uns
 
 PlaybackOsd::PlaybackOsd(Model &model, const PlayRequest &request, const Settings &settings)
     : model_(model), settings_(settings), current_id_(request.channel_id),
-      title_(request.channel_name), live_(request.record_channel_result),
-      on_demand_(request.on_demand)
+      title_(saved_episode_text(request.channel_name, request.numbered_episode)),
+      live_(request.record_channel_result), on_demand_(request.on_demand)
 {
     if (on_demand_ && !live_ && request.source_id &&
         (!request.series_id.empty() || !request.channel_id.empty()))
@@ -430,7 +431,7 @@ void PlaybackOsd::update_guide()
     if (live_)
         if (const auto channel = model_.find(current_id_))
         {
-            title_ = display_name(*channel);
+            title_ = channel_text(*channel);
             if (const auto programme = model_.guide().now(channel->id, time))
                 now_ = locale::fill(tr("Now %s · %s"),
                                     {locale::time_of_day(programme->start), programme->title});
@@ -1580,7 +1581,7 @@ SheetModel PlaybackOsd::list_model() const
         const auto index = channels_[at];
         const auto channel = model_.channel(index);
         SheetRow row;
-        const std::string name = model_.number_label(index) + "  " + display_name(channel);
+        const std::string name = model_.number_label(index) + "  " + channel_text(channel);
         row.label = name;
         if (const auto programme = model_.guide().now(channel.id, time))
             row.value = programme->title;
@@ -1683,7 +1684,7 @@ void PlaybackOsd::paint()
                 for (unsigned y = top; y < top + 66; ++y)
                     std::fill_n(panel_.pixels.begin() + y * panel_.width + 16, 728, 66);
             line((channel.id == current_id_ ? "> " : "") + model_.number_label(index) + "  " +
-                     display_name(channel),
+                     channel_text(channel),
                  28, top + 43, 28, 700);
         }
         line(tr("Up and Down Browse · Left and Right Page"), 28, 800, 22, 700);

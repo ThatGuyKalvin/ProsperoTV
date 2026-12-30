@@ -5,6 +5,7 @@
 #include "tv/draw.hpp"
 #include "tv/shared.hpp"
 #include "tv/platform.hpp"
+#include "tv/title_text.hpp"
 
 #include "ui/components/overlay.hpp"
 #include "ui/components/progress.hpp"
@@ -117,7 +118,7 @@ const ui::FontRef &face_for(const ui::Fonts &fonts, const ui::FontRef &usual, st
 std::string shown_name(const ui::Fonts &fonts, const iptv::ChannelView &channel,
                        std::vector<std::string> *notes)
 {
-    const std::string name = display_name(channel, notes);
+    const std::string name = channel_text(channel, notes);
     if (notes != nullptr)
     {
         for (std::string &note : *notes)
@@ -386,7 +387,7 @@ void draw_channel_tile(ui::Canvas &canvas, const Shared &shared, const Rect &cel
     }
     const auto *programme =
         shared.model.guide().now(channel.id, static_cast<std::int64_t>(platform::unix_time()));
-    const std::string category = programme ? programme->title : category_of(channel);
+    const std::string category = programme ? programme->title : category_text(channel);
     const ui::FontRef &category_face = face_for(fonts, fonts.regular, category);
     ui::text(list, category_face,
              category_face.font->fit(readable(category_face, category), 19.0f,

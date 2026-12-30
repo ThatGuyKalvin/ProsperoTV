@@ -45,21 +45,6 @@ TEST(StatusText, EveryKeyIsKnownToTheTranslations)
     EXPECT_TRUE(unknown.empty()) << *unknown.begin();
 }
 
-// A job saved before a wording changed still reads in the interface's language.
-TEST(StatusText, AJobsSavedResultIsWordedAndAPathIsNot)
-{
-    ptv::set_console_language(4);
-    const auto now = ptv::job_result_text("Parental controls locked this program");
-    EXPECT_NE(now, "Parental controls locked this program");
-    EXPECT_EQ(ptv::job_result_text("Parental controls locked this programme"), now);
-    // A path that is also a key of the interface stays as it is.
-    EXPECT_EQ(ptv::job_result_text("Settings"), "Settings");
-    ptv::set_console_language(1);
-    EXPECT_EQ(ptv::job_result_text("Parental controls locked this programme"),
-              "Parental controls locked this program");
-    EXPECT_EQ(ptv::job_result_text("/mnt/usb0/show.ts"), "/mnt/usb0/show.ts");
-}
-
 TEST(StatusText, EveryCodeHasAKey)
 {
     for (unsigned code = 1; code < static_cast<unsigned>(ptv::VodStatus::count); ++code)

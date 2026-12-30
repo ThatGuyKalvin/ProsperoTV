@@ -117,6 +117,16 @@ model -> store
                                    forbid + "allow store_a.cpp -> tr( x3  # 2d\nallow store_a.cpp -> iptv_ime_ x1  # 2d\n")
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    # The project's own rule, not one made up here.
+    def test_wording_in_a_store_file_fails(self):
+        config = (ROOT / "opengl-ui/tools/layers.txt").read_text(encoding="utf-8")
+        rule = next(line for line in config.splitlines() if line.startswith("forbid tr( "))
+        files = {"store_a.cpp": 'auto t = tr("Saved");\n', "ui_a.cpp": 'auto t = tr("Saved");\n'}
+        result = self.check_layers(files, "layers net domain\n" + rule + "\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("store_a.cpp -> tr( not allowed: store_a.cpp:1 ('tr(' in store)", result.stderr)
+        self.assertNotIn("ui_a.cpp", result.stderr)
+
     def test_forbidden_symbol_in_one_module(self):
         files = {"model_a.cpp": 'auto t = tr("A");\n', "model_b.cpp": 'auto t = tr("B");\n'}
         result = self.check_layers(files, "forbid tr( model_a\n")

@@ -8,6 +8,7 @@
 #include "large_list.hpp"
 #include "tv/app.hpp"
 #include "tv/i18n.hpp"
+#include "tv/library.hpp"
 #include "tv/draw.hpp"
 #include "tv/diag.hpp"
 #include "tv/guide_sheet.hpp"
@@ -566,6 +567,89 @@ TEST_F(AppTest, MultiviewChannelPickerDoesNotStartForegroundPlayback)
     app_->stop_preview(); // lets it go: it stops on its own thread
     ASSERT_TRUE(poll_until([&] { return host::preview_starts() == host::preview_stops(); }));
     host::set_preview(false);
+}
+
+// An account's film in no category and its show's seasons, as the screens draw them.
+TEST_F(AppTest, AnAccountsOwnGroupsAreDrawnInTheInterfacesLanguage)
+{
+    const iptv::XtreamCredentials account{"https://provider.invalid", "viewer", "secret"};
+    int number = 0;
+    const auto reply = [&](const std::string &url, std::string_view body)
+    {
+        const auto file = dir_ + "/response" + std::to_string(number++);
+        std::ofstream(file) << body;
+        host::set_network_response(url, file);
+    };
+    const auto response = [&](std::string_view action, std::string_view body)
+    {
+        std::string url;
+        ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, action, &url));
+        reply(url, body);
+    };
+    response("", R"({"user_info":{"auth":1}})");
+    response("get_live_categories", "[]");
+    response("get_live_streams", R"([{"stream_id":1,"name":"Live"}])");
+    response("get_vod_categories", R"([{"category_id":1,"category_name":"US"}])");
+    response("get_vod_streams",
+             R"([{"stream_id":10,"name":"A film","container_extension":"mkv","category_id":99}])");
+    response("get_series_categories", "[]");
+    response("get_series", R"([{"series_id":20,"name":"A show"}])");
+    std::string series;
+    iptv::BuildXtreamSeriesUrl(account, "20", &series);
+    reply(series, R"({"episodes":{"2":[{"id":202,"title":"Earlier","episode_num":2}]}})");
+    app_.reset();
+    model_->close();
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir_ + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source;
+        source.kind = 2;
+        source.url = account.server_url;
+        source.username = account.username;
+        source.password = account.password;
+        source.schedule = ptv::RefreshSchedule::manual;
+        ASSERT_TRUE(library.save_source(&source));
+        ASSERT_TRUE(library.select_source(source.id));
+    }
+    ptv::set_console_language(4);
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    const auto shows = [&](int tab, std::string_view text)
+    {
+        model_->view.tab = tab;
+        make_app();
+        for (int i = 0;
+             i < 400 && (model_->refreshing() || model_->vod().busy() || model_->vod().requested());
+             ++i)
+        {
+            idle(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        idle();
+        return drawn(frame_.scene, font_set().fonts.regular, text);
+    };
+    auto &view = model_->view;
+    view.vod_kind = static_cast<int>(ptv::VodKind::movies);
+    view.vod_all = true;
+    EXPECT_TRUE(shows(2, "Alle Kategorien"));
+    EXPECT_TRUE(shows(2, "Sonstige")); // beside the film
+    ASSERT_EQ(model_->vod().catalog().size(), 1u);
+    ASSERT_TRUE(model_->play_vod(0));
+    ptv::PlayRequest request;
+    ASSERT_TRUE(model_->take_play_request(&request));
+    EXPECT_FALSE(model_->finish_vod(request, 12000000, 100000000, false));
+    view.vod_category = "Other";
+    view.vod_sort = 1;
+    EXPECT_TRUE(shows(2, "Sonstige · Titel A-Z")); // the heading
+    ASSERT_EQ(model_->home_items()[0].size(), 1u);
+    EXPECT_EQ(model_->home_items()[0][0].detail, "Other");
+    EXPECT_TRUE(shows(0, "Sonstige"));
+    view.vod_kind = static_cast<int>(ptv::VodKind::episodes);
+    view.vod_series = "20";
+    view.vod_series_name = "A show";
+    view.vod_category = "Season 2";
+    EXPECT_TRUE(shows(2, "Staffel 2 · Titel A-Z"));
+    ptv::set_console_language(1);
 }
 
 TEST_F(AppTest, HomeStartsFirstRoutesFavoritesAndKeepsLiveAndVodAdjacent)

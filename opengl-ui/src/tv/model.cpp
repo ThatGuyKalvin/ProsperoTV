@@ -11,6 +11,7 @@
 #include "iptv_ime.h"
 #include "iptv_store.h"
 #include "tv/diag.hpp"
+#include "tv/persisted_keys.hpp"
 #include "tv/platform.hpp"
 #include "tv/local_tv.hpp"
 #include "tv/stream_sniff.hpp"
@@ -1560,7 +1561,7 @@ void Model::report_watch(std::string_view channel_id)
 }
 
 void Model::report_playback_failure(const char *channel_id, const char *channel_name, int result,
-                                    unsigned attempts, const char *detail)
+                                    unsigned attempts, const char *detail, bool numbered_episode)
 {
     diag::event("playback failed: \"%s\" id=%s result=%d",
                 channel_name != nullptr ? channel_name : "",
@@ -1572,6 +1573,7 @@ void Model::report_playback_failure(const char *channel_id, const char *channel_
     failure_.channel_name = channel_name != nullptr ? channel_name : "";
     failure_.reason = detail != nullptr ? detail : "";
     failure_.attempts = attempts;
+    failure_.numbered_episode = numbered_episode;
     failure_.can_retry = catalog_.Find(failure_.channel_id) != iptv::Catalog::npos;
     has_failure_ = true;
     std::fprintf(stderr, "[ProsperoTV][player] channel=%s result=%d attempts=%u reason=%s\n",
@@ -2012,7 +2014,7 @@ bool Model::prepare_probe(ProbeJob &job)
         !iptv::RebaseUrl(url, source->url, probe->url, &job.url))
     {
         job.result = HostRoutes::ProbeResult::refused;
-        job.error = "Sign-in refused";
+        job.error = saved::kSignInRefused;
         return false;
     }
     for (const auto &other : routes_.order(probe->row))
@@ -2549,6 +2551,7 @@ std::vector<Model::SearchResult> Model::search_results(std::string_view query,
             {
                 row.saved_source_id = selected_source_id_;
                 row.source_name = active->name;
+                row.source_kind = active->kind;
             }
         if (query == discovery_query_)
         {

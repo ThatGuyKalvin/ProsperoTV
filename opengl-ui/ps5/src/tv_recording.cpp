@@ -1,6 +1,7 @@
 // ProsperoTV - Recording uses the same scoped HTTP and container remux as playback.
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "tv/persisted_keys.hpp"
 #include "tv/recording.hpp"
 #include "iptv_media.h"
 #include "iptv_catalog.h"
@@ -128,7 +129,7 @@ int record_stream(const RecordingInput &input, const iptv::http::ListSink &sink,
 {
     if (iptv::http::NetworkInit() != iptv::http::Status::ok)
     {
-        error = "Recording network initialization failed";
+        error = saved::kNetworkFailed;
         return -1;
     }
     int result = -1;
@@ -136,7 +137,7 @@ int record_stream(const RecordingInput &input, const iptv::http::ListSink &sink,
         Source source{input, control};
         Resource resource(source);
         if (!resource.open(input.url.c_str()))
-            error = "The recording stream could not be opened";
+            error = saved::kStreamNotOpened;
         else
         {
             while (resource.prefix_size < 188 && !source.cancelled())
@@ -150,7 +151,7 @@ int record_stream(const RecordingInput &input, const iptv::http::ListSink &sink,
             }
             resource.offset = std::max(0, resource.prefix_size);
             if (resource.prefix_size <= 0)
-                error = "The recording stream returned no media";
+                error = saved::kStreamEmpty;
             else
             {
                 const bool hls = resource.prefix_size >= 7 &&
@@ -180,19 +181,19 @@ int record_stream(const RecordingInput &input, const iptv::http::ListSink &sink,
                                         static_cast<std::size_t>(got)))
                         {
                             result = -1;
-                            error = "The stream or USB recording write failed";
+                            error = saved::kStreamWriteFailed;
                             break;
                         }
                     }
                 }
                 else
-                    error = "This stream format cannot be recorded";
+                    error = saved::kFormatUnsupported;
             }
         }
     }
     if (result == 0 && !(control.cancelled && control.cancelled(control.context)))
     {
-        error = "The stream ended before the recording finished";
+        error = saved::kStreamEnded;
         result = -1;
     }
     iptv::http::NetworkShutdown();

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/vod.hpp"
 #include "tv/diag.hpp"
+#include "tv/persisted_keys.hpp"
 #include "tv/platform.hpp"
 #include "tv/catalog_index.hpp"
 #include "tv/channel_text.hpp"
@@ -331,17 +332,18 @@ struct Parser
         if (iptv::CanonicalizeStreamUrl(logo, &canonical))
             item.tvg_logo = std::move(canonical);
         const auto group = categories.find(category);
-        item.group_title = group == categories.end() ? "Other" : group->second.name;
+        item.group_title =
+            group == categories.end() ? std::string(saved::kOtherGroup) : group->second.name;
         item.adult =
             adult == "1" || adult == "true" || (group != categories.end() && group->second.adult);
         if (kind == VodKind::episodes)
         {
             const auto season_id = std::min(999u, integer(season_number));
             const auto episode_id = std::min(99999u, integer(episode));
-            item.group_title = "Season " + std::to_string(season_id);
-            item.source_line = season_id * 100000u + episode_id;
+            item.group_title = saved::season_name(season_id);
+            item.source_line = season_id * kEpisodesPerSeason + episode_id;
             if (episode_id)
-                item.name = "Episode " + std::to_string(episode_id) + " · " + item.name;
+                item.name = saved::episode_name(episode_id, item.name);
         }
         else
         {
@@ -1106,6 +1108,16 @@ void VodLibrary::playlist_counts(const iptv::Catalog &playlist, unsigned *movies
     }
     *movies = films;
     *shows = static_cast<unsigned>(series.size());
+}
+bool account_title(std::string_view id)
+{
+    return id.starts_with("vod:");
+}
+bool account_episode(std::string_view id, std::string_view tvg_id)
+{
+    const auto end = ":" + std::to_string(static_cast<int>(VodKind::episodes)) + ":";
+    return !tvg_id.empty() && account_title(id) && id.ends_with(tvg_id) &&
+           id.substr(0, id.size() - tvg_id.size()).ends_with(end);
 }
 // The provider ID never becomes a path component.
 std::string vod_cache_file(const std::string &cache, VodKind kind, std::string_view series)

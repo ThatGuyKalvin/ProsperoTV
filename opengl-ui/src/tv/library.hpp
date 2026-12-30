@@ -25,7 +25,6 @@ namespace ptv
 {
 
 bool refresh_due(RefreshSchedule schedule, std::uint64_t saved, std::uint64_t now);
-const char *schedule_name(RefreshSchedule schedule);
 
 // Positive: days remaining (rounded up) within one week, -1: expired, 0: no warning.
 int account_expiry_notice(const AccountInfo &info, std::uint64_t now);

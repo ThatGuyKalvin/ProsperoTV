@@ -10,6 +10,7 @@
 #include "tv/locale_format.hpp"
 #include "tv/workers.hpp"
 #include "tv/status_text.hpp"
+#include "tv/title_text.hpp"
 #include "iptv_ime.h"
 #include "ui/components/overlay.hpp"
 #include "qrcodegen.h"
@@ -656,7 +657,7 @@ void App::open_failure(ui::Feedback &feedback)
     if (failure == nullptr)
         return;
     iptv::Channel named;
-    named.name = failure->channel_name;
+    named.name = saved_episode_text(failure->channel_name, failure->numbered_episode);
     ui::DialogContent content;
     content.icon = ui::StatusKind::danger;
     content.title = locale::fill(tr("Couldn't open %s"), {shown_name(shared_.fonts, named)});
@@ -1635,7 +1636,7 @@ void App::draw_tuning(Frame &frame, const std::string &channel_id, float t,
         const float size = face.measure(name, 60.0f) <= 1300.0f ? 60.0f : 46.0f;
         ui::text(list, face, face.font->fit(name, size, 1300.0f), cx, 740.0f + lift * 0.5f, size,
                  theme.text, gfx::Align::center);
-        std::string line = readable(fonts.regular, place_line(*channel));
+        std::string line = readable(fonts.regular, place_text(*channel));
         const std::string picture = resolution_label(*channel);
         if (!picture.empty())
             line += "  \xC2\xB7  " + picture;

@@ -100,6 +100,16 @@ std::string isolate(const std::string &value)
 {
     return interface_rtl() && !value.empty() ? kIsolate + value + kPopIsolate : value;
 }
+std::string without_isolates(std::string text)
+{
+    // U+2066 to U+2069: E2 81 A6 to E2 81 A9.
+    for (std::size_t at = 0; (at = text.find("\xe2\x81", at)) != text.npos;)
+        if (at + 2 < text.size() && text[at + 2] >= '\xa6' && text[at + 2] <= '\xa9')
+            text.erase(at, 3);
+        else
+            at += 2;
+    return text;
+}
 
 std::string number(std::uint64_t n)
 {
