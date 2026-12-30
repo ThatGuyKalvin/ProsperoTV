@@ -59,6 +59,7 @@ const Key<ModelStatus> kModel[] = {
     {ModelStatus::guide_no_matches, "No programmes matched this source's channels."},
     {ModelStatus::guide_truncated, "Guide loaded; this provider exceeded the programme limit."},
     {ModelStatus::guide_up_to_date, "Guide up to date"},
+    {ModelStatus::guide_saved, "Showing the saved programmes."},
     {ModelStatus::guide_not_saved, "Guide loaded, but could not be saved."},
     {ModelStatus::guide_failed_saved, "Guide update failed. Showing the saved programmes."},
     {ModelStatus::guide_failed, "The programme guide could not be downloaded."},

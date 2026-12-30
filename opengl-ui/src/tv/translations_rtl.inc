@@ -393,6 +393,7 @@
     {"Guide up to date", {"الدليل محدّث", "המדריך מעודכן"}},
     {"Guide loaded, but could not be saved.", {"حُمّل الدليل، ولكن تعذر حفظه.", "המדריך נטען, אך לא ניתן לשמור אותו."}},
     {"Guide update failed. Showing the saved programmes.", {"فشل تحديث الدليل. تُعرض البرامج المحفوظة.", "עדכון המדריך נכשל. מוצגות התוכניות השמורות."}},
+    {"Showing the saved programmes.", {"تُعرض البرامج المحفوظة.", "מוצגות התוכניות השמורות."}},
     {"The programme guide could not be downloaded.", {"تعذر تنزيل دليل البرامج.", "לא ניתן להוריד את מדריך התוכניות."}},
     {"This source has not supplied a programme guide.", {"لم يوفّر هذا المصدر دليل برامج.", "מקור זה לא סיפק מדריך תוכניות."}},
     {"Downloading the programme guide", {"جارٍ تنزيل دليل البرامج", "מוריד את מדריך התוכניות"}},

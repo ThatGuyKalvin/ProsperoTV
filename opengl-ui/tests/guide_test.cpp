@@ -7,6 +7,7 @@
 #include "tv/sources_screen.hpp"
 #include "tv/model.hpp"
 #include "tv/playback_osd.hpp"
+#include "tv/status_text.hpp"
 #include "core/save_file.hpp"
 #include "iptv_input.h"
 #include <png.h>
@@ -416,6 +417,129 @@ TEST_F(GuideTest, DownloadSearchPlaybackAndFailedRefreshWorkTogether)
     settle(offline);
     EXPECT_EQ(offline.guide().count(), 5u);
     offline.close();
+}
+
+// A failed guide of one source is not said of another's saved guide.
+TEST_F(GuideTest, SwitchingBackShowsTheSavedGuidesStatus)
+{
+    const auto good = dir + "/good.m3u", bad = dir + "/bad.m3u", xml = dir + "/guide.xml";
+    std::ofstream(good) << kPlaylist;
+    std::ofstream(bad) << "#EXTM3U x-tvg-url=\"https://broken.invalid/guide.xml\"\n"
+                          "#EXTINF:-1,Other\nhttps://live.invalid/other.ts\n";
+    std::ofstream(xml) << kXml;
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource a{3,  1,  "Good", "https://lists.invalid/good.m3u",
+                           {}, {}, {},     ptv::RefreshSchedule::manual};
+        ptv::SavedSource b{5,  1,  "Bad", "https://lists.invalid/bad.m3u",
+                           {}, {}, {},    ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&a));
+        ASSERT_TRUE(library.save_source(&b));
+        ASSERT_TRUE(library.select_source(3));
+    }
+    host::set_network(true, "");
+    host::set_network_response("https://lists.invalid/good.m3u", good);
+    host::set_network_response("https://lists.invalid/bad.m3u", bad);
+    host::set_network_response("https://guide.invalid/guide.xml.gz", xml);
+    host::set_network_response("https://broken.invalid/guide.xml", bad); // not XMLTV
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    settle(model);
+    ASSERT_EQ(model.guide().count(), 5u);
+    const auto ready = model.guide_status();
+    EXPECT_EQ(ready, ptv::status_text(ptv::ModelStatus::guide_up_to_date));
+    model.use_saved_source(5);
+    settle(model);
+    ASSERT_EQ(model.selected_source_id(), 5);
+    EXPECT_EQ(model.guide_status(), ptv::status_text(ptv::ModelStatus::guide_failed));
+    model.use_saved_source(3);
+    settle(model);
+    EXPECT_EQ(model.guide().count(), 5u);
+    EXPECT_EQ(model.guide_status(), ready);
+    model.close();
+}
+
+// A saved guide older than its refresh interval is not called up to date.
+TEST_F(GuideTest, AStaleSavedGuideIsShownAsSaved)
+{
+    const auto playlist = dir + "/list.m3u", xml = dir + "/guide.xml";
+    std::ofstream(playlist) << kPlaylist;
+    std::ofstream(xml) << kXml;
+    host::set_network(true, playlist);
+    host::add_playlist_source(dir);
+    host::set_network_response("https://guide.invalid/guide.xml.gz", xml);
+    host::set_unix_time(static_cast<std::uint64_t>(now - 2 * 86400)); // saved two days ago
+    {
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        settle(model);
+        ASSERT_EQ(model.guide().count(), 5u);
+        EXPECT_EQ(model.guide_status(), ptv::status_text(ptv::ModelStatus::guide_up_to_date));
+        model.close();
+    }
+    host::set_network(false, "");
+    {
+        ptv::Model fresh(dir);
+        ASSERT_TRUE(fresh.open());
+        EXPECT_EQ(fresh.guide_status(), ptv::status_text(ptv::ModelStatus::guide_up_to_date));
+        fresh.close();
+    }
+    host::set_unix_time(static_cast<std::uint64_t>(now));
+    ptv::Model stale(dir);
+    ASSERT_TRUE(stale.open());
+    EXPECT_EQ(stale.guide().count(), 5u);
+    EXPECT_EQ(stale.guide_status(), ptv::status_text(ptv::ModelStatus::guide_saved));
+    stale.close();
+}
+
+// Once a download has said how the guide stands, reading its file again says nothing new.
+TEST_F(GuideTest, ARereadAfterADownloadKeepsTheDownloadsStatus)
+{
+    const iptv::XtreamCredentials account{"http://x.invalid", "viewer", "secret"};
+    int number = 0;
+    const auto answer = [&](const std::string &url, std::string_view body)
+    {
+        const auto path = dir + "/response" + std::to_string(number++);
+        std::ofstream(path) << body;
+        host::set_network_response(url, path);
+    };
+    const auto action = [&](std::string_view name)
+    {
+        std::string url;
+        EXPECT_TRUE(iptv::BuildXtreamApiUrl(account, name, &url));
+        return url;
+    };
+    std::string guide, canonical;
+    ASSERT_TRUE(iptv::BuildXtreamGuideUrl(account, &guide));
+    ASSERT_TRUE(iptv::CanonicalizeStreamUrl(guide, &canonical));
+    answer(action(""), R"({"user_info":{"auth":1,"status":"Active"}})");
+    answer(action("get_live_categories"), R"([{"category_id":1,"category_name":"A"}])");
+    answer(action("get_live_streams"), R"([{"stream_id":7,"name":"News Two","category_id":1}])");
+    answer(canonical, kXml);
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source{3,  2,       "Account", account.server_url, account.username,
+                                account.password, {}, ptv::RefreshSchedule::daily};
+        ASSERT_TRUE(library.save_source(&source));
+        ASSERT_TRUE(library.select_source(3));
+    }
+    host::set_network(true, "");
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open()); // no saved guide yet
+    settle(model);
+    ASSERT_GT(model.guide().count(), 0u);
+    const auto downloaded = model.guide_status();
+    ASSERT_EQ(downloaded, ptv::status_text(ptv::ModelStatus::guide_up_to_date));
+    host::set_unix_time(static_cast<std::uint64_t>(now + 2 * 86400)); // the file is stale now
+    model.vod().select(ptv::VodKind::movies); // holds back the guide download that follows
+    ASSERT_TRUE(model.vod().busy() || model.vod().requested());
+    ASSERT_TRUE(model.set_guide_url(model.selected_source_id(), "")); // re-reads the file
+    EXPECT_FALSE(model.guide_refreshing());
+    EXPECT_GT(model.guide().count(), 0u);
+    EXPECT_EQ(model.guide_status(), downloaded);
+    model.close();
 }
 
 TEST_F(GuideTest, CustomGuideOverridesKeepSourceHeadersOnTheirOrigin)

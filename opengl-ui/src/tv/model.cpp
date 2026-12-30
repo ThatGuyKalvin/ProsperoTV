@@ -826,7 +826,9 @@ void Model::load_cache()
     const jobs::KnownStall known("load_cache");
     stop_guide();
     guide_ = {};
-    guide_load_due_ = guide_status_due_ = false;
+    guide_status_ = ModelStatus::none; // until this source's saved guide is read
+    guide_load_due_ = false;
+    guide_status_due_ = true;
     next_guide_check_ = 0;
     const std::uint64_t wanted = source_id(active_source_);
     iptv::Catalog cached;
