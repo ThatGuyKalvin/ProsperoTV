@@ -1069,6 +1069,39 @@ void VodLibrary::release()
     ++revision_;
 }
 
+void VodLibrary::set_aside()
+{
+    if (aside_)
+        return;
+    take_finished();
+    aside_ = {kind_, series_, light_, downloading() || requested_ || force_after_load_,
+              !key_.empty()};
+    stop();
+    key_.clear();
+    light_ = stale_ = loaded_ = false;
+    drop_parked();
+    drop_list();
+    summary_ = {};
+    saved_ = 0;
+    status_ = {};
+    ++revision_;
+}
+void VodLibrary::take_back(bool again)
+{
+    const auto left = std::exchange(aside_, std::nullopt);
+    if (!again || !left || !left->made)
+        return;
+    if (left->light)
+        select_counts(left->kind, left->force);
+    else
+        select(left->kind, left->series, left->force);
+}
+void VodLibrary::choose_later(VodKind kind, const std::string &series, bool light, bool force)
+{
+    force |= aside_->made && aside_->force && aside_->kind == kind && aside_->series == series;
+    aside_ = {kind, series, light, force, true};
+}
+
 // Providers commonly name episodes "Show S01E02"; unidentified episodes remain
 // individually selectable instead of guessing a show from a broad category.
 static std::string playlist_show(std::string_view name)
@@ -1134,6 +1167,11 @@ void VodLibrary::select(VodKind kind, std::string series, bool force)
 {
     if (!available())
         return;
+    if (aside_)
+    {
+        choose_later(kind, series, false, force);
+        return;
+    }
     const auto key = list_key(kind, series);
     if (playlist_)
     {
@@ -1262,6 +1300,11 @@ void VodLibrary::select_counts(VodKind kind, bool force)
 {
     if (!available())
         return;
+    if (aside_)
+    {
+        choose_later(kind, {}, true, force);
+        return;
+    }
     if (playlist_)
     {
         select(kind, {}, force);

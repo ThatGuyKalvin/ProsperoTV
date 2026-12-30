@@ -33,7 +33,6 @@ class SearchSheet
     void handle(const InputFrame &input, ui::Feedback &feedback);
     void update(float dt);
     void draw(ui::Canvas &canvas) const;
-    std::optional<Model::SearchResult> take_navigation();
 
   private:
     enum class Zone
@@ -62,7 +61,6 @@ class SearchSheet
     void draw_unlisted(ui::Canvas &canvas, const Rect &row, const char *label) const;
 
     std::vector<Model::SearchResult> results_;
-    std::optional<Model::SearchResult> navigation_;
     std::string results_query_;
     unsigned results_revision_ = ~0u, catalog_revision_ = ~0u;
     int result_focus_ = 0, result_top_ = 0;

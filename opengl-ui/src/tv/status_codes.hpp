@@ -155,6 +155,10 @@ enum class ModelStatus : std::uint8_t
     update_failed_title,
     update_failed_detail, // the count; the problem, as a line
     list_not_downloaded,
+    list_unread,     // the saved one
+    list_unread_why, // the source's name; why, as a line
+    unread_memory,
+    unread_drive,
     showing_saved_list,
     downloading_first,
     channel_count, // the count

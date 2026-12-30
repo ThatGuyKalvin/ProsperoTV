@@ -30,6 +30,12 @@ std::string title_count(const std::optional<unsigned> &count)
 {
     return count ? group_digits(*count) : std::string("—");
 }
+std::string channel_total(const Model &model)
+{
+    return model.has_catalog() ? group_digits(model.counts().channels)
+           : model.list_coming() ? tr("Loading…")
+                                 : tr("None yet");
+}
 // The opening: the set stands in the middle; its moments, in seconds.
 constexpr Rect kIntroSet{(kWidth - 800.0f) * 0.5f, 250.0f, 800.0f, 520.0f};
 constexpr float kIntroArrive = 0.55f; // the set comes out of the dark
@@ -637,7 +643,7 @@ void App::refresh(ui::Feedback &feedback)
         return;
     }
     feedback.play(audio::Cue::select);
-    model.refresh();
+    model.retry_list();
     if (model.refreshing())
         shared_.toasts.push(ui::StatusKind::info, tr("Updating the channel list"),
                             tr("You can keep browsing while it downloads."));
@@ -954,6 +960,7 @@ bool App::remote_search(const char *query)
     idle_seconds_ = 0;
     sleeping_ = false;
     iptv_ime_cancel();
+    shared_.model.drop_search_result();
     shared_.model.set_query(query);
     if (tabs_.active() == kHome)
         show_tab(kLive, true);
@@ -1061,7 +1068,18 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     const bool was_pin_prompt = model.pin_prompt();
     {
         const diag::FramePart timed(diag::FramePhase::poll);
+        if (input.pressed != 0 || input.nav != Direction::none)
+            model.drop_search_result(); // the user went on to something else
+        const auto shown = model.selected_source_id();
         model.poll();
+        // Pressed on the source that has just gone: it is not for what took its place.
+        if (model.selected_source_id() != shown)
+        {
+            if (input.pressed != 0 || input.nav != Direction::none)
+                model.resume_last(false);
+            input = {};
+        }
+        multiview_.stop_if_source_changed();
     }
     if (storage_wanted_ != StorageAction::none && model.usb_scanned(storage_scan_))
     {
@@ -1188,18 +1206,6 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     else if (search_.is_open())
     {
         search_.handle(input, feedback);
-        if (const auto navigation = search_.take_navigation())
-        {
-            search_.dismiss();
-            if (navigation->kind == Model::SearchResult::Kind::show)
-                show_tab(kVod, true);
-            else
-            {
-                model.clear_filters();
-                model.set_group(Group::all);
-                guide_sheet_.open(navigation->id, feedback, navigation->programme_start);
-            }
-        }
     }
     else if (library_sheet_.is_open())
     {
@@ -1212,6 +1218,19 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     else
     {
         handle_screen(input, feedback);
+    }
+    // At once for the source shown, later for one that is still being opened.
+    if (const auto navigation = model.take_search_navigation())
+    {
+        search_.dismiss();
+        if (navigation->kind == Model::SearchResult::Kind::show)
+            show_tab(kVod, true);
+        else
+        {
+            model.clear_filters();
+            model.set_group(Group::all);
+            guide_sheet_.open(navigation->id, feedback, navigation->programme_start);
+        }
     }
     browse_.set_selection_mode(multiview_.choosing());
     if (intro_ < 0 && !multiview_.active() && !update_.is_open() && !failure_.is_open() &&
@@ -1256,8 +1275,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     form_.set_disabled(kRowKids, !parental.enabled());
     form_.set_disabled(kRowParentUnlock, !parental.enabled() || parental.unlocked());
     form_.set_disabled(kRowParentLock, !parental.enabled() || !parental.unlocked());
-    form_.set_value_text(kRowChannels, model.has_catalog() ? group_digits(model.counts().channels)
-                                                           : tr("None yet"));
+    form_.set_value_text(kRowChannels, channel_total(model));
     form_.set_value_text(kRowMovies, title_count(model.counts().movies));
     form_.set_value_text(kRowShows, title_count(model.counts().shows));
     follow_channel(dt);
@@ -1266,6 +1284,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     search_focus_.target = search_focused_ ? 1.0f : 0.0f;
     search_focus_.update(dt, 18.0f);
     browse_.update(dt);
+    multiview_.stop_if_source_changed(); // by this frame's input
     const bool preview_allowed =
         !sleeping_ && !multiview_.active() && browsing() && shared_.settings.live_preview &&
         intro_ < 0 && !update_.is_open() && !failure_.is_open() && !search_.is_open() &&
@@ -1321,7 +1340,9 @@ void App::draw_status(ui::Canvas &canvas) const
     switch (model.level())
     {
     case Level::busy:
-        text = model.has_catalog() ? tr("Updating") : tr("Downloading");
+        text = model.list_coming() && !model.has_catalog() ? model.status()
+               : model.has_catalog()                       ? tr("Updating")
+                                                           : tr("Downloading");
         // A large list takes a while: say how far it is, in thousands.
         if (const unsigned so_far = model.refresh_progress() / 1000u * 1000u; so_far != 0)
             text += "  " + group_digits(so_far);
@@ -1431,8 +1452,7 @@ void App::draw_settings(ui::Canvas &canvas) const
         list.rounded_rect({x, y + 22.0f, right - x, 1.0f}, 0.0f, kWhite.with_alpha(0.1f));
     };
     fact(tr("Source"), source_label(model.active_source()));
-    fact(tr("Channels"),
-         model.has_catalog() ? group_digits(model.counts().channels) : tr("None yet"));
+    fact(tr("Channels"), channel_total(model));
     fact(tr("Movies"), title_count(model.counts().movies));
     fact(tr("TV shows"), title_count(model.counts().shows));
     fact(tr("Favorites"), group_digits(model.group_size(Group::favorites)));

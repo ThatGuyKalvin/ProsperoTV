@@ -15,6 +15,7 @@
 #include <map>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 namespace ptv
@@ -167,6 +168,14 @@ class VodLibrary
     unsigned lists_held() const;
     // Frees the held and parked lists; the next select reads the cache again.
     void release();
+    // Room for another source's list: all is let go and nothing is read or asked for, but what is
+    // chosen, then or meanwhile, is remembered. take_back() chooses it again, if `again`.
+    void set_aside();
+    void take_back(bool again = true);
+    bool aside() const
+    {
+        return aside_.has_value();
+    }
     // The lists downloaded and saved since last asked, those let go while saving included.
     std::vector<SavedVodList> take_saved();
     // The lists whose save interrupt() ended.
@@ -328,6 +337,14 @@ class VodLibrary
         bool truncated = false, east_asian = false, korean = false;
     };
     Parked parked_;
+    struct Choice
+    {
+        VodKind kind = VodKind::movies;
+        std::string series{};
+        bool light = false, force = false, made = false;
+    };
+    void choose_later(VodKind kind, const std::string &series, bool light, bool force);
+    std::optional<Choice> aside_; // while set aside
     // A scheduler of its own when no Model shares one; before the jobs, so it outlives them.
     std::unique_ptr<Standalone> own_;
     // At work for the list chosen now: its download, the read of its saved copy, which may go

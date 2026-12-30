@@ -5,7 +5,9 @@
 #include "core/save_file.hpp"
 #include "host_platform.hpp"
 #include "host_preview.hpp"
+#include "io_vfs.hpp"
 #include "large_list.hpp"
+#include "list_shown.hpp"
 #include "tv/app.hpp"
 #include "tv/settings.hpp"
 #include "tv/backup.hpp"
@@ -13,8 +15,10 @@
 #include "tv/draw.hpp"
 #include "tv/diag.hpp"
 #include "tv/remote_input.hpp"
+#include "tv/tv_remote_input.hpp"
 #include "tv/playback_osd.hpp"
 #include "iptv_input.h"
+#include "iptv_store.h"
 #include "iptv_xtream.h"
 
 #include <gtest/gtest.h>
@@ -112,7 +116,7 @@ class AppTest : public ::testing::Test
         host::set_network(true, playlist_);
         host::add_playlist_source(dir_);
         model_ = std::make_unique<ptv::Model>(dir_);
-        ASSERT_TRUE(model_->open());
+        ASSERT_TRUE(opened(*model_));
         for (int i = 0; i < 400 && (model_->refreshing() || model_->reading()); ++i)
         {
             model_->poll();
@@ -213,6 +217,8 @@ class AppTest : public ::testing::Test
             std::to_string(index) + R"(.m3u","name":"Test playlist"})";
         std::string response;
         if (model_->remote_sources(body, response) != 200)
+            return 0;
+        if (!list_shown(*model_))
             return 0;
         for (int i = 0; i < 400 && model_->refreshing(); ++i)
         {
@@ -546,7 +552,7 @@ TEST_F(AppTest, HomeStartsFirstRoutesFavoritesAndKeepsLiveAndVodAdjacent)
 {
     model_->view.tab = 0;
     ASSERT_EQ(model_->toggle_favorite(3), ptv::Model::Starred::added);
-    model_->report_watch(model_->channel(3).id);
+    model_->report_watch(model_->selected_source_id(), model_->channel(3).id);
     auto rows = model_->home_items();
     ASSERT_EQ(rows[1].size(), 1u);
     ASSERT_EQ(rows[2].size(), 1u);
@@ -794,7 +800,7 @@ TEST_F(AppTest, TheMenuComesBackWhereItWas)
     // A channel plays: the interface is thrown away and made again.
     app_.reset();
     model_->close();
-    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(opened(*model_));
     make_app();
     EXPECT_EQ(model_->view.focused_channel, focused);
     press(Action::confirm);
@@ -1079,7 +1085,7 @@ TEST_F(AppTest, AChannelThatFailedIsAskedAboutFirst)
     const std::string id(model_->channel(4).id);
     app_.reset();
     model_->close();
-    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(opened(*model_));
     model_->report_playback_failure(id.c_str(), "Channel 04", -5, 2, "The stream did not answer.");
     make_app();
     ASSERT_TRUE(app_->asking());
@@ -1102,7 +1108,7 @@ TEST_F(AppTest, WithNoSourceLiveTvLeadsToSourcesWhereOneIsSetUp)
     fs::create_directories(fresh);
     const int fetches = host::fetch_count();
     model_ = std::make_unique<ptv::Model>(fresh);
-    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(opened(*model_));
     EXPECT_FALSE(model_->refreshing());
     EXPECT_FALSE(model_->has_catalog());
     EXPECT_FALSE(model_->catalog_failed());
@@ -1118,6 +1124,7 @@ TEST_F(AppTest, WithNoSourceLiveTvLeadsToSourcesWhereOneIsSetUp)
     host::set_keyboard_text("https://lists.example.invalid/mine.m3u");
     idle(4);
     EXPECT_EQ(model_->active_source(), iptv::SourceKind::Custom);
+    ASSERT_TRUE(list_shown(*model_));
     for (int i = 0; i < 200 && model_->refreshing(); ++i)
     {
         idle(1);
@@ -1200,6 +1207,7 @@ TEST_F(AppTest, TwoPlaylistsHaveTheirOwnHealth)
     EXPECT_GT(updated, 0);
     // Back on the slot's playlist, offline: only that row fails.
     model_->use_saved_source(playlist);
+    ASSERT_TRUE(list_shown(*model_));
     idle();
     host::set_network(false, playlist_);
     model_->refresh();
@@ -1294,6 +1302,7 @@ TEST_F(AppTest, SourcesTurnOffAndOn)
     press(Action::back);
     // Off, it cannot be used; Cross turns it on.
     model_->use_saved_source(first);
+    ASSERT_TRUE(list_shown(*model_));
     EXPECT_EQ(model_->selected_source_id(), second);
     press(Action::confirm);
     EXPECT_TRUE(model_->source_prefs(first).enabled);
@@ -1322,7 +1331,7 @@ TEST_F(AppTest, AnOffAccountChecksNothing)
         ASSERT_TRUE(library.save_source(&account));
     }
     model_ = std::make_unique<ptv::Model>(dir_);
-    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(opened(*model_));
     make_app();
     ASSERT_NE(model_->selected_source_id(), 6);
     EXPECT_FALSE(model_->source_hosts_resting(6));
@@ -1464,7 +1473,7 @@ TEST_F(AppTest, AChosenSourceThatIsOffIsNotUsedOff)
             ASSERT_TRUE(saved.select_source(playlist));
         }
         model_ = std::make_unique<ptv::Model>(dir_);
-        ASSERT_TRUE(model_->open());
+        ASSERT_TRUE(opened(*model_));
         make_app();
     };
     reopen(true);
@@ -1506,7 +1515,7 @@ TEST_F(AppTest, ARestoredBackupWithItsChosenSourceOffIsRepaired)
                 ASSERT_FALSE(prefs.enabled); // the backup carried it Off
     }
     model_ = std::make_unique<ptv::Model>(dir_);
-    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(opened(*model_));
     make_app();
     EXPECT_EQ(model_->selected_source_id(), first);
     EXPECT_TRUE(model_->source_prefs(first).enabled);
@@ -1518,6 +1527,465 @@ TEST_F(AppTest, ARestoredBackupWithItsChosenSourceOffIsRepaired)
             EXPECT_TRUE(prefs.enabled);
 }
 
+// Two sources with saved lists, the second one's open held: what the controller, the phone's
+// buttons and the TV's remote do meanwhile, and in the frame the list changes.
+class SwitchingApp : public AppTest
+{
+  protected:
+    static constexpr std::int64_t kOther = 6;
+    void SetUp() override
+    {
+        AppTest::SetUp();
+        ASSERT_FALSE(HasFatalFailure());
+        app_.reset();
+        model_->close();
+        model_.reset();
+        const std::string url = "https://other.example.invalid/list.m3u";
+        {
+            ptv::Library library;
+            ASSERT_TRUE(library.open(dir_ + "/prosperotv-library.sqlite3"));
+            ptv::SavedSource source{kOther, 1,  "Other list", url,
+                                    {},     {}, {},           ptv::RefreshSchedule::manual};
+            ASSERT_TRUE(library.save_source(&source));
+        }
+        std::string text = "#EXTM3U\n";
+        for (int i = 0; i < 12; ++i)
+            text += "#EXTINF:-1,Other " + std::to_string(i) + "\nhttps://other.example.invalid/" +
+                    std::to_string(i) + ".m3u8\n";
+        ASSERT_EQ(
+            iptv::SaveCatalog(ptv::SourcePaths::of(dir_, kOther, iptv::SourceKind::Custom).catalog,
+                              iptv::ParseExtendedM3u(text, iptv::CustomSourceId(url))),
+            iptv::StoreStatus::ok);
+        model_ = std::make_unique<ptv::Model>(dir_);
+        ASSERT_TRUE(opened(*model_));
+        ASSERT_TRUE(poll_until([&] { return !model_->refreshing() && !model_->reading(); }));
+        first_ = model_->selected_source_id();
+        ASSERT_NE(first_, kOther);
+        model_->view.tab = 1;
+        make_app();
+        ptv::PlayRequest ignored;
+        (void)model_->take_play_request(&ignored);
+    }
+    void TearDown() override
+    {
+        host::release(held_); // the model waits for its jobs as it goes
+        AppTest::TearDown();
+    }
+    void hold_open()
+    {
+        held_ = host::hold({"ptv-open", "read.open"});
+    }
+    void choose_other()
+    {
+        hold_open();
+        model_->use_saved_source(kOther);
+        ASSERT_TRUE(poll_until([&] { return host::held(held_); }));
+    }
+    // Read, but not on screen yet: the next frame's poll shows it.
+    void read_other()
+    {
+        host::release(held_);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (model_->jobs().view().running(ptv::jobs::JobClass::source_open) != 0 &&
+               std::chrono::steady_clock::now() < until)
+            std::this_thread::yield();
+        ASSERT_TRUE(model_->opening());
+    }
+    // One press of OK as each device sends it, the way main.cpp merges them.
+    static std::vector<std::pair<const char *, hui::InputFrame>> confirms()
+    {
+        hui::InputFrame pad;
+        pad.connected = true;
+        pad.pressed = pad.held = hui::action_bit(Action::confirm);
+        hui::InputTracker tracker;
+        const hui::PadSample samples[] = {ptv::tv_remote_sample(IPTV_TV_REMOTE_CROSS, 1000),
+                                          ptv::tv_remote_sample(0, 1000)};
+        hui::InputFrame tv; // the controller is off
+        ptv::merge_tv_remote(tv, tracker.update(samples, 1000));
+        return {
+            {"controller", pad}, {"phone", ptv::remote_input(IPTV_INPUT_CROSS)}, {"TV remote", tv}};
+    }
+    // The app started again on this tab, with its source's list still on its way.
+    void restart(int tab)
+    {
+        app_.reset();
+        model_->close();
+        model_ = std::make_unique<ptv::Model>(dir_);
+        hold_open();
+        ASSERT_TRUE(model_->open());
+        ASSERT_TRUE(poll_until([&] { return host::held(held_); }));
+        model_->view.tab = tab;
+        make_app();
+        ASSERT_TRUE(model_->opening() && !model_->has_catalog());
+    }
+    // Where the last frame says this, found by its letters in any face.
+    std::vector<float> lines_saying(const std::string &text) const
+    {
+        const auto letters = [](const hui::gfx::DrawList &list)
+        {
+            std::vector<hui::gfx::Instance> found;
+            for (const auto &instance : list.instances())
+                if (static_cast<int>(instance.params[3] + 0.5f) ==
+                    static_cast<int>(hui::gfx::Shape::glyph))
+                    found.push_back(instance);
+            return found;
+        };
+        std::vector<float> lines;
+        const auto &fonts = font_set().fonts;
+        for (const auto *face : {&fonts.regular, &fonts.semibold})
+        {
+            hui::gfx::DrawList alone;
+            hui::ui::text(alone, *face, text, 100, 100, 24, hui::gfx::Color::rgb(0xffffff));
+            const auto wanted = letters(alone);
+            EXPECT_FALSE(wanted.empty());
+            for (const auto *layer : {&frame_.scene, &frame_.overlay})
+            {
+                const auto drawn = letters(*layer);
+                const auto same = [](const auto &a, const auto &b)
+                { return std::equal(std::begin(a.extra), std::end(a.extra), std::begin(b.extra)); };
+                for (auto at = drawn.begin(); (at = std::search(at, drawn.end(), wanted.begin(),
+                                                                wanted.end(), same)) != drawn.end();
+                     ++at)
+                    lines.push_back(at->rect[1]);
+            }
+        }
+        return lines;
+    }
+    bool says(const std::string &text) const
+    {
+        return !lines_saying(text).empty();
+    }
+    std::int64_t first_ = 0;
+    unsigned held_ = 0;
+};
+
+TEST_F(SwitchingApp, OkWhileAnotherSourceOpensPlaysWhatIsOnScreen)
+{
+    choose_other();
+    for (const auto &[device, input] : confirms())
+    {
+        SCOPED_TRACE(device);
+        ASSERT_TRUE(input.is_pressed(Action::confirm));
+        frame(input);
+        ptv::PlayRequest request;
+        ASSERT_TRUE(model_->take_play_request(&request));
+        EXPECT_EQ(request.library_source, first_);
+        EXPECT_TRUE(model_->channel(0).name.starts_with("Channel"));
+        idle();
+    }
+    EXPECT_TRUE(model_->opening());
+}
+
+TEST_F(SwitchingApp, OkInTheFrameTheListChangesPlaysNothing)
+{
+    for (const auto &[device, input] : confirms())
+    {
+        SCOPED_TRACE(device);
+        ASSERT_NO_FATAL_FAILURE(choose_other());
+        ASSERT_NO_FATAL_FAILURE(read_other());
+        frame(input);
+        ASSERT_EQ(model_->selected_source_id(), kOther);
+        ptv::PlayRequest request;
+        EXPECT_FALSE(model_->take_play_request(&request));
+        model_->use_saved_source(first_);
+        ASSERT_TRUE(list_shown(*model_));
+        idle();
+    }
+}
+
+// Cross and Options on a list that could not be read read it again. The drive failing that too,
+// they download.
+TEST_F(SwitchingApp, TryAgainReadsTheSavedList)
+{
+    const auto count = [](const char *name)
+    {
+        const auto started = host::started_threads();
+        return std::ranges::count(started, name, &host::StartedThread::name);
+    };
+    std::uint64_t clock = 1000000;
+    const auto ended = [&]
+    {
+        return poll_until(
+            [&]
+            {
+                host::set_monotonic_us(clock += 50000);
+                return !model_->opening();
+            });
+    };
+    host::set_monotonic_us(clock); // before a read that fails says when it is asked for again
+    io_vfs::Refusing refusing;
+    for (const auto button : {Action::confirm, Action::menu})
+        for (const bool recovers : {true, false})
+        {
+            SCOPED_TRACE(testing::Message() << (button == Action::menu ? "Options" : "Cross")
+                                            << (recovers ? ", recovers" : ""));
+            const auto file = ptv::SourcePaths::of(dir_, kOther, iptv::SourceKind::Custom).catalog;
+            io_vfs::Refusing::on_open = [file](const std::string &name)
+            { return name == file ? SQLITE_IOERR : SQLITE_OK; };
+            const auto downloads = count("iptv-catalog");
+            model_->use_saved_source(kOther);
+            ASSERT_TRUE(ended());
+            idle();
+            ASSERT_FALSE(model_->has_catalog());
+            EXPECT_FALSE(lines_saying("Other list: The drive could not be read").empty());
+            if (recovers)
+                io_vfs::Refusing::on_open = nullptr;
+            const auto reads = count("ptv-open");
+            press(button, 0);
+            EXPECT_TRUE(model_->opening());
+            press(button, 0); // once is enough
+            ASSERT_TRUE(ended());
+            EXPECT_EQ(count("ptv-open"), reads + (recovers ? 1 : 4));
+            EXPECT_FALSE(model_->refreshing());
+            EXPECT_EQ(count("iptv-catalog"), downloads);
+            EXPECT_EQ(model_->has_catalog(), recovers);
+            if (!recovers)
+            {
+                idle();
+                press(button, 0);
+                EXPECT_TRUE(model_->refreshing());
+                EXPECT_FALSE(model_->opening());
+                ASSERT_TRUE(poll_until([&] { return !model_->refreshing(); }));
+                EXPECT_EQ(count("iptv-catalog"), downloads + 1);
+                io_vfs::Refusing::on_open = nullptr;
+            }
+            model_->use_saved_source(first_);
+            ASSERT_TRUE(ended());
+            ASSERT_TRUE(poll_until([&] { return !model_->refreshing() && !model_->reading(); }));
+            idle();
+        }
+    host::set_monotonic_us(0);
+}
+
+// Pressed while a list is read as usual, Options updates it once it is shown.
+TEST_F(SwitchingApp, OptionsDuringAnOpenUpdatesAfterwards)
+{
+    ASSERT_NO_FATAL_FAILURE(restart(1));
+    const auto requests = host::requests().size();
+    press(Action::menu);
+    EXPECT_TRUE(model_->opening());
+    EXPECT_TRUE(model_->refreshing()); // owed
+    EXPECT_FALSE(model_->refresh_running());
+    EXPECT_EQ(host::requests().size(), requests);
+    host::release(held_);
+    ASSERT_TRUE(poll_until([&] { return !model_->opening(); }));
+    EXPECT_TRUE(model_->has_catalog());
+    EXPECT_TRUE(model_->refreshing());
+    ASSERT_TRUE(poll_until([&] { return !model_->refreshing(); }));
+    EXPECT_GT(host::requests().size(), requests);
+}
+
+TEST_F(SwitchingApp, ASearchResultWaitsForItsSourceUnlessSomethingElseIsPressed)
+{
+    for (const bool pressed : {false, true})
+    {
+        SCOPED_TRACE(pressed);
+        model_->begin_search();
+        model_->set_query("Other 7");
+        ASSERT_TRUE(poll_until([&] { return !model_->search_loading(); }));
+        const auto results = model_->search_results("Other 7");
+        ASSERT_EQ(results.size(), 1u);
+        ASSERT_EQ(results[0].saved_source_id, kOther);
+        hold_open();
+        ASSERT_TRUE(model_->activate_search_result(results[0]));
+        idle();
+        ptv::PlayRequest request;
+        EXPECT_FALSE(model_->take_play_request(&request)); // not before its list is there
+        EXPECT_EQ(model_->selected_source_id(), first_);
+        if (pressed)
+            move(Direction::down);
+        host::release(held_);
+        ASSERT_TRUE(list_shown(*model_));
+        EXPECT_EQ(model_->selected_source_id(), kOther);
+        ASSERT_EQ(model_->take_play_request(&request), !pressed);
+        if (!pressed)
+        {
+            EXPECT_EQ(request.channel_id, results[0].id);
+            EXPECT_EQ(request.library_source, kOther);
+        }
+        model_->set_query("");
+        model_->use_saved_source(first_);
+        ASSERT_TRUE(list_shown(*model_));
+        idle();
+    }
+}
+
+TEST_F(SwitchingApp, TheSourceChosenSaysSoBeforeItsListIsIn)
+{
+    model_->view.tab = 4;
+    make_app();
+    move(Direction::down);
+    const auto in_use = [&](const std::string &name)
+    {
+        for (const float row : lines_saying(name))
+            for (const float badge : lines_saying("In use"))
+                if (std::abs(row - badge) < 40)
+                    return true;
+        return false;
+    };
+    ASSERT_TRUE(says("Other list"));
+    ASSERT_TRUE(says("In use"));
+    ASSERT_FALSE(in_use("Other list"));
+    const int focus = model_->view.focused_source;
+    choose_other();
+    frame({});
+    EXPECT_TRUE(in_use("Other list"));
+    EXPECT_EQ(lines_saying("In use").size(), 1u);
+    EXPECT_TRUE(says("Loading the saved list…"));
+    EXPECT_EQ(model_->view.focused_source, focus);
+    model_->use_saved_source(first_); // back to the one shown: nothing else changes
+    host::release(held_);
+    ASSERT_TRUE(list_shown(*model_));
+    idle();
+    EXPECT_FALSE(in_use("Other list"));
+    EXPECT_FALSE(says("Loading the saved list…"));
+    EXPECT_EQ(model_->view.focused_source, focus);
+}
+
+TEST_F(SwitchingApp, NothingIsMissingWhileAFoundChannelsSourceOpens)
+{
+    model_->begin_search();
+    model_->set_query("Other 7");
+    ASSERT_TRUE(poll_until([&] { return !model_->search_loading(); }));
+    const auto results = model_->search_results("Other 7");
+    ASSERT_EQ(results.size(), 1u);
+    hold_open();
+    ASSERT_TRUE(model_->activate_search_result(results[0]));
+    idle();
+    ASSERT_TRUE(model_->opening());
+    EXPECT_FALSE(says("No channels match"));
+    press(Action::r3); // the guide
+    ASSERT_TRUE(app_->guide_open());
+    EXPECT_FALSE(says("No channels match"));
+    EXPECT_TRUE(says("Loading…"));
+    EXPECT_EQ(model_->search_empty_text(), "No matches yet. The channel list is still loading.");
+    host::release(held_);
+    ASSERT_TRUE(list_shown(*model_));
+    EXPECT_EQ(model_->selected_source_id(), kOther);
+    make_app();
+    model_->set_query("nothing like it");
+    idle();
+    EXPECT_TRUE(says("No channels match"));
+}
+
+TEST_F(SwitchingApp, HomeHintsOnlyOnceTheListIsIn)
+{
+    const std::string hint = "Favorite a channel in Live";
+    model_->view.tab = 0;
+    make_app();
+    ASSERT_TRUE(says(hint));
+    model_->toggle_favorite(3);
+    ASSERT_NO_FATAL_FAILURE(restart(0));
+    EXPECT_TRUE(says("Favorites"));
+    EXPECT_FALSE(says(hint));
+    EXPECT_FALSE(says("Watch channels to build"));
+    host::release(held_);
+    ASSERT_TRUE(list_shown(*model_));
+    idle();
+    EXPECT_FALSE(says(hint)); // there is one
+    EXPECT_TRUE(says("Watch channels to build"));
+}
+
+TEST_F(SwitchingApp, NoScreenCallsAListEmptyBeforeItIsIn)
+{
+    ASSERT_NO_FATAL_FAILURE(restart(2));
+    EXPECT_TRUE(says("Loading…"));
+    model_->view.vod_kind = 0;
+    model_->view.vod_all = true;
+    make_app();
+    EXPECT_FALSE(says("No matching titles"));
+    EXPECT_TRUE(says("Loading…"));
+    model_->view.vod_kind = -1;
+    model_->view.tab = 5;
+    make_app();
+    EXPECT_FALSE(says("None yet"));
+    EXPECT_TRUE(says("Loading…"));
+    model_->view.tab = 0;
+    make_app();
+    press(Action::north);
+    ASSERT_TRUE(says("PICTURE SIZE"));
+    EXPECT_FALSE(says("Not listed by this source"));
+    EXPECT_FALSE(says("channels match"));
+    EXPECT_TRUE(says("Loading…"));
+    host::release(held_);
+    ASSERT_TRUE(list_shown(*model_));
+    idle(60);
+    EXPECT_TRUE(says("channels match"));
+}
+
+// A grid opened on the old channels goes at the swap, and the browser under it works again.
+TEST_F(SwitchingApp, MultiviewEndsWithTheSourceItWasOpenedOn)
+{
+    host::set_preview(true);
+    app_->configure_preview([](unsigned old, const ptv::ImagePixels &) { return old ? old : 91u; },
+                            [](unsigned) {});
+    ASSERT_NO_FATAL_FAILURE(choose_other());
+    press(Action::l3);
+    idle(60);
+    const auto starts = host::preview_starts();
+    ASSERT_NO_FATAL_FAILURE(read_other());
+    idle(60);
+    ASSERT_EQ(model_->selected_source_id(), kOther);
+    press(Action::confirm); // the tile, full screen
+    ptv::PlayRequest request;
+    ASSERT_TRUE(model_->take_play_request(&request));
+    EXPECT_EQ(request.library_source, kOther);
+    press(Action::menu, 0); // only the browser under the grid takes it
+    EXPECT_TRUE(model_->refreshing());
+    EXPECT_GT(starts, 0u);
+    app_->stop_preview();
+    ASSERT_TRUE(poll_until([&] { return host::preview_starts() == host::preview_stops(); }));
+    host::set_preview(false);
+}
+
+// Whatever is pressed around a swap plays a channel of the source shown, and never in its frame.
+TEST_F(SwitchingApp, AnyPressAroundASwapIsSafe)
+{
+    host::set_preview(true);
+    const Action actions[] = {Action::confirm, Action::north,     Action::west,      Action::touch,
+                              Action::r3,      Action::page_next, Action::jump_next, Action::l3,
+                              Action::back,    Action::page_prev, Action::jump_prev};
+    unsigned seed = 1;
+    const auto next = [&] { return seed = seed * 1103515245u + 12345u, (seed >> 16) & 0x7fffu; };
+    for (int round = 0; round < 60; ++round)
+    {
+        SCOPED_TRACE(round);
+        const auto target = model_->chosen_source_id() == kOther ? first_ : kOther;
+        hold_open();
+        model_->use_saved_source(target);
+        const auto poke = [&]
+        {
+            hui::InputFrame input;
+            input.connected = true;
+            if (next() % 3 == 0)
+                input.nav = next() % 2 ? Direction::down : Direction::right;
+            else
+            {
+                input.pressed = hui::action_bit(actions[next() % std::size(actions)]);
+                input.held = input.pressed;
+            }
+            const auto shown = model_->selected_source_id();
+            frame(input);
+            ptv::PlayRequest request;
+            if (model_->take_play_request(&request))
+            {
+                EXPECT_EQ(request.library_source, model_->selected_source_id());
+                EXPECT_EQ(shown, model_->selected_source_id()) << "in the frame of the swap";
+            }
+            if (host::keyboard_requests() != 0)
+                host::cancel_keyboard();
+        };
+        for (int i = 0; i < 12; ++i)
+            poke();
+        host::release(held_);
+        for (int i = 0; i < 4000 && model_->opening(); ++i)
+            poke();
+        for (int i = 0; i < 6; ++i)
+            poke();
+    }
+    host::set_preview(false);
+}
+
 // Without the v2 tables, order and on/off say they could not be saved.
 TEST_F(AppTest, SourceOrderAndOffSayWhenTheyCannotBeSaved)
 {
@@ -1525,6 +1993,7 @@ TEST_F(AppTest, SourceOrderAndOffSayWhenTheyCannotBeSaved)
     const auto first = add_test_playlist(0);
     ASSERT_GT(first, 4);
     model_->use_saved_source(playlist);
+    ASSERT_TRUE(list_shown(*model_));
     idle();
     app_.reset();
     model_->close();
@@ -1538,7 +2007,7 @@ TEST_F(AppTest, SourceOrderAndOffSayWhenTheyCannotBeSaved)
               SQLITE_OK);
     sqlite3_close(db);
     model_ = std::make_unique<ptv::Model>(dir_);
-    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(opened(*model_));
     make_app();
     model_->take_notices();
     const auto said = [&]
@@ -1573,7 +2042,7 @@ TEST_F(AppTest, AFailedRefreshStillShowsAfterARestart)
     app_.reset();
     model_->close();
     model_ = std::make_unique<ptv::Model>(dir_);
-    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(opened(*model_));
     make_app();
     ASSERT_FALSE(model_->refreshing());
     EXPECT_EQ(model_->health(playlist), ptv::SourceHealth::stale);
@@ -1614,7 +2083,7 @@ TEST_F(AppTest, StartupIgnoresALastChannelFromAnOffSource)
             ASSERT_TRUE(saved.set_source_enabled(first, first_on));
         }
         model_ = std::make_unique<ptv::Model>(dir_);
-        ASSERT_TRUE(model_->open());
+        ASSERT_TRUE(opened(*model_));
         make_app();
     };
     reopen(true);
@@ -1629,6 +2098,7 @@ TEST_F(AppTest, EverySourceOff)
     const auto playlist = model_->selected_source_id();
     EXPECT_FALSE(model_->all_sources_off());
     model_->use_saved_source(1);
+    ASSERT_TRUE(list_shown(*model_));
     idle();
     ASSERT_EQ(model_->selected_source_id(), 1);
     ASSERT_TRUE(model_->set_source_enabled(playlist, false));
@@ -1653,6 +2123,7 @@ TEST_F(AppTest, ASourceNeverRefreshedSaysSo)
     const std::string body =
         R"({"operation":"save","id":0,"kind":1,"schedule":2,"url":"https://lists.example.invalid/never.m3u","name":"Never"})";
     ASSERT_EQ(model_->remote_sources(body, response), 200);
+    ASSERT_TRUE(list_shown(*model_));
     for (int i = 0; i < 400 && model_->refreshing(); ++i)
     {
         idle(1);
@@ -1665,6 +2136,7 @@ TEST_F(AppTest, ASourceNeverRefreshedSaysSo)
     ASSERT_GT(never, 4);
     // Saved and refreshed on save; another source in use, and its list file gone.
     model_->use_saved_source(2);
+    ASSERT_TRUE(list_shown(*model_));
     idle();
     app_.reset();
     model_->close();
@@ -1682,7 +2154,7 @@ TEST_F(AppTest, ASourceNeverRefreshedSaysSo)
     }
     std::filesystem::remove(dir_ + "/prosperotv-source-" + std::to_string(never) + ".sqlite3");
     model_ = std::make_unique<ptv::Model>(dir_);
-    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(opened(*model_));
     make_app();
     EXPECT_EQ(model_->source_list_unix(never), 0);
     EXPECT_GT(model_->source_list_unix(2), 0); // the one in use: its saved list
@@ -1809,7 +2281,7 @@ TEST_F(AppTest, SourceMenuRemoveTakesOneCross)
     app_.reset();
     model_->close();
     model_ = std::make_unique<ptv::Model>(dir_);
-    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(opened(*model_));
     ASSERT_NE(model_->saved_source(2), nullptr);
     EXPECT_TRUE(model_->saved_source(2)->url.empty());
     EXPECT_EQ(model_->selected_source_id(), 1);
@@ -1903,7 +2375,7 @@ TEST_F(AppTest, SourceMenuRemoveXtreamPortalsAndLocalSources)
         std::ofstream(dir_ + "/" + file) << "cache";
 
     model_ = std::make_unique<ptv::Model>(dir_);
-    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(opened(*model_));
     for (int frame = 0; frame < 400 && model_->refreshing(); ++frame)
     {
         model_->poll();
@@ -1990,7 +2462,7 @@ TEST_F(AppTest, ServerAddressSheetEditsTheListWithoutReloadingTheChannels)
         ASSERT_TRUE(library.select_source(3));
     }
     model_ = std::make_unique<ptv::Model>(dir_);
-    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(opened(*model_));
     for (int i = 0; i < 1000 && (model_->refreshing() || model_->guide_refreshing()); ++i)
     {
         model_->poll();
@@ -2353,7 +2825,7 @@ TEST_F(AppTest, SleepTimerSurvivesMenuReopenExpiresOnceAndKeepsPreviewAsleep)
     ASSERT_GT(deadline, 0u);
     app_.reset();
     model_->close();
-    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(opened(*model_));
     make_app();
     EXPECT_EQ(model_->sleep_timer.deadline(), deadline);
     // Advance the controlled clock to the exact deadline, independently of host uptime.
@@ -3461,7 +3933,7 @@ TEST_F(AppTest, RandomInputNeverBreaksIt)
         {
             app_.reset();
             model_->close();
-            ASSERT_TRUE(model_->open());
+            ASSERT_TRUE(opened(*model_));
             if (random() % 2 == 0)
                 model_->report_playback_failure(request.channel_id.c_str(),
                                                 request.channel_name.c_str(), -1, 1, "");
@@ -3514,7 +3986,7 @@ TEST_F(AppTest, PreviewsMultiviewAndSourceChecksWaitForAnAddressCheckLetGo)
         if (check)
             host::set_preview_probe(static_cast<int>(ptv::ProbeOutcome::unknown), 0, 1000);
         model_ = std::make_unique<ptv::Model>(dir_);
-        ASSERT_TRUE(model_->open());
+        ASSERT_TRUE(opened(*model_));
         model_->view.tab = preview ? 4 : 1; // no preview yet, so the address check may begin
         ptv::Settings settings;
         settings.live_preview = preview;
@@ -3571,7 +4043,7 @@ TEST_F(AppTest, PreviewsAndMultiviewWaitForASourceCheckLetGo)
         host::set_preview(true);
         host::set_preview_probe(static_cast<int>(ptv::ProbeOutcome::unknown), 0, 1000);
         model_ = std::make_unique<ptv::Model>(dir_);
-        ASSERT_TRUE(model_->open());
+        ASSERT_TRUE(opened(*model_));
         model_->view.tab = preview ? 4 : 1;
         ptv::Settings settings;
         settings.live_preview = preview;

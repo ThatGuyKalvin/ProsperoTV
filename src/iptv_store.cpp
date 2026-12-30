@@ -5,6 +5,8 @@
 #include "iptv_store.h"
 
 #include <sqlite3.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <climits>
@@ -38,9 +40,9 @@ StoreStatus MapSqlite(int result)
     case SQLITE_NOTADB:
     case SQLITE_SCHEMA:
         return StoreStatus::corrupt;
-    case SQLITE_TOOBIG:
     case SQLITE_NOMEM:
-    case SQLITE_FULL:
+        return StoreStatus::out_of_memory;
+    case SQLITE_TOOBIG:
         return StoreStatus::too_large;
     case SQLITE_MISUSE:
     case SQLITE_RANGE:
@@ -50,24 +52,31 @@ StoreStatus MapSqlite(int result)
     }
 }
 
+// Why the statement just finalized gave no answer. No error, or a table that is not there: the
+// file does not hold it.
+StoreStatus Failure(sqlite3 *database)
+{
+    const int error = sqlite3_errcode(database);
+    const StoreStatus status = MapSqlite(error);
+    return status == StoreStatus::ok || error == SQLITE_ERROR ? StoreStatus::corrupt : status;
+}
+
 bool Cancelled(const StoreLimits &limits)
 {
     return StoreWatch{limits.control}.cancelled();
 }
 
+// Max for a missing file; a folder has no size. One that cannot be opened is there: whoever opens
+// it finds out. It is not tried here: closing it would drop every lock this process has on it,
+// SQLite's too.
 std::size_t FileSize(const std::string &path)
 {
-    std::FILE *file = std::fopen(path.c_str(), "rb");
-    if (!file)
-        return std::numeric_limits<std::size_t>::max();
-    if (std::fseek(file, 0, SEEK_END) != 0)
+    struct stat file
     {
-        std::fclose(file);
+    };
+    if (stat(path.c_str(), &file) != 0 || file.st_size < 0)
         return std::numeric_limits<std::size_t>::max();
-    }
-    const long end = std::ftell(file);
-    std::fclose(file);
-    return end < 0 ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(end);
+    return S_ISREG(file.st_mode) ? static_cast<std::size_t>(file.st_size) : 0;
 }
 
 bool Exists(const std::string &path)
@@ -655,8 +664,8 @@ static StoreStatus LoadCatalogFile(const std::string &path, Catalog *catalog,
     sqlite3_finalize(statement);
     if (!ok || version < kOldestSchemaVersion || version > kSchemaVersion)
     {
+        const StoreStatus status = ok ? StoreStatus::unsupported_version : Failure(database);
         sqlite3_close_v2(database);
-        const StoreStatus status = ok ? StoreStatus::unsupported_version : StoreStatus::corrupt;
         SetReport(report, status, 0, bytes);
         return status;
     }
@@ -668,6 +677,13 @@ static StoreStatus LoadCatalogFile(const std::string &path, Catalog *catalog,
     if (ok)
         loaded.source_id = static_cast<std::uint64_t>(sqlite3_column_int64(statement, 0));
     sqlite3_finalize(statement);
+    if (!ok) // before the next statement clears the reason
+    {
+        const StoreStatus status = Cancelled(limits) ? StoreStatus::cancelled : Failure(database);
+        sqlite3_close_v2(database);
+        SetReport(report, status, 0, bytes);
+        return status;
+    }
 
     std::uint64_t saved_unix = 0;
     statement = nullptr;
@@ -771,6 +787,7 @@ static StoreStatus LoadCatalogFile(const std::string &path, Catalog *catalog,
     if (ok && limits.quick_check)
         ok = QuickCheck(database);
     result = ok ? SQLITE_OK : sqlite3_errcode(database);
+    const StoreStatus failed = ok ? StoreStatus::ok : Failure(database);
     sqlite3_close_v2(database);
 
     // Asked again: a step ended early can look like the end of a table.
@@ -781,15 +798,21 @@ static StoreStatus LoadCatalogFile(const std::string &path, Catalog *catalog,
     }
     if (!ok)
     {
-        const StoreStatus status = result == SQLITE_OK ? StoreStatus::corrupt : MapSqlite(result);
-        SetReport(report, status, 0, bytes);
-        return status;
+        SetReport(report, failed, 0, bytes);
+        return failed;
     }
     *catalog = std::move(loaded);
     SetReport(report, StoreStatus::ok, catalog->size(), bytes, saved_unix);
     if (report)
         report->catalog_version = static_cast<unsigned>(version);
     return StoreStatus::ok;
+}
+
+// Refused by the system or short of memory: the file may be whole, so no backup takes its place.
+static bool Unread(StoreStatus status)
+{
+    return status == StoreStatus::io_error || status == StoreStatus::too_large ||
+           status == StoreStatus::out_of_memory;
 }
 
 // A crash left the backup as the last whole list: it takes the file's place.
@@ -811,6 +834,8 @@ StoreStatus LoadCatalog(const std::string &path, Catalog *catalog, const StoreLi
     // However far it came, the backup takes no saved list's place.
     if (primary == StoreStatus::cancelled || Cancelled(limits))
         return StoreStatus::cancelled;
+    if (Unread(primary))
+        return primary;
 
     Catalog recovered;
     StoreReport recovered_report;
@@ -863,8 +888,8 @@ static StoreStatus InspectCatalogFile(const std::string &path, StoreReport *repo
     sqlite3_finalize(statement);
     if (!ok || version < kOldestSchemaVersion || version > kSchemaVersion)
     {
+        const StoreStatus status = ok ? StoreStatus::unsupported_version : Failure(database);
         sqlite3_close_v2(database);
-        const StoreStatus status = ok ? StoreStatus::unsupported_version : StoreStatus::corrupt;
         SetReport(report, status, 0, bytes);
         return status;
     }
@@ -886,11 +911,12 @@ static StoreStatus InspectCatalogFile(const std::string &path, StoreReport *repo
     if (ok)
         count = static_cast<std::size_t>(sqlite3_column_int64(statement, 0));
     sqlite3_finalize(statement);
+    const StoreStatus failed = ok ? StoreStatus::ok : Failure(database);
     sqlite3_close_v2(database);
     if (!ok)
     {
-        SetReport(report, StoreStatus::corrupt, 0, bytes);
-        return StoreStatus::corrupt;
+        SetReport(report, failed, 0, bytes);
+        return failed;
     }
     SetReport(report, StoreStatus::ok, count, bytes, saved_unix);
     if (report)
@@ -904,7 +930,7 @@ StoreStatus InspectCatalog(const std::string &path, StoreReport *report, std::ui
 {
     const StoreStatus primary = InspectCatalogFile(path, report, source_id);
     const std::string backup = path + ".bak";
-    if (primary == StoreStatus::ok || path.empty() || !Exists(backup) ||
+    if (primary == StoreStatus::ok || Unread(primary) || path.empty() || !Exists(backup) ||
         (primary == StoreStatus::not_found && !SettleJournal(path, backup)))
         return primary;
     StoreReport recovered;
@@ -958,10 +984,14 @@ StoreStatus RecordPlaybackResult(const std::string &path, std::uint64_t source_i
     return ok ? StoreStatus::ok : MapSqlite(sqlite_result);
 }
 
-StoreStatus LoadPlaybackResults(const std::string &path, std::uint64_t source_id, Catalog *catalog,
-                                const StoreLimits &limits)
+namespace
 {
-    if (path.empty() || !catalog || catalog->source_id != source_id)
+// `take` gets each saved row of the source: channel, playable, result, checked.
+template <class Take>
+StoreStatus EachPlaybackResult(const std::string &path, std::uint64_t source_id,
+                               const StoreLimits &limits, Take take)
+{
+    if (path.empty())
         return StoreStatus::invalid_argument;
     const std::size_t bytes = FileSize(path);
     if (bytes == std::numeric_limits<std::size_t>::max())
@@ -986,8 +1016,6 @@ StoreStatus LoadPlaybackResults(const std::string &path, std::uint64_t source_id
               sqlite3_column_int(statement, 0) == kPlaybackSchemaVersion;
     sqlite3_finalize(statement);
 
-    // The catalog knows where each of its channels is: only the channels
-    // someone has played are looked up.
     statement = nullptr;
     ok = ok &&
          Prepare(database,
@@ -998,21 +1026,47 @@ StoreStatus LoadPlaybackResults(const std::string &path, std::uint64_t source_id
     int step = SQLITE_DONE;
     while (ok && (step = sqlite3_step(statement)) == SQLITE_ROW)
     {
-        const std::size_t index = catalog->Find(ColumnText(statement, 0));
-        if (index == Catalog::npos)
-            continue;
         const sqlite3_int64 checked = sqlite3_column_int64(statement, 3);
-        catalog->SetPlayback(index,
-                             sqlite3_column_int(statement, 1) != 0 ? PlaybackStatus::playable
-                                                                   : PlaybackStatus::failed,
-                             sqlite3_column_int(statement, 2),
-                             checked > 0 ? static_cast<std::uint64_t>(checked) : 0);
+        take(ColumnText(statement, 0), sqlite3_column_int(statement, 1) != 0,
+             sqlite3_column_int(statement, 2),
+             checked > 0 ? static_cast<std::uint64_t>(checked) : 0);
     }
     ok = ok && step == SQLITE_DONE;
     sqlite_result = ok ? SQLITE_OK : sqlite3_errcode(database);
     sqlite3_finalize(statement);
     sqlite3_close_v2(database);
     return ok ? StoreStatus::ok : MapSqlite(sqlite_result);
+}
+} // namespace
+
+StoreStatus LoadPlaybackResults(const std::string &path, std::uint64_t source_id, Catalog *catalog,
+                                const StoreLimits &limits)
+{
+    if (!catalog || catalog->source_id != source_id)
+        return StoreStatus::invalid_argument;
+    // The catalog knows where each of its channels is: only the channels
+    // someone has played are looked up.
+    return EachPlaybackResult(
+        path, source_id, limits,
+        [catalog](std::string_view channel, bool playable, int result, std::uint64_t checked)
+        {
+            if (const std::size_t index = catalog->Find(channel); index != Catalog::npos)
+                catalog->SetPlayback(index,
+                                     playable ? PlaybackStatus::playable : PlaybackStatus::failed,
+                                     result, checked);
+        });
+}
+
+StoreStatus ReadPlaybackResults(const std::string &path, std::uint64_t source_id,
+                                std::vector<PlaybackResult> *results, const StoreLimits &limits)
+{
+    if (!results)
+        return StoreStatus::invalid_argument;
+    results->clear();
+    return EachPlaybackResult(
+        path, source_id, limits,
+        [results](std::string_view channel, bool playable, int result, std::uint64_t checked)
+        { results->push_back({std::string(channel), playable, result, checked}); });
 }
 
 } // namespace iptv

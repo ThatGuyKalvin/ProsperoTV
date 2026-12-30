@@ -273,8 +273,10 @@ constexpr ClassInfo kClasses[] = {
     {"ptv-counts", 512 * kKiB, false, false, false, false, OnClose::interrupt},  // counts
     {"ptv-history", 512 * kKiB, false, false, false, false, OnClose::interrupt}, // history
     {"ptv-programmes", 512 * kKiB, false, true, false, false,
-     OnClose::interrupt},                                                 // programme_lookup
-    {"ptv-usb", 512 * kKiB, false, false, false, false, OnClose::cancel}, // usb_scan
+     OnClose::interrupt},                                                        // programme_lookup
+    {"ptv-usb", 512 * kKiB, false, false, false, false, OnClose::cancel},        // usb_scan
+    {"ptv-open", 512 * kKiB, false, true, false, false, OnClose::interrupt},     // source_open
+    {"ptv-results", 512 * kKiB, false, false, false, false, OnClose::interrupt}, // results_load
     {"ptv-check-flush", 512 * kKiB, false, false, false, false, OnClose::finish}, // check_flush
     {"ptv-remove", 512 * kKiB, false, false, false, false, OnClose::finish},      // remove_files
     {"ptv-check", 2 * kMiB, false, false, true, true, OnClose::cancel},           // source_check
@@ -614,6 +616,12 @@ unsigned View::stopping() const
 {
     return scheduler_->count_started([](const Job &job, bool) { return job.let_go(); });
 }
+unsigned View::stopping_off_network(JobClass job_class) const
+{
+    return scheduler_->count_started(
+        [&](const Job &job, bool on_network)
+        { return job.job_class() == job_class && job.let_go() && (job.saving() || !on_network); });
+}
 unsigned View::stopping_with(bool ClassInfo::*flag) const
 {
     return scheduler_->count_started([&](const Job &job, bool)
@@ -627,6 +635,18 @@ unsigned View::touching(std::string_view prefix) const
             return std::any_of(job.files().begin(), job.files().end(),
                                [&](const std::string &file) { return file.starts_with(prefix); });
         });
+}
+unsigned View::holding(JobClass job_class, std::string_view prefix) const
+{
+    const auto holds = [&](const Job &job, bool = false)
+    {
+        return job.job_class() == job_class && !job.ended() &&
+               std::any_of(job.files().begin(), job.files().end(),
+                           [&](const std::string &file) { return file.starts_with(prefix); });
+    };
+    return scheduler_->count_started(holds) +
+           static_cast<unsigned>(std::count_if(scheduler_->queue_.begin(), scheduler_->queue_.end(),
+                                               [&](const auto &job) { return holds(*job); }));
 }
 bool View::freeing() const
 {

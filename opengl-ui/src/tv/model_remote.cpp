@@ -61,7 +61,7 @@ int Model::remote_sources(std::string_view input, std::string &output)
                 ",\"extraHeadersSet\":" + (source.extra_headers.empty() ? "false" : "true") +
                 ",\"referrer\":" + quoted(source.referrer) +
                 ",\"schedule\":" + std::to_string(static_cast<int>(source.schedule)) +
-                ",\"selected\":" + (source.id == selected_source_id_ ? "true" : "false") +
+                ",\"selected\":" + (source.id == chosen_source_id() ? "true" : "false") +
                 ",\"off\":" + (source_prefs(source.id).enabled ? "false" : "true") +
                 ",\"passwordSet\":" + (source.password.empty() ? "false" : "true") + "}";
             if (output.size() >= 120u * 1024u)
@@ -119,10 +119,10 @@ int Model::remote_sources(std::string_view input, std::string &output)
             output = "This source is turned off. Turn it on in Sources on the TV first.";
             return 409;
         }
-        iptv_ime_cancel();
-        use_saved_source(id);
-        output = selected_source_id_ == id ? "Source selected" : "The source could not be selected";
-        return selected_source_id_ == id ? 200 : 500;
+        use_saved_source(id); // a keyboard open on the TV stays: its text has its own source
+        const bool chosen = chosen_source_id() == id;
+        output = chosen ? "Source selected" : "The source could not be selected";
+        return chosen ? 200 : 500;
     }
     if (operation == "remove")
     {

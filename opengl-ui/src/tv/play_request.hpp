@@ -20,6 +20,7 @@ struct PlayRequest
     std::string referrer;
     std::string authorization, credential_origin, extra_headers;
     std::uint64_t source_id = 0;
+    std::int64_t library_source = 0; // the row it was shown from, for what is kept afterwards
     bool reconnect_live = false;
     bool live = false;
     bool record_channel_result = true;

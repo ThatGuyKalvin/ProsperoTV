@@ -12,6 +12,7 @@
 #include "tv/playback_osd.hpp"
 #include "tv/remote_input.hpp"
 #include "iptv_input.h"
+#include "list_shown.hpp"
 
 #include <gtest/gtest.h>
 #include <type_traits>
@@ -123,7 +124,7 @@ class ModelTest : public UiThreadChecked
     // A model with the twelve channels loaded and saved.
     void load(ptv::Model &model)
     {
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         ASSERT_TRUE(settle(model));
         ASSERT_TRUE(model.has_catalog());
         model.take_notices();
@@ -180,7 +181,7 @@ TEST_F(ModelTest, SaysWhichScriptsAListIsWrittenIn)
 TEST_F(ModelTest, FirstOpenDownloadsSavesAndSaysSo)
 {
     ptv::Model model(dir_);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     EXPECT_FALSE(model.has_catalog());
     EXPECT_TRUE(model.refreshing());
     EXPECT_EQ(model.level(), ptv::Level::busy);
@@ -212,7 +213,7 @@ TEST_F(ModelTest, AFreshSavedCopyIsNotDownloadedAgain)
     const int before = host::fetch_count();
     host::set_unix_time(now_ + 3600);
     ptv::Model model(dir_);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     EXPECT_TRUE(model.has_catalog());
     EXPECT_EQ(model.channel_count(), 12u);
     EXPECT_FALSE(model.refreshing());
@@ -230,7 +231,7 @@ TEST_F(ModelTest, AnOldSavedCopyShowsAtOnceAndIsDownloadedAgain)
     }
     host::set_unix_time(now_ + 25 * 3600);
     ptv::Model model(dir_);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     EXPECT_TRUE(model.has_catalog());
     EXPECT_TRUE(model.refreshing());
     ASSERT_TRUE(settle(model));
@@ -248,7 +249,7 @@ TEST_F(ModelTest, OfflineWithASavedCopyKeepsBrowsing)
     host::set_unix_time(now_ + 25 * 3600);
     host::set_network(false, "");
     ptv::Model model(dir_);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     EXPECT_TRUE(model.has_catalog());
     EXPECT_FALSE(model.catalog_failed());
@@ -264,7 +265,7 @@ TEST_F(ModelTest, OfflineWithNothingSavedSaysWhyAndCanRetry)
 {
     host::set_network(false, "");
     ptv::Model model(dir_);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     EXPECT_FALSE(model.has_catalog());
     EXPECT_TRUE(model.catalog_failed());
@@ -322,7 +323,7 @@ TEST_F(ModelTest, FavoritesAreSavedAndShapeTheirOwnList)
 
     // Another launch reads the list back.
     ptv::Model again(dir_);
-    ASSERT_TRUE(again.open());
+    ASSERT_TRUE(opened(again));
     EXPECT_EQ(again.group_size(ptv::Group::favorites), 1u);
     again.close();
 }
@@ -394,7 +395,7 @@ TEST_F(ModelTest, PlayingQueuesTheAddressesAndRemembersTheChannel)
 
     // The menu reopens after the channel: the catalog is still there.
     const int before = host::fetch_count();
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     EXPECT_TRUE(model.has_catalog());
     EXPECT_EQ(model.group_size(ptv::Group::recent), 1u);
     EXPECT_EQ(host::fetch_count(), before);
@@ -436,7 +437,7 @@ TEST_F(ModelTest, APlaylistAddressIsTypedSavedAndUsed)
     const std::string fresh = dir_ + "/fresh";
     fs::create_directories(fresh);
     ptv::Model model(fresh);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     EXPECT_FALSE(model.refreshing());
     EXPECT_FALSE(model.has_catalog());
     EXPECT_EQ(host::fetch_count(), 0);
@@ -448,6 +449,7 @@ TEST_F(ModelTest, APlaylistAddressIsTypedSavedAndUsed)
 
     // Choosing a source that is not set up opens its form.
     model.use_source(iptv::SourceKind::Custom);
+    ASSERT_TRUE(list_shown(model));
     EXPECT_EQ(host::keyboard_requests(), 1);
     EXPECT_EQ(host::keyboard_title(), "Playlist address");
     host::set_keyboard_text("not an address");
@@ -460,6 +462,7 @@ TEST_F(ModelTest, APlaylistAddressIsTypedSavedAndUsed)
     model.edit_source(iptv::SourceKind::Custom);
     host::set_keyboard_text("https://lists.example.invalid/mine.m3u");
     model.poll();
+    ASSERT_TRUE(list_shown(model));
     EXPECT_EQ(model.custom_url(), "https://lists.example.invalid/mine.m3u");
     EXPECT_EQ(model.active_source(), iptv::SourceKind::Custom);
     EXPECT_TRUE(model.refreshing());
@@ -472,7 +475,7 @@ TEST_F(ModelTest, APlaylistAddressIsTypedSavedAndUsed)
 
     // The next launch starts on that source.
     ptv::Model again(fresh);
-    ASSERT_TRUE(again.open());
+    ASSERT_TRUE(opened(again));
     EXPECT_EQ(again.active_source(), iptv::SourceKind::Custom);
     EXPECT_TRUE(again.has_catalog());
     again.close();
@@ -517,12 +520,13 @@ TEST_F(ModelTest, AnEarlierChoiceOfTheThirdPartyListGivesWayToASourceSetUp)
     earlier(bare);
     const int fetches = host::fetch_count();
     ptv::Model model(bare);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     EXPECT_FALSE(model.refreshing());
     EXPECT_FALSE(model.has_catalog());
     EXPECT_EQ(host::fetch_count(), fetches);
     EXPECT_FALSE(model.is_set_up(model.active_source()));
     model.use_saved_source(1);
+    ASSERT_TRUE(list_shown(model));
     EXPECT_FALSE(model.refreshing());
     EXPECT_EQ(host::fetch_count(), fetches);
     model.close();
@@ -664,6 +668,7 @@ TEST_F(ModelTest, TheAccountFormAsksThreeThings)
     EXPECT_EQ(host::keyboard_title(), "Xtream password (3 of 3)");
     host::set_keyboard_text("secret");
     model.poll();
+    ASSERT_TRUE(list_shown(model));
     EXPECT_TRUE(model.xtream_ready());
     EXPECT_EQ(model.active_source(), iptv::SourceKind::Xtream);
     // The stand-in network answers with a playlist, which is no account reply.
@@ -677,8 +682,8 @@ TEST_F(ModelTest, SourcesCannotChangeWhileADownloadRuns)
 {
     host::set_network(true, playlist_, 300);
     ptv::Model model(dir_);
-    ASSERT_TRUE(model.open());
-    ASSERT_TRUE(model.refreshing());
+    ASSERT_TRUE(opened(model));
+    ASSERT_TRUE(downloading(model));
     model.use_source(iptv::SourceKind::Custom);
     EXPECT_EQ(host::keyboard_requests(), 0);
     const std::vector<ptv::Notice> notices = model.take_notices();
@@ -691,7 +696,7 @@ TEST_F(ModelTest, ClosingStopsADownloadInProgress)
 {
     host::set_network(true, playlist_, 5000);
     ptv::Model model(dir_);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(model.refreshing());
     const auto start = std::chrono::steady_clock::now();
     model.close();
@@ -703,7 +708,7 @@ TEST_F(ModelTest, ClosingStopsADownloadInProgress)
 
     // And the next session starts it again.
     host::set_network(true, playlist_, 0);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     EXPECT_TRUE(model.has_catalog());
     model.close();
@@ -734,7 +739,7 @@ TEST_F(ModelTest, AListOfMoreThanAHundredThousandChannelsIsBrowsedLikeAnyOther)
     host::set_network_piece(8191);
     {
         ptv::Model model(dir_);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         unsigned most = 0;
         ASSERT_TRUE(settle_large(model, &most));
         ASSERT_TRUE(model.has_catalog());
@@ -825,7 +830,7 @@ TEST_F(ModelTest, AListOfMoreThanAHundredThousandChannelsIsBrowsedLikeAnyOther)
 
         // The menu reopens after the channel: nothing is read again.
         const int fetches = host::fetch_count();
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         EXPECT_EQ(model.channel_count(), kChannels);
         EXPECT_EQ(model.group_size(ptv::Group::recent), 1u);
         EXPECT_EQ(host::fetch_count(), fetches);
@@ -836,7 +841,7 @@ TEST_F(ModelTest, AListOfMoreThanAHundredThousandChannelsIsBrowsedLikeAnyOther)
     const int fetches = host::fetch_count();
     host::set_unix_time(now_ + 3600);
     ptv::Model again(dir_);
-    ASSERT_TRUE(again.open());
+    ASSERT_TRUE(opened(again));
     EXPECT_TRUE(again.has_catalog());
     EXPECT_FALSE(again.refreshing());
     EXPECT_EQ(host::fetch_count(), fetches);
@@ -852,7 +857,7 @@ TEST_F(ModelTest, ASourceWithMoreChannelsThanTheAppHoldsKeepsItsFirstOnesAndSays
     const unsigned held = static_cast<unsigned>(iptv::kDefaultMaxChannels);
     std::ofstream(playlist_) << large_list::playlist(held + 20000);
     ptv::Model model(dir_);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle_large(model));
     ASSERT_TRUE(model.has_catalog());
     EXPECT_EQ(model.channel_count(), held);
@@ -879,7 +884,7 @@ TEST_F(ModelTest, AnAddressThatIsNoPlaylistIsGivenUpEarly)
         other += "<p>This is not a channel list, however long it goes on.</p>\n";
     std::ofstream(playlist_) << other;
     ptv::Model model(dir_);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle_large(model));
     EXPECT_FALSE(model.has_catalog());
     EXPECT_TRUE(model.catalog_failed());
@@ -1445,9 +1450,9 @@ TEST_F(ModelTest, HistoryListsRankPersistAndRespectFilters)
         load(model);
         alpha = model.channel(0).id;
         beta = model.channel(1).id;
-        model.report_watch(beta);
-        model.report_watch(beta);
-        model.report_watch(alpha);
+        model.report_watch(model.selected_source_id(), beta);
+        model.report_watch(model.selected_source_id(), beta);
+        model.report_watch(model.selected_source_id(), alpha);
         model.set_group(ptv::Group::most_watched);
         ASSERT_EQ(model.visible_count(), 2u);
         EXPECT_EQ(model.channel(model.visible(0)).id, beta);
@@ -1571,7 +1576,7 @@ TEST_F(ModelTest, UserAgentPresetsPersistClearAndRejectInjectionWithoutSelecting
     EXPECT_FALSE(model.set_source_user_agent(2, std::string(513, 'x')));
     EXPECT_EQ(model.saved_source(2)->user_agent, "IPTVSmartersPro");
     model.close();
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     EXPECT_EQ(model.saved_source(2)->user_agent, "IPTVSmartersPro");
     ASSERT_TRUE(model.set_source_user_agent(2, "VLC/3.0.21 LibVLC/3.0.21"));

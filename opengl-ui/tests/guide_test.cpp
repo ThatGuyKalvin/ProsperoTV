@@ -14,6 +14,7 @@
 #include "host_platform.hpp"
 #include "iptv_store.h"
 #include "iptv_xtream.h"
+#include "list_shown.hpp"
 #include <gtest/gtest.h>
 #include <zlib.h>
 #include <algorithm>
@@ -132,7 +133,7 @@ TEST_F(GuideTest, ReminderNoticeTranslatesLabelsButPreservesProviderTitleAndStor
     host::add_playlist_source(dir);
     host::set_network_response("https://guide.invalid/guide.xml.gz", xml);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     ptv::set_console_language(2);
     ASSERT_STRNE(ptv::tr("Programme starting"), "Programme starting");
@@ -156,14 +157,14 @@ TEST_F(GuideTest, UnifiedSearchFindsFutureAndPastTitlesAndHonoursHiddenChannels)
     host::add_playlist_source(dir);
     host::set_network_response("https://guide.invalid/guide.xml.gz", xml);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     auto rows = model.search_results("match");
     ASSERT_EQ(rows.size(), 2u);
     EXPECT_EQ(rows[0].kind, ptv::Model::SearchResult::Kind::programme);
     EXPECT_NE(rows[0].programme_start, rows[1].programme_start);
     EXPECT_FALSE(model.search_results("Sports One").empty());
-    model.report_watch(rows[0].id);
+    model.report_watch(model.selected_source_id(), rows[0].id);
     const auto home = model.home_items();
     ASSERT_EQ(home[2].size(), 1u);
     EXPECT_EQ(home[2][0].detail, "Football & friends");
@@ -191,7 +192,7 @@ TEST_F(GuideTest, PlaybackBannerUsesMappedGuideIdsAndUpdatesOnProgrammeChange)
     host::add_playlist_source(dir);
     host::set_network_response("https://guide.invalid/guide.xml.gz", xml);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     model.set_query("Sports One");
     ASSERT_EQ(model.visible_count(), 1u);
@@ -434,7 +435,7 @@ TEST_F(GuideTest, DownloadSearchPlaybackAndFailedRefreshWorkTogether)
     host::add_playlist_source(dir);
     host::set_network_response("https://guide.invalid/guide.xml.gz", xml);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     ASSERT_EQ(model.guide().count(), 5u);
     model.set_query("football");
@@ -462,7 +463,7 @@ TEST_F(GuideTest, DownloadSearchPlaybackAndFailedRefreshWorkTogether)
     EXPECT_NE(model.guide_status().find("failed"), model.guide_status().npos);
     model.close();
     ptv::Model offline(dir);
-    ASSERT_TRUE(offline.open());
+    ASSERT_TRUE(opened(offline));
     settle(offline);
     EXPECT_EQ(offline.guide().count(), 5u);
     offline.close();
@@ -493,16 +494,18 @@ TEST_F(GuideTest, SwitchingBackShowsTheSavedGuidesStatus)
     host::set_network_response("https://guide.invalid/guide.xml.gz", xml);
     host::set_network_response("https://broken.invalid/guide.xml", bad); // not XMLTV
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     ASSERT_EQ(model.guide().count(), 5u);
     const auto ready = model.guide_status();
     EXPECT_EQ(ready, ptv::status_text(ptv::ModelStatus::guide_up_to_date));
     model.use_saved_source(5);
+    ASSERT_TRUE(list_shown(model));
     settle(model);
     ASSERT_EQ(model.selected_source_id(), 5);
     EXPECT_EQ(model.guide_status(), ptv::status_text(ptv::ModelStatus::guide_failed));
     model.use_saved_source(3);
+    ASSERT_TRUE(list_shown(model));
     settle(model);
     EXPECT_EQ(model.guide().count(), 5u);
     EXPECT_EQ(model.guide_status(), ready);
@@ -521,7 +524,7 @@ TEST_F(GuideTest, AStaleSavedGuideIsShownAsSaved)
     host::set_unix_time(static_cast<std::uint64_t>(now - 2 * 86400)); // saved two days ago
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         settle(model);
         ASSERT_EQ(model.guide().count(), 5u);
         EXPECT_EQ(model.guide_status(), ptv::status_text(ptv::ModelStatus::guide_up_to_date));
@@ -530,7 +533,7 @@ TEST_F(GuideTest, AStaleSavedGuideIsShownAsSaved)
     host::set_network(false, "");
     {
         ptv::Model fresh(dir);
-        ASSERT_TRUE(fresh.open());
+        ASSERT_TRUE(opened(fresh));
         settle(fresh); // read on a job
         EXPECT_EQ(fresh.guide_status(), ptv::status_text(ptv::ModelStatus::guide_up_to_date));
         fresh.close();
@@ -538,7 +541,7 @@ TEST_F(GuideTest, AStaleSavedGuideIsShownAsSaved)
     host::set_unix_time(static_cast<std::uint64_t>(now));
     const auto download = host::hold({"iptv-guide", "start"}); // it would fail
     ptv::Model stale(dir);
-    ASSERT_TRUE(stale.open());
+    ASSERT_TRUE(opened(stale));
     read_saved(stale);
     EXPECT_EQ(stale.guide().count(), 5u);
     EXPECT_EQ(stale.guide_status(), ptv::status_text(ptv::ModelStatus::guide_saved));
@@ -557,7 +560,7 @@ TEST_F(GuideTest, NoSavedGuideHasNoStatusUntilADownload)
     host::set_network_response("https://guide.invalid/guide.xml.gz", xml);
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         settle(model);
         ASSERT_EQ(model.guide().count(), 5u);
         model.close();
@@ -570,7 +573,7 @@ TEST_F(GuideTest, NoSavedGuideHasNoStatusUntilADownload)
     ASSERT_GT(removed, 0);
     const auto list = host::hold({"iptv-catalog", "start"}); // the network stays the list's
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.refresh();
     for (int i = 0; i < 600 && model.reading(); ++i)
     {
@@ -619,7 +622,7 @@ TEST_F(GuideTest, ARereadAfterADownloadKeepsTheDownloadsStatus)
     }
     host::set_network(true, "");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open()); // no saved guide yet
+    ASSERT_TRUE(opened(model)); // no saved guide yet
     settle(model);
     ASSERT_GT(model.guide().count(), 0u);
     const auto downloaded = model.guide_status();
@@ -657,7 +660,7 @@ TEST_F(GuideTest, CustomGuideOverridesKeepSourceHeadersOnTheirOrigin)
         ASSERT_TRUE(library.select_source(source.id));
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     ASSERT_EQ(model.guide().count(), 5u);
     const auto initial = host::requests();
@@ -745,7 +748,7 @@ TEST_F(GuideTest, OverrideAndMatchingInvalidateOldGuideAndSurviveOfflineRestart)
     std::string first;
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         settle(model);
         first = model.channel(0).id;
         ASSERT_EQ(model.guide().programmes(first).size(), 3u);
@@ -782,7 +785,7 @@ TEST_F(GuideTest, OverrideAndMatchingInvalidateOldGuideAndSurviveOfflineRestart)
     }
     host::set_network(false, "");
     ptv::Model offline(dir);
-    ASSERT_TRUE(offline.open());
+    ASSERT_TRUE(opened(offline));
     settle(offline);
     EXPECT_EQ(offline.guide_match(first), "news");
     EXPECT_EQ(offline.guide().programmes(first).size(), 2u);
@@ -883,7 +886,7 @@ TEST_F(GuideTest, ControllerTimingUpdatesGuideHomeSearchAndSurvivesOfflineRestar
     std::int64_t original = 0;
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         settle(model);
         const auto source = model.selected_source_id();
         id = model.channel(0).id;
@@ -899,7 +902,7 @@ TEST_F(GuideTest, ControllerTimingUpdatesGuideHomeSearchAndSurvivesOfflineRestar
         screen.handle(input, feedback);
         EXPECT_EQ(model.guide_timing(source), (std::pair{30, 0}));
         EXPECT_EQ(model.guide().programmes(id)[0].start, original + 1800);
-        model.report_watch(id);
+        model.report_watch(model.selected_source_id(), id);
         ASSERT_FALSE(model.home_items()[2].empty());
         EXPECT_EQ(model.home_items()[2][0].detail, "Football & friends");
         const auto rows = model.search_results("Previous match");
@@ -931,7 +934,7 @@ TEST_F(GuideTest, ControllerTimingUpdatesGuideHomeSearchAndSurvivesOfflineRestar
     }
     host::set_network(false, "");
     ptv::Model offline(dir);
-    ASSERT_TRUE(offline.open());
+    ASSERT_TRUE(opened(offline));
     settle(offline);
     EXPECT_EQ(offline.guide().programmes(id)[0].start, original + 1800);
     EXPECT_EQ(offline.guide_timing(offline.selected_source_id()), (std::pair{30, 0}));
@@ -950,7 +953,7 @@ TEST_F(GuideTest, LockedProfileCannotChangeGuideTiming)
     ASSERT_TRUE(parental.load(dir + "/prosperotv-parental-v1.txt"));
     ASSERT_TRUE(parental.set_pin("836295"));
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     EXPECT_FALSE(model.set_guide_timing(model.selected_source_id(), 60, 0));
     EXPECT_EQ(model.guide_timing(model.selected_source_id()), (std::pair{0, 0}));
@@ -985,7 +988,7 @@ TEST_F(GuideTest, SavedSourceSearchAppliesInactiveProvidersOwnTiming)
     guide.channels[std::string(cached[0].id)] = {{now - 3600, now, "Second programme", {}, {}}};
     ASSERT_TRUE(guide.save(dir + "/prosperotv-source-10.sqlite3.guide.sqlite3"));
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     const auto active = model.selected_source_id();
     ASSERT_TRUE(model.set_guide_timing(active, 30, 0));
@@ -1003,6 +1006,7 @@ TEST_F(GuideTest, SavedSourceSearchAppliesInactiveProvidersOwnTiming)
     EXPECT_EQ(results[0].programme_start, now - 7200);
     EXPECT_EQ(model.selected_source_id(), active);
     ASSERT_TRUE(model.activate_search_result(results[0]));
+    ASSERT_TRUE(list_shown(model));
     EXPECT_EQ(model.selected_source_id(), 10);
     settle(model); // its guide is read on a job
     ASSERT_EQ(model.guide().programmes(cached[0].id).size(), 1u);

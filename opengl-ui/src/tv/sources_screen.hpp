@@ -116,6 +116,7 @@ class SourcesScreen
     std::int64_t menu_source_ = 0;
     int action_ = 0;
     unsigned seen_revision_ = 0;
+    std::pair<std::int64_t, bool> seen_choice_{}; // the source chosen, and whether it is opening
     std::vector<std::int64_t> ids_;
     std::vector<std::string> usb_files_;
     std::uint64_t find_scan_ = 0; // "Find playlists on USB": the scan that answers it

@@ -17,6 +17,7 @@ std::uint32_t rank(jobs::JobClass job_class)
     switch (job_class)
     {
     case JobClass::channels:
+    case JobClass::source_open:
         return 0;
     case JobClass::home_episode:
         return 1;
@@ -90,13 +91,26 @@ jobs::Admit Model::admit(const jobs::Job &job, const jobs::View &view)
         // start_refresh's wait (reap_workers): every worker let go has left the network and its
         // memory, and one download at a time. A preview, a picture, the portal link or sharing
         // let go holds neither, so is not waited for.
-        return view.running(JobClass::channels) == 0 &&
+        return view.running(JobClass::channels) + view.running(JobClass::source_open) == 0 &&
                        view.stopping_with(&jobs::ClassInfo::network_slot) +
                                view.stopping_with(&jobs::ClassInfo::big_results) ==
                            0 &&
                        !view.freeing_big() && !vod_.retiring() && !home_series_.retiring() &&
                        !search_movies_.retiring() && !search_shows_.retiring() &&
                        guide_retired_.empty() && probe_retired_.empty()
+                   ? Admit::start
+                   : Admit::wait;
+    case JobClass::source_open:
+        // It shares the refresh's place: one whole channel list is built at a time, those being
+        // freed included. A download let go can linger on a silent server, a refresh's or an On
+        // Demand list's: a source is not kept from the screen by it. A row's files are not read
+        // while they are being deleted.
+        return view.running(JobClass::channels) + view.running(JobClass::source_open) +
+                               view.stopping(JobClass::source_open) +
+                               view.stopping_off_network(JobClass::channels) ==
+                           0 &&
+                       !view.freeing_big() &&
+                       view.holding(JobClass::remove_files, job.files().front()) == 0
                    ? Admit::start
                    : Admit::wait;
     case JobClass::guide:

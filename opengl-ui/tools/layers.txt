@@ -69,6 +69,7 @@ model*              model   # model.hpp and every model_*.cpp
 play_request        model   # PlayRequest carries PortalCredentials (net), so not domain
 vod                 model   # whole file: VodLibrary state with its fetch and save
 source_check        model   # whole file: SourceCheck job with its CheckStore
+source_open         model   # the jobs that read a source's list, and what was found out about it
 
 portal              net
 local_tv            net
@@ -82,6 +83,7 @@ profiles            store
 share_bundle        store
 vod_details         store   # VOD metadata beside each on-demand list
 source_store        store   # one source's lists, read by the page
+live_list           store   # a source's saved channel list, as the jobs read it
 usb_playlist        store
 recording           store   # ProgrammeJobs and the Recorder
 

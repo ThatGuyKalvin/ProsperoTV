@@ -373,7 +373,7 @@ BrowseScreen::Result BrowseScreen::handle(const InputFrame &input, ui::Feedback 
         if (model.catalog_failed() && !model.refreshing() && input.is_pressed(Action::confirm))
         {
             feedback.play(audio::Cue::select);
-            model.refresh();
+            model.retry_list();
         }
         return Result::none;
     }
@@ -957,7 +957,7 @@ void BrowseScreen::draw_waiting(ui::Canvas &canvas) const
     list.rounded_rect({kMargin, 262.0f, 480.0f, 26.0f}, 10.0f, bone);
     list.rounded_rect(kHeroArt, kHeroRadius, bone);
     // Say what the wait is for: the first launch has nothing saved to show.
-    if (shared_.model.refreshing())
+    if (shared_.model.refreshing() && !shared_.model.list_coming())
     {
         const ui::Theme &theme = shared_.theme;
         ui::text(list, canvas.fonts.semibold, tr("Downloading the channel list"), kMargin, 352.0f,
@@ -971,6 +971,11 @@ void BrowseScreen::draw_waiting(ui::Canvas &canvas) const
                                       "on this console.")),
                  kMargin, 392.0f, 23.0f, theme.text_muted);
     }
+    draw_placeholders(canvas);
+}
+
+void BrowseScreen::draw_placeholders(ui::Canvas &canvas) const
+{
     const float w = (kGridWidth - (kColumns - 1) * kGapX) / kColumns;
     for (int i = 0; i < kColumns * kRowsInView; ++i)
         draw_tile_placeholder(
@@ -1033,7 +1038,11 @@ void BrowseScreen::draw(ui::Canvas &canvas) const
     draw_list_header(canvas);
     if (grid_.count() == 0)
     {
-        empty_.draw(canvas);
+        // The list being opened may have what this one lacks.
+        if (model.list_coming())
+            draw_placeholders(canvas);
+        else
+            empty_.draw(canvas);
         return;
     }
     grid_.draw(canvas);

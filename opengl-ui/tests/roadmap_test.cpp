@@ -8,6 +8,7 @@
 #include "tv/settings.hpp"
 #include "tv/local_tv.hpp"
 #include "iptv_store.h"
+#include "list_shown.hpp"
 
 #include <gtest/gtest.h>
 #include <sqlite3.h>
@@ -56,7 +57,7 @@ class RoadmapTest : public ::testing::Test
     }
     void load(ptv::Model &model)
     {
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         ASSERT_TRUE(settle(model));
         ASSERT_EQ(model.channel_count(), 320u);
     }
@@ -218,9 +219,10 @@ TEST_F(RoadmapTest, LocalServersLoadThroughSavedSourcesAndPassCredentialsToPlayb
     EXPECT_TRUE(guide_auth);
     model.close();
     host::set_network(false, {});
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     EXPECT_EQ(model.channel_count(), 320u);
     model.use_saved_source(tuner_id);
+    ASSERT_TRUE(list_shown(model));
     ASSERT_EQ(model.channel_count(), 1u);
     EXPECT_EQ(model.channel(0).name, "Local station");
     model.close();
@@ -296,6 +298,7 @@ TEST_F(RoadmapTest, SeveralPlaylistsHaveIndependentCachesSelectionsAndSchedules)
         EXPECT_NE(model.channel(0).id, channel);
         const auto fetches = host::fetch_count();
         model.use_saved_source(first);
+        ASSERT_TRUE(list_shown(model));
         EXPECT_FALSE(model.refreshing());
         EXPECT_EQ(host::fetch_count(), fetches);
         EXPECT_EQ(model.channel(0).id, channel);
@@ -308,6 +311,7 @@ TEST_F(RoadmapTest, SeveralPlaylistsHaveIndependentCachesSelectionsAndSchedules)
     EXPECT_EQ(model.saved_source(first)->schedule, ptv::RefreshSchedule::manual);
     EXPECT_EQ(model.saved_source(second)->url, "https://two.example.invalid/list.m3u");
     model.use_saved_source(second);
+    ASSERT_TRUE(list_shown(model));
     EXPECT_FALSE(model.refreshing());
     EXPECT_NE(model.channel(0).id, channel);
     model.close();
@@ -395,14 +399,16 @@ TEST_F(RoadmapTest, HideFailedAndResumeOnlyOnceAfterReopeningTheMenu)
     ptv::PlayRequest request;
     ASSERT_TRUE(model.take_play_request(&request));
     model.close();
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
+    ASSERT_TRUE(all_read(model));
     model.resume_last(true);
     ASSERT_TRUE(model.take_play_request(&request));
     model.close();
     ASSERT_EQ(iptv::RecordPlaybackResult(dir + "/prosperotv-playback-history.sqlite3",
                                          request.source_id, request.channel_id, false, -1),
               iptv::StoreStatus::ok);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
+    ASSERT_TRUE(all_read(model));
     model.resume_last(true);
     EXPECT_FALSE(model.take_play_request(&request));
     model.set_hide_failed(true);
@@ -458,6 +464,7 @@ TEST_F(RoadmapTest, StartupReturnsToTheSourceOfTheLastWatchedChannel)
         ptv::PlayRequest request;
         ASSERT_TRUE(model.take_play_request(&request));
         model.use_saved_source(2);
+        ASSERT_TRUE(list_shown(model));
         ASSERT_EQ(model.selected_source_id(), 2);
         model.close();
     }

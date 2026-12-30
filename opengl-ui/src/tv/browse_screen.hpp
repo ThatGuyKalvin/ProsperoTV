@@ -90,6 +90,7 @@ class BrowseScreen
     void draw_hero_art(ui::Canvas &canvas, const iptv::ChannelView &channel, float alpha) const;
     void draw_list_header(ui::Canvas &canvas) const;
     void draw_waiting(ui::Canvas &canvas) const;
+    void draw_placeholders(ui::Canvas &canvas) const;
 
     Shared &shared_;
     ui::GridView grid_;

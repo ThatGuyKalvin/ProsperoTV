@@ -124,6 +124,10 @@ bool Model::programme_on(std::int64_t id) const
             return job.end > now;
     return false;
 }
+namespace
+{
+constexpr unsigned kLookupRereads = 2; // of a list that could not be read just now
+}
 // Another source's saved list, read for one channel: the recording due on it.
 struct Model::LookupJob final : jobs::Job
 {
@@ -132,17 +136,29 @@ struct Model::LookupJob final : jobs::Job
     }
     std::int64_t programme = 0;
     std::string file, channel;
-    // The answer, read once ended.
-    bool read = false, found = false;
+    CacheGate *gate = nullptr;
+    // The answer, read once ended; not finished: cut short.
+    bool finished = false, found = false;
+    iptv::StoreStatus status = iptv::StoreStatus::not_found;
     std::uint64_t source = 0;
     std::string url, user_agent, referrer, portal_command;
     void run() override
     {
         if (!checkpoint(jobs::point::read_open))
             return;
+        const auto stopping = [this] { return cancelled() || interrupted(); };
         iptv::Catalog list;
-        read = iptv::LoadCatalog(file, &list) == iptv::StoreStatus::ok;
-        if (!read)
+        {
+            const CacheTurn held(gate, file, stopping); // never between a save's renames
+            if (!held)
+                return;
+            iptv::StoreLimits limits;
+            limits.control = &store();
+            limits.remove_backup = true;
+            status = iptv::LoadCatalog(file, &list, limits);
+        }
+        finished = status == iptv::StoreStatus::ok || !stopping();
+        if (status != iptv::StoreStatus::ok)
             return;
         source = list.source_id;
         const auto index = list.Find(channel);
@@ -269,7 +285,8 @@ void Model::poll_programme_jobs()
         bool found = false;
         std::string url, user_agent, referrer, portal_command;
         const bool drives = drives_known(job) || given_up(job);
-        if (job.source != selected_source_id_)
+        // Without a list in memory, one on its way or not read, the file says what channels it has.
+        if (job.source != selected_source_id_ || !catalog_loaded_)
         {
             if (!lookup_ && !drives)
             {
@@ -278,6 +295,11 @@ void Model::poll_programme_jobs()
             }
             if (!lookup_)
             {
+                // Read for the screen just now: taken from there. An open without a job is not
+                // waited for: none begins in playback.
+                if (opening_ && opening_->source == job.source && opening_->job &&
+                    !opening_->job->queued())
+                    continue;
                 if (storage_wait_)
                     continue; // no file is read while a backup or restore waits
                 lookup_ = std::make_shared<LookupJob>();
@@ -286,12 +308,14 @@ void Model::poll_programme_jobs()
                                                 static_cast<iptv::SourceKind>(source->kind))
                                     .catalog;
                 lookup_->channel = job.channel;
+                lookup_->gate = &cache_gate_;
                 jobs_.run_now(lookup_, {lookup_->file}); // in playback too
             }
             if (lookup_->programme != job.id || !lookup_->ended())
                 continue; // asked again once it has read
             auto lookup = std::exchange(lookup_, {});
-            const bool ran = lookup->ran(), read = lookup->read;
+            const bool finished = lookup->ran() && lookup->finished;
+            const auto status = lookup->status;
             list_source = lookup->source;
             found = lookup->found;
             url = std::move(lookup->url);
@@ -299,9 +323,13 @@ void Model::poll_programme_jobs()
             referrer = std::move(lookup->referrer);
             portal_command = std::move(lookup->portal_command);
             put_away(std::move(lookup)); // freed off this thread
-            if (!ran)
-                continue; // asked again
-            if (!read)
+            if (!finished)
+                continue; // not started or cut short: asked again
+            if (unread(status) && ++lookup_unread_[job.id] <= kLookupRereads)
+                continue; // a second later
+            lookup_unread_.erase(job.id);
+            // Missing or damaged: it had the file's turn, so no save was in between.
+            if (status != iptv::StoreStatus::ok)
             {
                 programme_jobs_.finish(job.id, 3, "The source cache is unavailable");
                 continue;
@@ -395,6 +423,14 @@ void Model::poll_programme_jobs()
             notice(false, NoticeCode::recording_not_started, {job.title});
         }
     }
+    if (!lookup_unread_.empty()) // of programmes that ended some other way
+        std::erase_if(lookup_unread_,
+                      [programmes = programme_jobs_.list()](const auto &tried)
+                      {
+                          return std::ranges::none_of(
+                              programmes, [&](const auto &job)
+                              { return job.id == tried.first && job.state == 0; });
+                      });
     if (lookup_ && lookup_->ended()) // its programme is no longer due
         put_away(std::exchange(lookup_, {}));
 }

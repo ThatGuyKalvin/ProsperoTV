@@ -354,10 +354,11 @@ std::uint32_t Script::step(float dt, ptv::Model &model, const ptv::App &app)
         case Kind::until:
         {
             clock_ += dt;
-            const bool so = step.text == "catalog" ? model.has_catalog() && !model.refreshing()
-                                                   : session_ > step_session_;
-            const bool hopeless =
-                step.text == "catalog" && model.catalog_failed() && !model.refreshing();
+            const bool so = step.text == "catalog"
+                                ? model.has_catalog() && !model.opening() && !model.refreshing()
+                                : session_ > step_session_;
+            const bool hopeless = step.text == "catalog" && model.catalog_failed() &&
+                                  !model.opening() && !model.refreshing();
             if (!so && clock_ < step.seconds && !hopeless)
                 return 0;
             note("until %s: %s after %.1f s", step.text.c_str(), so ? "reached" : "NOT REACHED",

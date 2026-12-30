@@ -8,6 +8,7 @@
 #include "host_platform.hpp"
 #include "ui_thread_check.hpp"
 #include "iptv_store.h"
+#include "list_shown.hpp"
 #include <gtest/gtest.h>
 #include <type_traits>
 #include <sqlite3.h>
@@ -184,7 +185,7 @@ TEST_F(VodTest, HomeResumesOfflineWithoutLoadingVodAndRechecksHiddenAndParentalR
     std::string id;
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.vod().select(ptv::VodKind::movies);
         ASSERT_TRUE(settle(model));
         ASSERT_TRUE(model.play_vod(0));
@@ -196,7 +197,7 @@ TEST_F(VodTest, HomeResumesOfflineWithoutLoadingVodAndRechecksHiddenAndParentalR
     }
     host::set_network(false, "");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     EXPECT_EQ(model.vod().catalog().size(), 0u);
     auto rows = model.home_items();
     ASSERT_EQ(rows[0].size(), 1u);
@@ -239,7 +240,7 @@ TEST_F(VodTest, HomeEpisodesRetainTheirShowsParentalPolicyAcrossRestart)
 {
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.view.vod_series_group = "Comedy";
         model.view.vod_series_adult = true;
         model.view.vod_series_name = "Adult show";
@@ -252,7 +253,7 @@ TEST_F(VodTest, HomeEpisodesRetainTheirShowsParentalPolicyAcrossRestart)
         model.close();
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_EQ(model.home_items()[0].size(), 1u);
     const auto id = model.home_items()[0][0].id;
     model.view.vod_series_group = "Another category";
@@ -279,7 +280,7 @@ TEST_F(VodTest, ColdHomeEpisodeAutoplayUsesIndependentSavedSeries)
     std::string id;
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.view.vod_series_group = "Comedy";
         model.vod().select(ptv::VodKind::episodes, "20");
         ASSERT_TRUE(settle(model));
@@ -294,7 +295,7 @@ TEST_F(VodTest, ColdHomeEpisodeAutoplayUsesIndependentSavedSeries)
     }
     host::set_network(false, "");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model)); // the saved list is read on the worker
     ASSERT_EQ(model.vod().catalog().size(), 2u);
@@ -326,7 +327,7 @@ TEST_F(VodTest, MissingHomeSeriesFetchCanCancelAndFallsBackToSavedEpisode)
     std::string id;
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.vod().select(ptv::VodKind::episodes, "20");
         ASSERT_TRUE(settle(model));
         ASSERT_TRUE(model.play_vod(2)); // Season 2, episode 2.
@@ -341,7 +342,7 @@ TEST_F(VodTest, MissingHomeSeriesFetchCanCancelAndFallsBackToSavedEpisode)
     ASSERT_TRUE(std::filesystem::remove(series_cache));
     host::set_network(true, "", 15000);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(model.play_home(id, true));
     ptv::PlayRequest request;
     model.poll(); // Cancellation must also stop an active worker.
@@ -355,10 +356,12 @@ TEST_F(VodTest, MissingHomeSeriesFetchCanCancelAndFallsBackToSavedEpisode)
     ASSERT_TRUE(model.play_home(id, true));
     model.poll();
     model.use_saved_source(kServer);
+    EXPECT_FALSE(model.cancel_home_play()); // went with the choice, not with the new list
+    ASSERT_TRUE(list_shown(model));
     EXPECT_FALSE(model.take_play_request(&request));
     model.close();
     model.use_saved_source(3);
-    ASSERT_TRUE(model.open()); // nothing is let in while closed
+    ASSERT_TRUE(opened(model)); // nothing is let in while closed
     ASSERT_TRUE(model.play_home(id, true));
     const auto started = std::chrono::steady_clock::now();
     bool ready = false;
@@ -453,7 +456,7 @@ TEST_F(VodTest, HomeSnapshotBoundAndSourceFingerprintSurviveRestart)
 TEST_F(VodTest, UnifiedSearchLoadsBothKindsWithoutChangingBrowseAndRoutesSafely)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     const auto browse_id = std::string(model.vod().catalog()[0].id);
@@ -493,7 +496,7 @@ TEST_F(VodTest, UnifiedSearchLoadsBothKindsWithoutChangingBrowseAndRoutesSafely)
 TEST_F(VodTest, SourceCountsCoverChannelsFilmsAndShows)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     EXPECT_EQ(model.counts().channels, 1u);
     EXPECT_FALSE(model.counts().movies.has_value()); // no saved lists yet
@@ -511,7 +514,7 @@ TEST_F(VodTest, SourceCountsCoverChannelsFilmsAndShows)
     model.close();
     // The saved lists count on the next start, without being read in full.
     ptv::Model again(dir);
-    ASSERT_TRUE(again.open());
+    ASSERT_TRUE(opened(again));
     ASSERT_TRUE(settle(again));
     EXPECT_EQ(again.counts().movies, 2u);
     EXPECT_EQ(again.counts().shows, 1u);
@@ -543,7 +546,7 @@ TEST_F(VodTest, PlaylistCountsItsLiveChannelsFilmsAndShows)
         ASSERT_TRUE(library.select_source(4));
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     EXPECT_EQ(model.channel_count(), 6u);
     EXPECT_EQ(model.counts().channels, 1u);
@@ -563,7 +566,7 @@ TEST_F(VodTest, OpenSearchFollowsInitialAndReplacementPlaylistDownloads)
     }
     reply(url, "#EXTM3U\n#EXTINF:120,First film\nhttps://stream.invalid/movie/first.mp4\n");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.begin_search(); // The playlist has not reached the UI thread yet.
     ASSERT_TRUE(settle(model));
     auto results = model.search_results("film");
@@ -589,7 +592,7 @@ TEST_F(VodTest, ParentalPolicyAppliesToProviderFlagsAndEpisodesOfTheSelectedShow
         "get_vod_categories",
         R"([{"category_id":3,"category_name":"Kids","is_adult":1},{"category_id":2,"category_name":"General"}])");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     ASSERT_EQ(model.vod().catalog().size(), 2u);
@@ -873,7 +876,7 @@ TEST_F(VodTest, OverviewCountsTitlesAndDisablesOnlyConfirmedEmptyLists)
 {
     response("get_series", "[]");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     const hui::ui::Fonts fonts{};
     ptv::Shared shared(model, fonts, {});
     ptv::VodScreen screen(shared);
@@ -920,6 +923,7 @@ TEST_F(VodTest, OverviewCountsTitlesAndDisablesOnlyConfirmedEmptyLists)
     settle_counts(model);
     EXPECT_EQ(model.vod_count(ptv::VodKind::movies), 0u);
     model.use_saved_source(kServer);
+    ASSERT_TRUE(list_shown(model));
     screen.update();
     EXPECT_EQ(model.vod_count(ptv::VodKind::movies), 0u);
     EXPECT_EQ(model.vod_count(ptv::VodKind::series), 0u);
@@ -933,7 +937,7 @@ TEST_F(VodTest, OverviewFailureIsUnknownAndRefreshCanRecoverFromEmpty)
     response("get_vod_streams", "not json");
     response("get_series", "[]");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     const hui::ui::Fonts fonts{};
     ptv::Shared shared(model, fonts, {});
     ptv::VodScreen screen(shared);
@@ -970,7 +974,7 @@ TEST_F(VodTest, OverviewFailureIsUnknownAndRefreshCanRecoverFromEmpty)
 TEST_F(VodTest, ControllerBrowsesChildrenAndStartsAMovieWithoutChangingLiveHistory)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_FALSE(model.refreshing());
     const hui::ui::Fonts fonts{};
     ptv::Shared shared(model, fonts, {});
@@ -1028,7 +1032,7 @@ TEST_F(VodTest, KeepsManualCachesAcrossRestartAndRetainsThemAfterMalformedRefres
 {
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.vod().select(ptv::VodKind::movies);
         ASSERT_TRUE(settle(model));
         ASSERT_EQ(model.vod().catalog().size(), 2u);
@@ -1045,7 +1049,7 @@ TEST_F(VodTest, KeepsManualCachesAcrossRestartAndRetainsThemAfterMalformedRefres
     };
     const auto requests = vod_requests();
     ptv::Model again(dir);
-    ASSERT_TRUE(again.open());
+    ASSERT_TRUE(opened(again));
     again.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(again)); // the saved list is read on the worker
     EXPECT_FALSE(again.vod().requested());
@@ -1062,7 +1066,7 @@ TEST_F(VodTest, KeepsManualCachesAcrossRestartAndRetainsThemAfterMalformedRefres
 TEST_F(VodTest, OpensARealSeasonAndOrdersEpisodesNumerically)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.view.vod_kind = static_cast<int>(ptv::VodKind::series);
     const hui::ui::Fonts fonts{};
     ptv::Shared shared(model, fonts, {});
@@ -1102,7 +1106,7 @@ TEST_F(VodTest, ResumeSurvivesRestartAndCompletedEpisodesAdvanceInNumericOrder)
     std::string movie;
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.vod().select(ptv::VodKind::movies);
         ASSERT_TRUE(settle(model));
         ASSERT_TRUE(model.play_vod(0));
@@ -1117,7 +1121,7 @@ TEST_F(VodTest, ResumeSurvivesRestartAndCompletedEpisodesAdvanceInNumericOrder)
         model.close();
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.play_vod(0));
@@ -1181,7 +1185,7 @@ void select_episode_tracks(ptv::PlaybackOsd &osd)
 TEST_F(VodTest, PausedVodShowsTheRequestedAudioAndAllowsReplacingItBeforeResume)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1235,7 +1239,7 @@ TEST_F(VodTest, PausedVodShowsTheRequestedAudioAndAllowsReplacingItBeforeResume)
 TEST_F(VodTest, PausedEpisodeAudioUsesTheLatestRequestAndReportsFailure)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1274,7 +1278,7 @@ TEST_F(VodTest, MovieTracksSurviveRestartHomeResumeAndReplayFromTheBeginning)
     ptv::PlayRequest request;
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.vod().select(ptv::VodKind::movies);
         ASSERT_TRUE(settle(model));
         ASSERT_TRUE(model.play_vod(0));
@@ -1287,7 +1291,7 @@ TEST_F(VodTest, MovieTracksSurviveRestartHomeResumeAndReplayFromTheBeginning)
     }
 
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     const auto id = request.channel_id;
     ASSERT_TRUE(model.play_home(id, true));
     ASSERT_TRUE(model.take_play_request(&request));
@@ -1336,7 +1340,7 @@ TEST_F(VodTest, MovieTracksKeepSubtitlesOffAndAudioAfterManualOverrideAndRestart
     request.channel_id = "movie";
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         ptv::PlaybackOsd first(model, request);
         select_episode_tracks(first);
         ptv::PlaybackOsd next(model, request);
@@ -1354,7 +1358,7 @@ TEST_F(VodTest, MovieTracksKeepSubtitlesOffAndAudioAfterManualOverrideAndRestart
         model.close();
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlaybackOsd reopened(model, request);
     auto subs = episode_subtitles();
     subs.selected = 7;
@@ -1368,7 +1372,7 @@ TEST_F(VodTest, MovieTracksKeepSubtitlesOffAndAudioAfterManualOverrideAndRestart
 TEST_F(VodTest, MovieTracksStaySeparateFromSeriesSourcesAndLiveWithTheSameId)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest movie;
     movie.record_channel_result = false;
     movie.on_demand = true;
@@ -1405,7 +1409,7 @@ TEST_F(VodTest, MovieTracksStaySeparateFromSeriesSourcesAndLiveWithTheSameId)
 TEST_F(VodTest, SeriesTracksFollowAutoplayAcrossSeasonsAndReorderedStreams)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::episodes, "20");
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.play_vod(2));
@@ -1480,7 +1484,7 @@ TEST_F(VodTest, SeriesTracksSurviveRestartAndMissingTracksWithoutChangingOtherSh
     ptv::PlayRequest request;
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.vod().select(ptv::VodKind::episodes, "20");
         ASSERT_TRUE(settle(model));
         ASSERT_TRUE(model.play_vod(2));
@@ -1490,7 +1494,7 @@ TEST_F(VodTest, SeriesTracksSurviveRestartAndMissingTracksWithoutChangingOtherSh
         model.close();
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::episodes, "20");
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.play_vod(1));
@@ -1539,7 +1543,7 @@ TEST_F(VodTest, SeriesTracksSurviveRestartAndMissingTracksWithoutChangingOtherSh
 TEST_F(VodTest, SeriesTracksRememberOffIndependentlyAndRespectQualityReopen)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1579,7 +1583,7 @@ TEST_F(VodTest, SeriesTracksRememberOffIndependentlyAndRespectQualityReopen)
 TEST_F(VodTest, SeriesTracksNeverReuseUnlabelledPositionAndStillRememberOff)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1615,7 +1619,7 @@ TEST_F(VodTest, SeriesTracksNeverReuseUnlabelledPositionAndStillRememberOff)
 TEST_F(VodTest, SeriesTracksMatchNamedMixesAndWaitForLateMetadata)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1646,7 +1650,7 @@ TEST_F(VodTest, SeriesTracksMatchNamedMixesAndWaitForLateMetadata)
 TEST_F(VodTest, SeriesTracksRankSimilarAudioTitlesAndPreferExactMatches)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1691,7 +1695,7 @@ TEST_F(VodTest, SeriesTracksRankSimilarAudioTitlesAndPreferExactMatches)
 TEST_F(VodTest, SeriesTracksUseInclusiveSimilarityThresholdForSubtitlesWithoutLanguage)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1721,7 +1725,7 @@ TEST_F(VodTest, SeriesTracksUseInclusiveSimilarityThresholdForSubtitlesWithoutLa
 TEST_F(VodTest, SeriesTracksPreferExactAudioTitleBeforeLanguageAndKeepFuzzyFallback)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1772,7 +1776,7 @@ TEST_F(VodTest, SeriesTracksPreferExactAudioTitleBeforeLanguageAndKeepFuzzyFallb
 TEST_F(VodTest, SeriesTracksPreferExactSubtitleTitleThenLanguageWithinExactMatches)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1800,7 +1804,7 @@ TEST_F(VodTest, SeriesTracksPreferExactSubtitleTitleThenLanguageWithinExactMatch
 TEST_F(VodTest, SeriesTracksMatchFrForcedToVffForcedWithInconsistentFlags)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1828,7 +1832,7 @@ TEST_F(VodTest, SeriesTracksMatchFrForcedToVffForcedWithInconsistentFlags)
 TEST_F(VodTest, SeriesTracksDoNotSubstituteFullOrIncompatibleSubtitlesForFrForced)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1861,7 +1865,7 @@ TEST_F(VodTest, SeriesTracksDoNotSubstituteFullOrIncompatibleSubtitlesForFrForce
 TEST_F(VodTest, SeriesTracksBreakForcedSubtitleTiesByEpisodeOrder)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1912,7 +1916,7 @@ TEST_F(VodTest, SeriesTracksBreakForcedSubtitleTiesByEpisodeOrder)
 TEST_F(VodTest, SeriesTracksPickFirstCompatibleExactMatchInMenuOrder)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1944,7 +1948,7 @@ TEST_F(VodTest, SeriesTracksPickFirstCompatibleExactMatchInMenuOrder)
 TEST_F(VodTest, SeriesTracksSkipWeakerTitlesBeforeTiedBestSubtitles)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1965,7 +1969,7 @@ TEST_F(VodTest, SeriesTracksSkipWeakerTitlesBeforeTiedBestSubtitles)
 TEST_F(VodTest, SeriesTracksBreakLanguageTiesWithoutASavedTitle)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -1995,7 +1999,7 @@ ptv::PlayRequest episode_request(std::uint64_t source)
 TEST_F(VodTest, SavedAudioThatCannotOpenReturnsToTheTrackThatPlayed)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     const auto request = episode_request(iptv::XtreamSourceId(account));
     const auto kind = ptv::VodTrackKind::series_audio;
     ASSERT_TRUE(model.save_vod_track(request.source_id, "20", kind, {"fr", "french", 0, 2}));
@@ -2026,7 +2030,7 @@ TEST_F(VodTest, SavedAudioThatCannotOpenReturnsToTheTrackThatPlayed)
 TEST_F(VodTest, FailedAudioPickKeepsThePreviousChoice)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     const auto request = episode_request(iptv::XtreamSourceId(account));
     const auto kind = ptv::VodTrackKind::series_audio;
     const auto pick_second = [&](int result)
@@ -2063,7 +2067,7 @@ TEST_F(VodTest, FailedAudioPickKeepsThePreviousChoice)
 TEST_F(VodTest, SavedTracksSurviveAQualityChangeBeforeTheyAreApplied)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     const auto request = episode_request(iptv::XtreamSourceId(account));
     ptv::PlaybackOsd first(model, request);
     select_episode_tracks(first);
@@ -2090,7 +2094,7 @@ TEST_F(VodTest, SavedTracksSurviveAQualityChangeBeforeTheyAreApplied)
 TEST_F(VodTest, SavedAudioIsMatchedAgainOnTheNextAddress)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     const auto request = episode_request(iptv::XtreamSourceId(account));
     ASSERT_TRUE(model.save_vod_track(request.source_id, "20", ptv::VodTrackKind::series_audio,
                                      {"fr", "french", 0, 2}));
@@ -2119,7 +2123,7 @@ TEST_F(VodTest, SavedAudioIsMatchedAgainOnTheNextAddress)
 TEST_F(VodTest, SavedTracksMatchEveryFormOfALanguageCode)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     const auto request = episode_request(iptv::XtreamSourceId(account));
     const std::pair<const char *, const char *> codes[] = {
         {"swe", "sv"}, {"cze", "ces"}, {"gre", "ell"}, {"rum", "ro"}, {"nob", "nor"},
@@ -2147,7 +2151,7 @@ TEST_F(VodTest, SavedTracksMatchEveryFormOfALanguageCode)
 TEST_F(VodTest, SavedTrackTitlesMayContainControlCharacters)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     const auto request = episode_request(iptv::XtreamSourceId(account));
     auto audio = episode_audio();
     std::snprintf(audio.titles[1], 128, "\tFrench\n5.1\x7f");
@@ -2168,7 +2172,7 @@ TEST_F(VodTest, SavedTrackTitlesMayContainControlCharacters)
 TEST_F(VodTest, SeriesTracksRetryUnconfirmedFrenchForcedSelectionAndStopAfterConfirmation)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -2222,7 +2226,7 @@ TEST_F(VodTest, SeriesTracksRetryUnconfirmedFrenchForcedSelectionAndStopAfterCon
 TEST_F(VodTest, SeriesTracksBoundSubtitleRetriesWhenDecoderCannotOpen)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -2248,7 +2252,7 @@ TEST_F(VodTest, SeriesTracksBoundSubtitleRetriesWhenDecoderCannotOpen)
 TEST_F(VodTest, ContinueAtTheTopOfAShowOpensTheEpisodeAndTimeWatchedLast)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.view.vod_kind = static_cast<int>(ptv::VodKind::series);
     const hui::ui::Fonts fonts{};
     ptv::Shared shared(model, fonts, {});
@@ -2303,7 +2307,7 @@ TEST_F(VodTest, ContinueAtTheTopOfAShowOpensTheEpisodeAndTimeWatchedLast)
 TEST_F(VodTest, FilmControlsClampSkipsPauseAndSelectChapters)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.on_demand = true;
     request.record_channel_result = false;
@@ -2371,7 +2375,7 @@ TEST_F(VodTest, FilmControlsClampSkipsPauseAndSelectChapters)
 TEST_F(VodTest, R2SpeedRequiresDeepTravelAndReleaseBeforeRepeating)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -2412,7 +2416,7 @@ TEST_F(VodTest, R2SpeedRequiresDeepTravelAndReleaseBeforeRepeating)
 TEST_F(VodTest, R2KeepsDigitalAudioDelayAndRemoteSpeed)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.record_channel_result = false;
     request.on_demand = true;
@@ -2440,7 +2444,7 @@ TEST_F(VodTest, R2KeepsDigitalAudioDelayAndRemoteSpeed)
 TEST_F(VodTest, R2KeepsDigitalLiveAndCatchUpControls)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlaybackOsd live(model, {});
     EXPECT_EQ(live.input(IPTV_INPUT_PAD_R2, 1), 0); // Back to live belongs to the player.
     EXPECT_EQ(live.input(IPTV_INPUT_PAD_R2_DEEP, 2), 1);
@@ -2463,7 +2467,7 @@ TEST_F(VodTest, R2KeepsDigitalLiveAndCatchUpControls)
 TEST_F(VodTest, SeekInsideTheOpenFilmShowsTheTargetUntilThePictureGetsThere)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlayRequest request;
     request.on_demand = true;
     request.record_channel_result = false;
@@ -2493,7 +2497,7 @@ TEST_F(VodTest, SeekInsideTheOpenFilmShowsTheTargetUntilThePictureGetsThere)
 TEST_F(VodTest, SoundDelayChangesOnlyInsideAudioMenuAndIsBounded)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ptv::PlaybackOsd controls(model, {});
     EXPECT_FALSE(controls.take_audio_delay());
     EXPECT_EQ(controls.input(IPTV_INPUT_OPTIONS, 1), 1);
@@ -2533,7 +2537,7 @@ TEST_F(VodTest, EmptyListsAreValidAndCancellationStopsTheWorker)
 {
     response("get_vod_streams", "[]");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     EXPECT_TRUE(model.vod().loaded());
@@ -2551,6 +2555,7 @@ TEST_F(VodTest, EmptyListsAreValidAndCancellationStopsTheWorker)
     ASSERT_TRUE(model.vod().busy());
     const auto began = std::chrono::steady_clock::now();
     model.use_saved_source(kServer);
+    ASSERT_TRUE(list_shown(model));
     EXPECT_LT(std::chrono::steady_clock::now() - began, std::chrono::seconds(2));
     EXPECT_FALSE(model.vod().available());
     EXPECT_FALSE(model.vod().busy());
@@ -2607,7 +2612,7 @@ TEST_F(VodTest, MovieDetailsFetchLazilyAndRemainAvailableOfflineAfterRefresh)
     std::string id;
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.vod().select(ptv::VodKind::movies);
         ASSERT_TRUE(settle(model));
         id = model.vod().catalog()[0].id;
@@ -2623,7 +2628,7 @@ TEST_F(VodTest, MovieDetailsFetchLazilyAndRemainAvailableOfflineAfterRefresh)
     }
     host::set_network(false, "");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     EXPECT_EQ(model.vod().details(id).genre, "Drama");
@@ -2638,7 +2643,7 @@ TEST_F(VodTest, DetailsALockKeptOffTheDiskAreSavedWithTheNext)
     reply(info + "&vod_id=10", R"({"info":{"plot":"First"}})");
     reply(info + "&vod_id=11", R"({"info":{"plot":"Second"}})");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     const auto file = model.vod().cache_file(ptv::VodKind::movies);
@@ -2670,7 +2675,7 @@ TEST_F(VodTest, DetailsAskedWhileTheListUpdatesArriveInsteadOfBeingDropped)
     reply(info + "&vod_id=10",
           R"({"info":{"plot":"Arrives anyway"},"movie_data":{"stream_id":10}})");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     const std::string id(model.vod().catalog()[0].id);
@@ -2720,7 +2725,7 @@ TEST_F(VodTest, PlaylistFilmsFromAnXtreamServerGetTheirDetailsFromIt)
         ASSERT_TRUE(library.select_source(4));
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     auto &vod = model.vod();
     vod.select(ptv::VodKind::movies);
@@ -2743,7 +2748,7 @@ TEST_F(VodTest, ControllerFiltersByProviderGenreAndYearSortsAndOpensDetails)
         "get_vod_streams",
         R"([{"stream_id":10,"name":"Alpha","genre":"Drama","year":"2020","rating":"5"},{"stream_id":11,"name":"Beta","genre":"Comedy","year":"2024","rating":"9"}])");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.view.vod_kind = static_cast<int>(ptv::VodKind::movies);
     model.view.vod_all = true;
     hui::gfx::Font font;
@@ -2833,7 +2838,7 @@ TEST_F(VodTest, NewestAdditionsComeFirstAndUndatedTitlesFollowByTitle)
                                           "Object", "Overlong", "Undated",  "Words"};
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         const hui::ui::Fonts fonts{};
         ptv::Shared shared(model, fonts, {});
         ptv::VodScreen screen(shared);
@@ -2887,7 +2892,7 @@ TEST_F(VodTest, NewestAdditionsComeFirstAndUndatedTitlesFollowByTitle)
     // The dates are kept with the saved list.
     host::set_network(false, "");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     const hui::ui::Fonts fonts{};
     ptv::Shared shared(model, fonts, {});
     ptv::VodScreen screen(shared);
@@ -2904,7 +2909,7 @@ TEST_F(VodTest, MalformedMovieDetailsKeepPreviousMetadataAndDoNotComplete)
     std::string info;
     ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, "get_vod_info", &info));
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     const std::string id(model.vod().catalog()[0].id);
@@ -2942,7 +2947,7 @@ TEST_F(VodTest, AccountInfoComesFromNormalRefreshAndSurvivesOfflineCachedStartup
     response("get_live_streams", R"([{"stream_id":1,"name":"Live"}])");
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.refresh();
         ASSERT_TRUE(settle(model));
         ASSERT_NE(model.saved_source(3), nullptr);
@@ -2969,7 +2974,7 @@ TEST_F(VodTest, AccountInfoComesFromNormalRefreshAndSurvivesOfflineCachedStartup
     host::set_network(false, "");
     const auto downloads = host::fetch_count();
     ptv::Model offline(dir);
-    ASSERT_TRUE(offline.open());
+    ASSERT_TRUE(opened(offline));
     EXPECT_FALSE(offline.refreshing());
     EXPECT_EQ(offline.saved_source(3)->account.expires_unix, expiry);
     EXPECT_EQ(offline.saved_source(3)->account.max_connections, 4);
@@ -2998,7 +3003,7 @@ TEST_F(VodTest, SourceHttpDefaultsReachAccountCatalogGuideAndVodRequestsAndPlayb
     ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, "get_vod_info", &details_url));
     reply(details_url + "&vod_id=10", R"({"info":{"plot":"Protected details"}})");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.refresh();
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.play(0));
@@ -3043,7 +3048,7 @@ TEST_F(VodTest, HomeUsesFreshEpisodeUrlAndCurrentSourceHeadersAfterColdFetch)
     std::string id;
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.view.vod_series_group = "Comedy";
         model.vod().select(ptv::VodKind::episodes, "20");
         ASSERT_TRUE(settle(model));
@@ -3073,7 +3078,7 @@ TEST_F(VodTest, HomeUsesFreshEpisodeUrlAndCurrentSourceHeadersAfterColdFetch)
         ASSERT_TRUE(library.save_source(&source));
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(model.play_home(id, true));
     ptv::PlayRequest resumed;
     bool ready = false;
@@ -3099,7 +3104,7 @@ TEST_F(VodTest, HomeUsesFreshEpisodeUrlAndCurrentSourceHeadersAfterColdFetch)
 TEST_F(VodTest, HomeMovieUsesMatchingLoadedUrlWithoutAnotherDownload)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.play_vod(0));
@@ -3135,7 +3140,7 @@ TEST_F(VodTest, HomeInheritsNewLoadedParentPolicyAndKeepsItOffline)
     std::string id;
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.view.vod_series_group = "Comedy";
         model.vod().select(ptv::VodKind::episodes, "20");
         ASSERT_TRUE(settle(model));
@@ -3170,7 +3175,7 @@ TEST_F(VodTest, HomeInheritsNewLoadedParentPolicyAndKeepsItOffline)
     }
     host::set_network(false, "");
     ptv::Model offline(dir);
-    ASSERT_TRUE(offline.open());
+    ASSERT_TRUE(opened(offline));
     EXPECT_TRUE(offline.vod().catalog().empty());
     EXPECT_TRUE(offline.home_items()[0].empty());
     EXPECT_FALSE(offline.play_home(id, true));
@@ -3204,7 +3209,7 @@ TEST_F(VodTest, HomeParentPolicyWithLargeLoadedShowCatalog)
         }
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::series);
     for (unsigned i = 0; i < 5000 && (model.vod().requested() || model.vod().busy()); ++i)
     {
@@ -3260,7 +3265,7 @@ TEST_F(VodTest, ViewingLimitStopsFontlessControlsQualityReopenHomeAndNextEpisode
     ASSERT_TRUE(pin.set_limits(1, -1, 0));
     ASSERT_TRUE(pin.set_kids(true));
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.play_vod(0));
@@ -3319,7 +3324,7 @@ TEST_F(VodTest, SearchFindsSavedProvidersWithoutSwitchingAndRoutesMovieToItsSour
         {1800000000, 1800003600, "Second programme", {}, {}});
     ASSERT_TRUE(guide.save(dir + "/prosperotv-source-6.sqlite3.guide.sqlite3"));
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.begin_search();
     model.set_query("Second");
     for (int i = 0; i < 600 && model.search_loading(); ++i)
@@ -3341,6 +3346,7 @@ TEST_F(VodTest, SearchFindsSavedProvidersWithoutSwitchingAndRoutesMovieToItsSour
                                     { return row.kind == ptv::Model::SearchResult::Kind::movie; });
     ASSERT_NE(movie, results.end());
     ASSERT_TRUE(model.activate_search_result(*movie));
+    ASSERT_TRUE(list_shown(model));
     EXPECT_EQ(model.selected_source_id(), 6);
     ptv::PlayRequest request;
     ASSERT_TRUE(model.take_play_request(&request));
@@ -3354,7 +3360,7 @@ TEST_F(VodTest, SearchFindsSavedProvidersWithoutSwitchingAndRoutesMovieToItsSour
         ASSERT_TRUE(library.select_source(3));
     }
     ptv::Model again(dir);
-    ASSERT_TRUE(again.open());
+    ASSERT_TRUE(opened(again));
     again.begin_search();
     again.set_query("Second");
     for (int i = 0; i < 600 && again.search_loading(); ++i)
@@ -3367,6 +3373,7 @@ TEST_F(VodTest, SearchFindsSavedProvidersWithoutSwitchingAndRoutesMovieToItsSour
                                    { return row.kind == ptv::Model::SearchResult::Kind::show; });
     ASSERT_NE(show, found.end());
     ASSERT_TRUE(again.activate_search_result(*show));
+    ASSERT_TRUE(list_shown(again));
     EXPECT_EQ(again.selected_source_id(), 6);
     EXPECT_EQ(again.view.vod_kind, static_cast<int>(ptv::VodKind::episodes));
     EXPECT_EQ(again.view.vod_series_name, "Second show");
@@ -3395,7 +3402,7 @@ TEST_F(VodTest, SearchLeavesOutSourcesThatAreOff)
         ASSERT_TRUE(library.set_source_enabled(6, false));
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.begin_search();
     model.set_query("Second");
     for (int i = 0; i < 600 && model.search_loading(); ++i)
@@ -3429,7 +3436,7 @@ TEST_F(VodTest, SearchRespectsInactiveProviderPolicyAndRejectsChangedCredentials
         ASSERT_TRUE(library.hide_category(fingerprint, "Hidden", true));
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.begin_search();
     model.set_query("Second");
     for (int i = 0; i < 600 && model.search_loading(); ++i)
@@ -3468,7 +3475,7 @@ TEST_F(VodTest, PosterGridNavigatesRowsAndIncompleteLastRow)
     }
     response("get_vod_streams", titles + "]");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.view.vod_kind = static_cast<int>(ptv::VodKind::movies);
     model.view.vod_all = true;
     hui::ui::Fonts fonts;
@@ -3527,7 +3534,7 @@ TEST_F(VodTest, AlphabetRailWorksForMoviesAndShowsAndSkipsEmptyLetters)
         }
         response(kind == ptv::VodKind::movies ? "get_vod_streams" : "get_series", records + "]");
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.view.vod_kind = static_cast<int>(kind);
         model.view.vod_all = true;
         hui::ui::Fonts fonts;
@@ -3604,7 +3611,7 @@ TEST_F(VodTest, AlphabetRailStaysWithinNestedMovieAndShowCategories)
                      "{\"" +
                      id + "\":105,\"name\":\"Omega\",\"category_id\":5}]");
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         ASSERT_TRUE(model.hide_category("Genres / Hidden", true));
         model.view.vod_kind = static_cast<int>(kind);
         model.view.vod_category = "Genres";
@@ -3661,7 +3668,7 @@ TEST_F(VodTest, AlphabetRailStaysWithinNestedMovieAndShowCategories)
 TEST_F(VodTest, AlphabetRailUsesFilteredTitlesAndDoesNotReorderEpisodes)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.view.vod_kind = static_cast<int>(ptv::VodKind::movies);
     model.view.vod_all = true;
     model.view.vod_query = "Alpha";
@@ -3761,7 +3768,7 @@ TEST_F(VodTest, SearchChecksInactiveParentalRulesBeforeCappingAndReadsVodWithout
                                 no_shows, {.allow_empty = true}),
               iptv::StoreStatus::ok);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     EXPECT_TRUE(model.parental().enabled());
     EXPECT_FALSE(model.parental().unlocked());
     model.begin_search();
@@ -3799,7 +3806,7 @@ TEST_F(VodTest, AnAddressEditKeepsWhatTheAccountSavedAndANewPasswordDoesNot)
     ASSERT_EQ(iptv::SaveCatalog(dir + "/prosperotv-xtream-catalog.sqlite3", live),
               iptv::StoreStatus::ok);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_EQ(model.channel_count(), 3u);
     const std::string one(model.channel(0).id), two(model.channel(1).id),
         three(model.channel(2).id);
@@ -3920,7 +3927,7 @@ TEST_F(VodTest, SearchStillFindsAnInactiveAccountAfterItsAddressChanged)
                                 catalog),
               iptv::StoreStatus::ok);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.begin_search();
     model.set_query("Shared");
     for (int i = 0; i < 600 && model.search_loading(); ++i)
@@ -3933,6 +3940,7 @@ TEST_F(VodTest, SearchStillFindsAnInactiveAccountAfterItsAddressChanged)
     ASSERT_EQ(results.size(), 1u);
     EXPECT_EQ(results[0].source_id, fingerprint);
     ASSERT_TRUE(model.activate_search_result(results[0]));
+    ASSERT_TRUE(list_shown(model));
     EXPECT_EQ(model.selected_source_id(), 6);
     model.close();
 }
@@ -3941,7 +3949,7 @@ TEST_F(VodTest, ManualRefreshFetchesSavedOnDemandListsAgainAndSkipsUnopenedOnes)
 {
     live_answers();
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     ASSERT_EQ(model.vod().catalog().size(), 2u);
@@ -3968,7 +3976,7 @@ TEST_F(VodTest, ManualRefreshFetchesSavedOnDemandListsAgainAndSkipsUnopenedOnes)
 TEST_F(VodTest, OverviewUpdateRereadsTheHeldAndParkedBrowseLists)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     const hui::ui::Fonts fonts{};
     ptv::Shared shared(model, fonts, {});
     ptv::VodScreen screen(shared);
@@ -4004,7 +4012,7 @@ TEST_F(VodTest, RestartAfterAnInterruptedRefetchStillFetchesTheList)
     live_answers();
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         model.vod().select(ptv::VodKind::movies);
         ASSERT_TRUE(settle(model));
         next_second();
@@ -4021,7 +4029,7 @@ TEST_F(VodTest, RestartAfterAnInterruptedRefetchStillFetchesTheList)
     }
     const auto from = host::requests().size();
     ptv::Model again(dir);
-    ASSERT_TRUE(again.open());
+    ASSERT_TRUE(opened(again));
     ASSERT_FALSE(again.refreshing());
     again.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(again));
@@ -4034,7 +4042,7 @@ TEST_F(VodTest, OpeningOnDemandPreemptsTheRefetchWhichResumesAfterIt)
 {
     live_answers();
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.vod().select(ptv::VodKind::movies);
     ASSERT_TRUE(settle(model));
     next_second();

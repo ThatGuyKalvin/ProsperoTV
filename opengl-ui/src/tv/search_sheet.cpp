@@ -264,9 +264,6 @@ void SearchSheet::handle(const InputFrame &input, ui::Feedback &feedback)
         {
             const auto result = results_[result_focus_];
             const bool accepted = model.activate_search_result(result);
-            if (accepted && (result.kind == Model::SearchResult::Kind::show ||
-                             result.kind == Model::SearchResult::Kind::programme))
-                navigation_ = result;
             if (accepted)
                 sheet_.close(feedback);
             else
@@ -451,9 +448,10 @@ void SearchSheet::draw_unlisted(ui::Canvas &canvas, const Rect &row, const char 
     list.bordered_rect(row, 16.0f, kWhite.with_alpha(0.03f), 1.5f, kWhite.with_alpha(0.08f));
     ui::text(list, canvas.fonts.regular, label, row.x + 20.0f, baseline_for(row.cy(), 24.0f), 24.0f,
              theme.text_muted.with_alpha(0.6f));
-    ui::text(list, canvas.fonts.regular, tr("Not listed by this source"), row.x + row.w - 20.0f,
-             baseline_for(row.cy(), 22.0f), 22.0f, theme.text_muted.with_alpha(0.6f),
-             gfx::Align::right);
+    ui::text(list, canvas.fonts.regular,
+             shared_.model.list_coming() ? tr("Loading…") : tr("Not listed by this source"),
+             row.x + row.w - 20.0f, baseline_for(row.cy(), 22.0f), 22.0f,
+             theme.text_muted.with_alpha(0.6f), gfx::Align::right);
 }
 
 void SearchSheet::draw_content(ui::Canvas &canvas, float) const
@@ -489,11 +487,17 @@ void SearchSheet::draw_content(ui::Canvas &canvas, float) const
     // ---- the answer ----
     const float answer = quality_.bounds().y + quality_.bounds().h + 78.0f;
     const unsigned shown = static_cast<unsigned>(std::lround(std::max(count_.value, 0.0f)));
-    const float number =
-        ui::text(list, fonts.mono, group_digits(shown), area.x, answer, 56.0f, theme.text);
-    ui::text(list, fonts.regular,
-             model.visible_count() == 1 ? tr("channel matches") : tr("channels match"),
-             area.x + number + 18.0f, answer - 4.0f, 26.0f, theme.text_muted);
+    if (model.list_coming() && model.visible_count() == 0)
+        ui::text(list, fonts.regular, tr("Loading…"), area.x, answer - 4.0f, 26.0f,
+                 theme.text_muted);
+    else
+    {
+        const float number =
+            ui::text(list, fonts.mono, group_digits(shown), area.x, answer, 56.0f, theme.text);
+        ui::text(list, fonts.regular,
+                 model.visible_count() == 1 ? tr("channel matches") : tr("channels match"),
+                 area.x + number + 18.0f, answer - 4.0f, 26.0f, theme.text_muted);
+    }
 
     // ---- what to do with it ----
     const float buttons = answer + 34.0f;
@@ -565,12 +569,6 @@ void SearchSheet::draw(ui::Canvas &canvas) const
         draw_results(canvas);
 }
 
-std::optional<Model::SearchResult> SearchSheet::take_navigation()
-{
-    auto result = std::move(navigation_);
-    navigation_.reset();
-    return result;
-}
 void SearchSheet::sync_results()
 {
     const auto &model = shared_.model;

@@ -96,6 +96,8 @@ std::string state_line(const Model &model, const SavedSource &source, std::int64
     const auto prefs = model.source_prefs(source.id);
     if (!prefs.enabled)
         return tr_in("source state|Off");
+    if (model.list_coming() && model.chosen_source_id() == source.id)
+        return tr("Loading the saved list…");
     if (model.health(source.id) == SourceHealth::refreshing)
         return tr("Refreshing");
     const auto list = model.source_list_unix(source.id);
@@ -268,7 +270,7 @@ void SourcesScreen::sync()
             continue;
         ui::ListItem row;
         row.title = source_title(source);
-        row.badge = source.id == model.selected_source_id() ? tr("In use") : "";
+        row.badge = source.id == model.chosen_source_id() ? tr("In use") : "";
         std::vector<std::string> status;
         if (needs_setup(&source))
             status.emplace_back(tr("Not set up"));
@@ -405,6 +407,7 @@ void SourcesScreen::sync()
     list_.set_items(std::move(rows));
     list_.set_focus(std::clamp(focus, 0, static_cast<int>(ids_.size()) - 1), true);
     seen_revision_ = model.revision();
+    seen_choice_ = {model.chosen_source_id(), model.list_coming()};
     seen_hosts_ = host_signature();
 }
 
@@ -468,7 +471,8 @@ bool SourcesScreen::available(Act act, std::int64_t id) const
     {
     case Act::toggle:
         return !(model.source_prefs(id).enabled &&
-                 (id == model.selected_source_id() || model.recording_from(id)));
+                 (id == model.selected_source_id() || id == model.chosen_source_id() ||
+                  model.recording_from(id)));
     case Act::up:
         return at != shown.end() && at != shown.begin();
     case Act::down:
@@ -1134,6 +1138,9 @@ void SourcesScreen::update(float dt)
         if (in_addresses())
             sync_hosts();
     }
+    // A choice shows at once, before its list is in.
+    else if (seen_choice_ != std::pair(model.chosen_source_id(), model.list_coming()))
+        sync();
     // Health and the address in use change without a revision: looked at twice a second.
     else if (host_clock_ >= 0.5f)
     {
@@ -1440,7 +1447,7 @@ int SourcesScreen::hints(ui::Hint *out, int capacity) const
         add({ui::Button::cross, tr("Add")});
     else if (source != nullptr && !shared_.model.source_prefs(id).enabled)
         add({ui::Button::cross, tr("Turn on")});
-    else if (id != shared_.model.selected_source_id())
+    else if (id != shared_.model.chosen_source_id())
         add({ui::Button::cross, needs_setup(source) ? tr("Set up") : tr("Use source")});
     if (id > 1 && source != nullptr)
         add({ui::Button::triangle, tr("Source settings")});

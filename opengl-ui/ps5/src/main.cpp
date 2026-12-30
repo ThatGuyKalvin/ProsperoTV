@@ -438,9 +438,10 @@ bool run_menu(ptv::Model &model, ptv::Settings *settings, const LastPlayback &la
         model.report_playback_failure(last.channel_id.c_str(), last.channel_name.c_str(),
                                       last.result, last.attempts, iptv_player_last_error());
     say("[TV] menu ready display=%dx%d pad=%d audio=%d sounds=%d keyboard=%d model=%d "
-        "catalog=%u in %lld ms",
+        "catalog=%u%s in %lld ms",
         display.width(), display.height(), pad_ready ? 1 : 0, audio_ready ? 1 : 0, bank.files,
         model.keyboard_ready() ? 1 : 0, model_ready ? 1 : 0, model.channel_count(),
+        model.opening() ? " (still read)" : "",
         static_cast<long long>((sys::monotonic_us() - opened) / 1000));
 
     const std::string version = read_content_version(tv::storage::app_file("sce_sys/param.json"));
@@ -1756,7 +1757,7 @@ int main()
             std::string receipt;
             if (save::read_file(kLatestReceiptPath, &receipt, 65536) &&
                 ptv::completed_watch(receipt, seconds, outcome.result))
-                model.report_watch(request.channel_id);
+                model.report_watch(request.library_source, request.channel_id);
         }
         if (ptv::diag::enabled())
             trace_playback(request, outcome, seconds);

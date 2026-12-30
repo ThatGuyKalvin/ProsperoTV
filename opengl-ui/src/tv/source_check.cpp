@@ -196,16 +196,21 @@ void CheckStore::close()
 }
 void CheckStore::apply(const std::string &path, iptv::Catalog &catalog, std::uint64_t identity)
 {
+    (void)apply(read(path, identity ? identity : catalog.source_id), catalog);
+}
+std::vector<CheckStore::Saved> CheckStore::read(const std::string &path, std::uint64_t identity)
+{
+    std::vector<Saved> rows;
     struct stat info{};
     if (stat(path.c_str(), &info) != 0 || info.st_size < 0 ||
         static_cast<std::uint64_t>(info.st_size) > 64u * 1024u * 1024u)
-        return;
+        return rows;
     sqlite3 *db = nullptr;
     if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
     {
         if (db)
             sqlite3_close(db);
-        return;
+        return rows;
     }
     sqlite3_stmt *statement = nullptr;
     sqlite3_prepare_v2(db,
@@ -214,8 +219,8 @@ void CheckStore::apply(const std::string &path, iptv::Catalog &catalog, std::uin
                        -1, &statement, nullptr);
     if (statement)
     {
-        sqlite3_bind_int64(statement, 1,
-                           static_cast<sqlite3_int64>(identity ? identity : catalog.source_id));
+        sqlite3_bind_int64(statement, 1, static_cast<sqlite3_int64>(identity));
+        const auto now = platform::unix_time();
         while (sqlite3_step(statement) == SQLITE_ROW)
         {
             const auto *id = sqlite3_column_text(statement, 0);
@@ -223,38 +228,47 @@ void CheckStore::apply(const std::string &path, iptv::Catalog &catalog, std::uin
             if (!id || id_bytes <= 0 || id_bytes > 256 ||
                 std::memchr(id, 0, static_cast<std::size_t>(id_bytes)))
                 continue;
-            const auto index = catalog.Find(std::string_view(reinterpret_cast<const char *>(id),
-                                                             static_cast<std::size_t>(id_bytes)));
-            if (index == iptv::Catalog::npos)
-                continue;
-            const auto channel = catalog[index];
             const auto stamp = sqlite3_column_int64(statement, 4);
             const auto stored_kind = sqlite3_column_int64(statement, 2);
             const auto status = sqlite3_column_int64(statement, 3);
-            const auto now = platform::unix_time();
             if (stored_kind != static_cast<int>(ProbeOutcome::frame) &&
                 stored_kind != static_cast<int>(ProbeOutcome::missing))
                 continue;
             const auto kind = static_cast<ProbeOutcome>(stored_kind);
             if (status < 0 || status > 599 ||
                 (kind == ProbeOutcome::frame ? status != 0 : status != 404 && status != 410) ||
-                stamp > 253402300799ll ||
-                (now && now <= 253402300799ull && stamp > 0 &&
-                 static_cast<std::uint64_t>(stamp) > now + 300))
+                stamp <= 0 || stamp > 253402300799ll ||
+                (now && now <= 253402300799ull && static_cast<std::uint64_t>(stamp) > now + 300))
                 continue;
-            if (stamp <= 0 || static_cast<std::uint64_t>(stamp) <= channel.playback_checked_unix ||
-                static_cast<std::uint64_t>(sqlite3_column_int64(statement, 1)) !=
-                    check_fingerprint(channel) ||
-                (kind != ProbeOutcome::frame && kind != ProbeOutcome::missing))
-                continue;
-            catalog.SetPlayback(index,
-                                kind == ProbeOutcome::frame ? iptv::PlaybackStatus::playable
-                                                            : iptv::PlaybackStatus::failed,
-                                -static_cast<int>(status), static_cast<std::uint64_t>(stamp));
+            rows.push_back({std::string(reinterpret_cast<const char *>(id),
+                                        static_cast<std::size_t>(id_bytes)),
+                            static_cast<std::uint64_t>(sqlite3_column_int64(statement, 1)), kind,
+                            static_cast<int>(status), static_cast<std::uint64_t>(stamp)});
         }
     }
     sqlite3_finalize(statement);
     sqlite3_close(db);
+    return rows;
+}
+unsigned CheckStore::apply(const std::vector<Saved> &rows, iptv::Catalog &catalog)
+{
+    unsigned changed = 0;
+    for (const auto &row : rows)
+    {
+        const auto index = catalog.Find(row.channel);
+        if (index == iptv::Catalog::npos)
+            continue;
+        const auto channel = catalog[index];
+        if (row.checked <= channel.playback_checked_unix ||
+            row.fingerprint != check_fingerprint(channel))
+            continue;
+        catalog.SetPlayback(index,
+                            row.outcome == ProbeOutcome::frame ? iptv::PlaybackStatus::playable
+                                                               : iptv::PlaybackStatus::failed,
+                            -row.http, row.checked);
+        ++changed;
+    }
+    return changed;
 }
 struct SourceCheck::Job final : jobs::Job
 {

@@ -70,6 +70,7 @@ enum class StoreStatus : std::uint8_t
     corrupt,
     unsupported_version,
     cancelled,
+    out_of_memory,
 };
 
 struct StoreReport
@@ -126,6 +127,18 @@ StoreStatus RecordPlaybackResult(const std::string &path, std::uint64_t source_i
                                  const std::string &channel_id, bool playable, int result);
 
 StoreStatus LoadPlaybackResults(const std::string &path, std::uint64_t source_id, Catalog *catalog,
+                                const StoreLimits &limits = StoreLimits{});
+
+// The rows LoadPlaybackResults puts into a catalog, for a catalog another thread has.
+struct PlaybackResult
+{
+    std::string channel;
+    bool playable = false;
+    int result = 0;
+    std::uint64_t checked_unix = 0;
+};
+StoreStatus ReadPlaybackResults(const std::string &path, std::uint64_t source_id,
+                                std::vector<PlaybackResult> *results,
                                 const StoreLimits &limits = StoreLimits{});
 
 } // namespace iptv

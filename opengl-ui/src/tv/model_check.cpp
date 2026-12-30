@@ -10,8 +10,13 @@ namespace ptv
 {
 std::uint64_t Model::source_check_identity() const
 {
-    auto identity = catalog_.source_id;
-    if (const auto *source = saved_source(selected_source_id_))
+    return check_identity(selected_source_id_, catalog_.source_id);
+}
+// Of a saved source's list: results found under other request headers are another's.
+std::uint64_t Model::check_identity(std::int64_t row, std::uint64_t source_id) const
+{
+    auto identity = source_id;
+    if (const auto *source = saved_source(row))
         for (const auto &value : {source->user_agent, source->referrer, source->extra_headers})
         {
             for (const unsigned char c : value)
@@ -90,6 +95,16 @@ void Model::queue_check_rows(bool opening)
     check_batches_.push_back(
         {check_session_, opening, check_path_, check_source_, std::exchange(check_rows_, {})});
 }
+// Results of the source shown that no read of its file has seen.
+bool Model::checks_unwritten() const
+{
+    const auto file = paths().checks;
+    const auto waits = [&](const CheckBatch &batch)
+    { return batch.path == file && !batch.rows.empty(); };
+    return std::any_of(check_batches_.begin(), check_batches_.end(), waits) ||
+           (check_flush_ &&
+            std::any_of(check_flush_->batches.begin(), check_flush_->batches.end(), waits));
+}
 void Model::pump_check_flushes()
 {
     if (check_flush_ && check_flush_->ended())
@@ -115,16 +130,10 @@ void Model::pump_check_flushes()
             }
         }
         put_away(std::move(job));
-        if (checks_apply_due_) // waited for the file: the read its caller would have done
+        if (checks_apply_due_ && !checks_unwritten())
         {
-            const jobs::KnownStall known(checks_apply_site_);
-            load_source_checks(checks_apply_site_);
-            if (!checks_apply_due_)
-            {
-                mark_visibility();
-                recount_groups();
-                rebuild_visible();
-            }
+            checks_apply_due_ = false; // the list was read before these were written
+            read_results();
         }
     }
     if (check_flush_ || check_batches_.empty())
@@ -203,23 +212,6 @@ void Model::toggle_source_check()
     check_next_ = 0;
     check_active_ = true;
     ++revision_;
-}
-void Model::load_source_checks(const char *site)
-{
-    if (!catalog_loaded_)
-        return;
-    // Under the caller's KnownStall: a source switch, a refresh taken in, back from playback.
-    // While results are queued or a check_flush job writes them, applied once that has ended.
-    const auto file = paths().checks;
-    checks_apply_site_ = site;
-    checks_apply_due_ = check_flush_ || !check_batches_.empty() || !cache_gate_.try_acquire(file);
-    if (checks_apply_due_)
-        return;
-    {
-        const jobs::DiskScope disk(jobs::Disk::bulk, "CheckStore::apply");
-        CheckStore::apply(file, catalog_, source_check_identity());
-    }
-    cache_gate_.release(file);
 }
 void Model::poll_source_check()
 {

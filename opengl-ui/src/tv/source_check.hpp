@@ -6,6 +6,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <vector>
 struct sqlite3;
 namespace ptv
 {
@@ -47,6 +48,18 @@ class CheckStore
     bool flush(std::uint64_t now = 0);
     void close();
     static void apply(const std::string &path, iptv::Catalog &catalog, std::uint64_t identity = 0);
+    // The two halves of apply(): the rows can be read while another thread has the catalog.
+    struct Saved
+    {
+        std::string channel;
+        std::uint64_t fingerprint = 0;
+        ProbeOutcome outcome = ProbeOutcome::unknown;
+        int http = 0;
+        std::uint64_t checked = 0;
+    };
+    static std::vector<Saved> read(const std::string &path, std::uint64_t identity);
+    // How many of them were newer than what the catalog had.
+    static unsigned apply(const std::vector<Saved> &rows, iptv::Catalog &catalog);
 
   private:
     sqlite3 *db_ = nullptr;

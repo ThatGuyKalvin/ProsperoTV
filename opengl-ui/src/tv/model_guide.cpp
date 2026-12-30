@@ -343,6 +343,11 @@ void Model::take_guide_load()
 void Model::poll_guide()
 {
     const auto now = platform::unix_time();
+    if (guide_settings_due_ && !refreshing())
+    {
+        guide_settings_due_ = false;
+        reload_guide_configuration();
+    }
     if (guide_job_ && guide_job_->ended() && guide_job_->ran() && !guide_job_->let_go())
     {
         auto job = std::exchange(guide_job_, {});
@@ -560,16 +565,21 @@ void Model::reload_guide_configuration()
 }
 bool Model::set_guide_url(std::int64_t source, std::string_view url)
 {
-    if (!require_parent() || !saved_source(source) || refreshing())
+    if (!require_parent() || !saved_source(source) || !library_.set_guide_url(source, url))
         return false;
-    if (source == selected_source_id_)
-        stop_guide();
-    if (!library_.set_guide_url(source, url))
-        return false;
-    if (source == selected_source_id_)
-        reload_guide_configuration();
-    ++revision_;
+    guide_settings_changed(source);
     return true;
+}
+// Read again at once, or after the refresh that has the network now.
+void Model::guide_settings_changed(std::int64_t source)
+{
+    ++revision_;
+    if (source != selected_source_id_)
+        return;
+    stop_guide();
+    guide_settings_due_ = refreshing();
+    if (!guide_settings_due_)
+        reload_guide_configuration();
 }
 std::string Model::guide_match(std::string_view channel) const
 {
@@ -580,19 +590,22 @@ std::string Model::guide_match(std::string_view channel) const
 bool Model::set_guide_mapping(std::string_view channel, std::string_view guide_id)
 {
     const auto index = catalog_.Find(channel);
-    if (!require_parent() || refreshing() || index == iptv::Catalog::npos ||
-        catalog_[index].media_kind != iptv::MediaKind::live || position_of(channel) < 0)
+    return index != iptv::Catalog::npos && catalog_[index].media_kind == iptv::MediaKind::live &&
+           position_of(channel) >= 0 && set_guide_mapping(channel_key(channel), guide_id);
+}
+bool Model::set_guide_mapping(const ChannelKey &channel, std::string_view guide_id)
+{
+    if (!require_parent() || !(key_shown(channel) || key_saved(channel)) ||
+        !library_.set_guide_mapping(channel.row, channel.id, guide_id))
         return false;
-    stop_guide();
-    if (!library_.set_guide_mapping(selected_source_id_, channel, guide_id))
-        return false;
-    reload_guide_configuration();
-    ++revision_;
+    guide_settings_changed(channel.row);
     return true;
 }
 void Model::edit_guide_url(std::int64_t source)
 {
     if (!require_parent() || !keyboard_ready_ || refreshing() || !saved_source(source))
+        return;
+    if (iptv_ime_busy())
         return;
     guide_edit_source_ = source;
     const auto current = library_.guide_url(source);
@@ -613,9 +626,10 @@ void Model::edit_guide_mapping(unsigned channel)
     if (!require_parent() || !keyboard_ready_ || channel >= channel_count() ||
         position_of(catalog_[channel].id) < 0)
         return;
-    guide_edit_source_ = selected_source_id_;
-    guide_edit_channel_ = catalog_[channel].id;
-    const auto current = guide_match(guide_edit_channel_);
+    if (iptv_ime_busy())
+        return; // what is typed there is for the channel it was asked on
+    guide_edit_channel_ = channel_key(catalog_[channel].id);
+    const auto current = guide_match(guide_edit_channel_.id);
     iptv_ime_request_prompt(current.c_str(), tr("XMLTV channel ID (empty matches automatically)"),
                             "channel.id", 256, &Model::on_guide_mapping, this);
 }
@@ -624,8 +638,7 @@ void Model::on_guide_mapping(const char *text, void *self)
     if (!self || !text)
         return;
     auto &model = *static_cast<Model *>(self);
-    if (model.guide_edit_source_ != model.selected_source_id_ ||
-        !model.set_guide_mapping(model.guide_edit_channel_, text))
+    if (!model.set_guide_mapping(model.guide_edit_channel_, text))
         model.notify(Level::error, NoticeCode::guide_match_not_saved);
 }
 } // namespace ptv

@@ -575,7 +575,8 @@ TEST_F(VodSaveTest, EveryReaderRecoversAWriteACrashCutShort)
     leave_hot_journal(path);
     expect_saved(catalog, details(catalog));
 }
-TEST_F(VodSaveTest, FailedRecoveryReportsAsBefore)
+// The drive refused the rollback: that is no damage.
+TEST_F(VodSaveTest, AFailedRecoveryIsNotADamagedFile)
 {
     const auto catalog = list(600);
     ASSERT_TRUE(ptv::save_vod_list(path, catalog, {}));
@@ -584,7 +585,7 @@ TEST_F(VodSaveTest, FailedRecoveryReportsAsBefore)
     {
         io_vfs::Scope io;
         io_vfs::fail_from = 1;
-        EXPECT_EQ(iptv::LoadCatalog(path, &loaded), iptv::StoreStatus::corrupt);
+        EXPECT_EQ(iptv::LoadCatalog(path, &loaded), iptv::StoreStatus::io_error);
     }
     EXPECT_EQ(iptv::LoadCatalog(path, &loaded), iptv::StoreStatus::ok);
 }

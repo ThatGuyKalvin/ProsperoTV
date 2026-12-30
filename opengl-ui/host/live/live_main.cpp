@@ -700,7 +700,7 @@ class Preview
         (void)model_->viewing_tick(false);
         (void)model_->check_sleep_timer();
         if (played_ >= 10 && request_.record_channel_result)
-            model_->report_watch(request_.channel_id);
+            model_->report_watch(request_.library_source, request_.channel_id);
         played_ = 0;
         const auto chosen = player_->controls().selected_channel();
         const bool next =
