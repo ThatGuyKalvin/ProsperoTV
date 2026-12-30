@@ -1,9 +1,8 @@
 // ProsperoTV - One connection, explicit approval, certificate-pinned TLS.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include <atomic>
 #include <cstdint>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -27,29 +26,33 @@ struct ShareStatus
     unsigned port = 0;
 };
 bool share_fingerprint(std::string_view input, std::string &normalized);
+namespace jobs
+{
+class Scheduler;
+}
+// One transfer at a time, as a share job run at once: cancel() lets it go and returns.
 class ShareTls
 {
   public:
+    // Null: a scheduler of its own (tests), which ~ShareTls waits for.
+    explicit ShareTls(jobs::Scheduler *jobs = nullptr);
     ~ShareTls();
+    ShareTls(const ShareTls &) = delete;
+    ShareTls &operator=(const ShareTls &) = delete;
     bool receive(unsigned port = 18127);
     bool transmit(std::string address, unsigned port, std::string fingerprint, std::string payload);
     void approve();
     void cancel();
     ShareStatus status() const;
     std::string take_payload();
+    struct Job;
 
   private:
-    static void *entry(void *context);
-    bool run();
-    bool alive() const;
-    void phase(SharePhase phase);
-    mutable std::mutex mutex_;
-    ShareStatus status_;
-    std::string address_, expected_, payload_;
-    unsigned port_ = 0;
-    bool receiving_ = false;
-    std::atomic<bool> cancel_{false}, approved_{false};
-    std::uint64_t deadline_ = 0;
-    void *thread_ = nullptr;
+    jobs::Scheduler &jobs();
+    bool start(std::shared_ptr<Job> job);
+    jobs::Scheduler *jobs_;
+    std::unique_ptr<jobs::Scheduler> own_;
+    std::shared_ptr<Job> job_;
+    ShareStatus status_; // once job_ is let go
 };
 } // namespace ptv

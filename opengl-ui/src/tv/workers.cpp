@@ -244,32 +244,33 @@ void checkpoint(const char *job, const char *point, std::uint64_t id,
 namespace
 {
 constexpr std::size_t kKiB = 1024u, kMiB = 1024u * 1024u;
-// name, stack, network slot, big results, decoder, on close
+// name, stack, network slot, big results, decoder, requests, on close
 constexpr ClassInfo kClasses[] = {
-    {"iptv-catalog", 4 * kMiB, true, true, false, OnClose::interrupt},      // channels
-    {"ptv-vod", 2 * kMiB, true, true, false, OnClose::interrupt},           // home_episode
-    {"ptv-vod", 2 * kMiB, true, true, false, OnClose::interrupt},           // on_demand
-    {"ptv-vod", 2 * kMiB, true, true, false, OnClose::interrupt},           // search
-    {"ptv-vod", 2 * kMiB, true, false, false, OnClose::cancel},             // details
-    {"ptv-vod", 2 * kMiB, false, true, false, OnClose::interrupt},          // list_read
-    {"ptv-vod", 2 * kMiB, false, true, false, OnClose::interrupt},          // flush
-    {"iptv-guide", 2 * kMiB, true, true, false, OnClose::interrupt},        // guide
-    {"iptv-probe", 512 * kKiB, true, false, false, OnClose::cancel},        // address_check
-    {"ptv-search", 512 * kKiB, false, true, false, OnClose::cancel},        // discovery
-    {"ptv-guide-load", 1 * kMiB, false, true, false, OnClose::interrupt},   // guide_load
-    {"ptv-counts", 512 * kKiB, false, false, false, OnClose::interrupt},    // counts
-    {"ptv-history", 512 * kKiB, false, false, false, OnClose::interrupt},   // history
-    {"ptv-programmes", 512 * kKiB, false, true, false, OnClose::interrupt}, // programme_lookup
-    {"ptv-usb", 512 * kKiB, false, false, false, OnClose::cancel},          // usb_scan
-    {"ptv-check-flush", 512 * kKiB, false, false, false, OnClose::finish},  // check_flush
-    {"ptv-remove", 512 * kKiB, false, false, false, OnClose::finish},       // remove_files
-    {"ptv-check", 2 * kMiB, false, false, true, OnClose::cancel},           // source_check
-    {"ptv-preview", 2 * kMiB, false, false, true, OnClose::cancel},         // preview
-    {"ptv-image", 1 * kMiB, false, false, false, OnClose::cancel},          // image
-    {"iptv-record", 2 * kMiB, false, false, false, OnClose::finish},        // recording
-    {"ptv-portal-link", 2 * kMiB, false, false, false, OnClose::cancel},    // portal_link
-    {"ptv-share", 2 * kMiB, false, false, false, OnClose::cancel},          // share
-    {"ptv-free", 256 * kKiB, false, false, false, OnClose::finish},         // free
+    {"iptv-catalog", 4 * kMiB, true, true, false, false, OnClose::interrupt},    // channels
+    {"ptv-vod", 2 * kMiB, true, true, false, false, OnClose::interrupt},         // home_episode
+    {"ptv-vod", 2 * kMiB, true, true, false, false, OnClose::interrupt},         // on_demand
+    {"ptv-vod", 2 * kMiB, true, true, false, false, OnClose::interrupt},         // search
+    {"ptv-vod", 2 * kMiB, true, false, false, false, OnClose::cancel},           // details
+    {"ptv-vod", 2 * kMiB, false, true, false, false, OnClose::interrupt},        // list_read
+    {"ptv-vod", 2 * kMiB, false, true, false, false, OnClose::interrupt},        // flush
+    {"iptv-guide", 2 * kMiB, true, true, false, false, OnClose::interrupt},      // guide
+    {"iptv-probe", 512 * kKiB, true, false, false, false, OnClose::cancel},      // address_check
+    {"ptv-search", 512 * kKiB, false, true, false, false, OnClose::cancel},      // discovery
+    {"ptv-guide-load", 1 * kMiB, false, true, false, false, OnClose::interrupt}, // guide_load
+    {"ptv-counts", 512 * kKiB, false, false, false, false, OnClose::interrupt},  // counts
+    {"ptv-history", 512 * kKiB, false, false, false, false, OnClose::interrupt}, // history
+    {"ptv-programmes", 512 * kKiB, false, true, false, false,
+     OnClose::interrupt},                                                 // programme_lookup
+    {"ptv-usb", 512 * kKiB, false, false, false, false, OnClose::cancel}, // usb_scan
+    {"ptv-check-flush", 512 * kKiB, false, false, false, false, OnClose::finish}, // check_flush
+    {"ptv-remove", 512 * kKiB, false, false, false, false, OnClose::finish},      // remove_files
+    {"ptv-check", 2 * kMiB, false, false, true, true, OnClose::cancel},           // source_check
+    {"ptv-preview", 2 * kMiB, false, false, true, true, OnClose::cancel},         // preview
+    {"ptv-image", 1 * kMiB, false, false, false, true, OnClose::cancel},          // image
+    {"iptv-record", 2 * kMiB, false, false, false, false, OnClose::finish},       // recording
+    {"ptv-portal-link", 2 * kMiB, false, false, false, true, OnClose::cancel},    // portal_link
+    {"ptv-share", 2 * kMiB, false, false, false, true, OnClose::cancel},          // share
+    {"ptv-free", 256 * kKiB, false, false, false, false, OnClose::finish},        // free
 };
 static_assert(std::size(kClasses) == static_cast<std::size_t>(JobClass::count));
 
@@ -296,6 +297,18 @@ const ClassInfo &info(JobClass job_class)
 {
     return kClasses[static_cast<std::size_t>(job_class)];
 }
+namespace
+{
+// Neither the network turn nor big results: what it frees holds nothing back.
+bool small_class(JobClass job_class)
+{
+    return !info(job_class).network_slot && !info(job_class).big_results;
+}
+bool cancels_requests(const Job &job)
+{
+    return job.on_network() || info(job.job_class()).requests;
+}
+} // namespace
 
 // What outlives the Scheduler while its threads end: they hold it too.
 struct Scheduler::Core
@@ -304,7 +317,8 @@ struct Scheduler::Core
     unsigned alive = 0;
     // Job threads by class, from launch until the trampoline has let go of its job.
     std::array<unsigned, static_cast<std::size_t>(JobClass::count)> live{};
-    std::vector<std::shared_ptr<const void>> freeing;
+    std::vector<std::shared_ptr<const void>> freeing, freeing_small;
+    unsigned big_in_hand = 0; // the free worker's batch of big ones
     bool free_alive = false;
     std::vector<void *> undetached; // joined by shutdown() alone
 };
@@ -324,18 +338,22 @@ void *free_work(void *argument)
     auto &core = **held;
     for (;;)
     {
-        std::vector<std::shared_ptr<const void>> items;
+        std::vector<std::shared_ptr<const void>> items, small;
         {
             const std::lock_guard lock(core.mutex);
-            if (core.freeing.empty())
+            core.big_in_hand = 0;
+            if (core.freeing.empty() && core.freeing_small.empty())
             {
                 core.free_alive = false;
                 --core.alive;
                 return nullptr;
             }
             items.swap(core.freeing);
+            small.swap(core.freeing_small);
+            core.big_in_hand = static_cast<unsigned>(items.size());
         }
         items.clear();
+        small.clear();
     }
 }
 
@@ -349,13 +367,14 @@ void detach(Scheduler::Core &core, void *thread, const char *name)
 }
 
 // Freed on the free worker, which starts itself when none is alive.
-void dispose_on(const std::shared_ptr<Scheduler::Core> &core, std::shared_ptr<const void> item)
+void dispose_on(const std::shared_ptr<Scheduler::Core> &core, std::shared_ptr<const void> item,
+                bool small)
 {
     if (!item)
         return;
     {
         const std::lock_guard lock(core->mutex);
-        core->freeing.push_back(std::move(item));
+        (small ? core->freeing_small : core->freeing).push_back(std::move(item));
         if (core->free_alive)
             return;
         core->free_alive = true;
@@ -369,10 +388,11 @@ void dispose_on(const std::shared_ptr<Scheduler::Core> &core, std::shared_ptr<co
         return;
     }
     delete held;
-    std::vector<std::shared_ptr<const void>> items; // no worker to be had: here, then
+    std::vector<std::shared_ptr<const void>> items, smalls; // no worker to be had: here, then
     {
         const std::lock_guard lock(core->mutex);
         items.swap(core->freeing);
+        smalls.swap(core->freeing_small);
         core->free_alive = false;
         --core->alive;
     }
@@ -387,7 +407,10 @@ void dispose_on(const std::shared_ptr<Scheduler::Core> &core, std::shared_ptr<co
 void put_down(const std::shared_ptr<Scheduler::Core> &core, std::shared_ptr<Job> &&job)
 {
     if (job && job.use_count() == 1)
-        dispose_on(core, std::move(job));
+    {
+        const bool small = small_class(job->job_class());
+        dispose_on(core, std::move(job), small);
+    }
     job.reset();
 }
 } // namespace
@@ -564,6 +587,12 @@ unsigned View::stopping() const
 {
     return scheduler_->count_started([](const Job &job) { return job.running() && job.let_go(); });
 }
+unsigned View::stopping_with(bool ClassInfo::*flag) const
+{
+    return scheduler_->count_started(
+        [&](const Job &job)
+        { return info(job.job_class()).*flag && job.running() && job.let_go(); });
+}
 unsigned View::touching(std::string_view prefix) const
 {
     return scheduler_->count_started(
@@ -577,6 +606,10 @@ unsigned View::touching(std::string_view prefix) const
 bool View::freeing() const
 {
     return scheduler_->freeing();
+}
+bool View::freeing_big() const
+{
+    return scheduler_->freeing_big();
 }
 
 Scheduler::Scheduler(Policy *policy) : policy_(policy), core_(std::make_shared<Core>())
@@ -616,7 +649,7 @@ void Scheduler::cancel(const std::shared_ptr<Job> &job)
     if (job->ended())
     {
         if ((job->flags_.fetch_or(Job::flag_let_go) & Job::flag_let_go) == 0 && job->ran())
-            dispose(std::make_shared<ReleaseOnFree>(job));
+            dispose(std::make_shared<ReleaseOnFree>(job), small_class(job->job_class()));
         return;
     }
     const unsigned before = job->flags_.fetch_or(Job::flag_let_go, std::memory_order_acq_rel);
@@ -632,10 +665,11 @@ void Scheduler::cancel(const std::shared_ptr<Job> &job)
     }
     if ((before & Job::flag_finishing) != 0)
     {
-        dispose(std::make_shared<ReleaseOnFree>(job)); // past its own release_results()
+        // past its own release_results()
+        dispose(std::make_shared<ReleaseOnFree>(job), small_class(job->job_class()));
         return;
     }
-    if (job->on_network())
+    if (cancels_requests(*job))
         platform::network_cancel(job.get());
 }
 void Scheduler::cancel_class(JobClass job_class, std::int64_t source)
@@ -668,7 +702,7 @@ void Scheduler::interrupt_one(const std::shared_ptr<Job> &job)
 void Scheduler::resend_cancels()
 {
     for (const auto &job : started().jobs)
-        if (job->let_go() && job->on_network())
+        if (job->let_go() && cancels_requests(*job))
             platform::network_cancel(job.get());
 }
 
@@ -709,9 +743,13 @@ void Scheduler::admit_now(std::shared_ptr<Job> job)
 // Closed: only what runs on through a close (a recording, a removal) is let in.
 bool Scheduler::admits(const Job &job) const
 {
+    return admits(job.job_class());
+}
+bool Scheduler::admits(JobClass job_class) const
+{
     // Held (storage): a removal still goes, as it touches only a removed source's files.
-    return !shut_ && (!held_ || job.job_class() == JobClass::remove_files) &&
-           (!closed_ || info(job.job_class()).on_close == OnClose::finish);
+    return !shut_ && (!held_ || job_class == JobClass::remove_files) &&
+           (!closed_ || info(job_class).on_close == OnClose::finish);
 }
 void Scheduler::admit_one(std::shared_ptr<Job> job)
 {
@@ -796,14 +834,19 @@ void Scheduler::hold_admission(bool on)
     held_ = on;
 }
 
-void Scheduler::dispose(std::shared_ptr<const void> item)
+void Scheduler::dispose(std::shared_ptr<const void> item, bool small)
 {
-    dispose_on(core_, std::move(item));
+    dispose_on(core_, std::move(item), small);
 }
 bool Scheduler::freeing() const
 {
     const std::lock_guard lock(core_->mutex);
-    return core_->free_alive || !core_->freeing.empty();
+    return core_->free_alive || !core_->freeing.empty() || !core_->freeing_small.empty();
+}
+bool Scheduler::freeing_big() const
+{
+    const std::lock_guard lock(core_->mutex);
+    return core_->big_in_hand != 0 || !core_->freeing.empty();
 }
 
 unsigned Scheduler::alive() const
@@ -859,8 +902,10 @@ void Scheduler::shutdown()
         cancel(job);
     }
     const AllowBlocking teardown("shutdown");
-    while (alive() != 0)
+    for (unsigned slept_ms = 0; alive() != 0; slept_ms += 5)
     {
+        if (slept_ms != 0 && slept_ms % 5000 == 0)
+            diag::log("[jobs] shutdown waits for %s", alive_names().c_str());
         resend_cancels();
         platform::sleep_ms(5);
     }

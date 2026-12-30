@@ -14,8 +14,9 @@ void Multiview::configure(LivePreview::Upload upload, ImageCache::Release releas
 {
     stop();
     for (auto &preview : previews_)
-        preview.configure(upload, release, true,
-                          [this] { return shared_.model.viewing_tick(true); });
+        preview.configure(
+            upload, release, true, [this] { return shared_.model.viewing_tick(true); },
+            &shared_.model.jobs());
 }
 void Multiview::open(std::string channel)
 {

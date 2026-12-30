@@ -169,6 +169,17 @@ class Model final : private jobs::Policy
     // has kPlayerNeed free, or `budget_ms` has gone by. No menu frame is drawn meanwhile. False
     // when the budget ran out.
     bool settle_for_player(unsigned budget_ms = 3000);
+    // After an address failed. again: its decoder would not open before its first picture while
+    // one settle_for_player() left open was alive, and that one has ended within 250 ms: the
+    // address is tried once more. stuck: still alive, so the attempt ends with a notice and
+    // no address is blamed. Otherwise none: the next address.
+    enum class DecoderRetry : std::uint8_t
+    {
+        none,
+        again,
+        stuck,
+    };
+    DecoderRetry retry_decoder_open(bool decoder_open_failed);
     static constexpr std::size_t kPlayerNeed = 384u * 1024u * 1024u;
     // A backup or restore: begin_storage() closes and holds every job back; poll_storage(), each
     // frame, is true once no job is alive; then close_for_storage() ends this model's lifetime.
@@ -300,6 +311,11 @@ class Model final : private jobs::Policy
     jobs::Scheduler::Stats job_stats() const
     {
         return jobs_.stats();
+    }
+    // The menu's own jobs (preview, images, the portal link, sharing) run here too.
+    jobs::Scheduler &jobs()
+    {
+        return jobs_;
     }
     // A search's own list, for tests.
     VodLibrary &search_library(VodKind kind)
@@ -962,6 +978,7 @@ class Model final : private jobs::Policy
     // begin_storage() .. close_for_storage() or cancel_storage().
     bool storage_wait_ = false;
     std::uint64_t storage_logged_us_ = 0;
+    bool decoder_left_ = false; // settle_for_player() ran out with a decoder open
     std::int64_t storage_cut_ = 0;       // the programme job begin_storage() stopped
     std::int64_t restart_recording_ = 0; // set pending again once its recorder has ended
     // A removed source's files, deleted off the UI thread.

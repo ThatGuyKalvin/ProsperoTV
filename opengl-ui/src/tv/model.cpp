@@ -521,7 +521,40 @@ bool Model::settle_for_player(unsigned budget_ms)
               static_cast<unsigned>((platform::monotonic_us() - started) / 1000u),
               heap_before >> 20, platform::heap_live_bytes() >> 20, jobs_.alive(),
               jobs_.alive_names().c_str());
+    decoder_left_ = jobs_.alive_with(&jobs::ClassInfo::decoder) != 0;
     return ready;
+}
+Model::DecoderRetry Model::retry_decoder_open(bool decoder_open_failed)
+{
+    if (!decoder_left_)
+        return DecoderRetry::none;
+    if (jobs_.alive_with(&jobs::ClassInfo::decoder) == 0)
+    {
+        decoder_left_ = false; // it ended: the address failed on its own
+        return DecoderRetry::none;
+    }
+    if (!decoder_open_failed)
+        return DecoderRetry::none;
+    decoder_left_ = false;
+    const jobs::AllowBlocking starting("decoder retry");
+    const auto started = platform::monotonic_us();
+    for (unsigned slept_ms = 0; slept_ms < 250; slept_ms += 10)
+    {
+        (void)settle();
+        if (jobs_.alive_with(&jobs::ClassInfo::decoder) == 0 ||
+            platform::monotonic_us() - started >= 250000u)
+            break;
+        platform::sleep_ms(10);
+    }
+    const auto left = jobs_.alive_with(&jobs::ClassInfo::decoder);
+    diag::log("%s[jobs] decoder retry: waited %u ms, decoders alive %u (%s)%s",
+              left != 0 ? "[stall] " : "",
+              static_cast<unsigned>((platform::monotonic_us() - started) / 1000u), left,
+              jobs_.alive_names().c_str(), left != 0 ? ": the attempt ends" : "");
+    if (left == 0)
+        return DecoderRetry::again;
+    notify(Level::warning, NoticeCode::picture_closing);
+    return DecoderRetry::stuck;
 }
 
 void Model::begin_storage()

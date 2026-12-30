@@ -42,7 +42,7 @@ class App
     void update(const InputFrame &input, float dt, ui::Feedback &feedback);
     void configure_images(ImageCache::Upload upload, ImageCache::Release release)
     {
-        shared_.images.configure(std::move(upload), std::move(release));
+        shared_.images.configure(std::move(upload), std::move(release), &shared_.model.jobs());
     }
     void release_images()
     {
@@ -50,8 +50,9 @@ class App
     }
     void configure_preview(LivePreview::Upload upload, ImageCache::Release release)
     {
-        shared_.preview.configure(upload, release, false,
-                                  [this] { return shared_.model.viewing_tick(true); });
+        shared_.preview.configure(
+            upload, release, false, [this] { return shared_.model.viewing_tick(true); },
+            &shared_.model.jobs());
         multiview_.configure(std::move(upload), std::move(release));
     }
     void stop_preview()

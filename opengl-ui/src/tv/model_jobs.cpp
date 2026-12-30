@@ -88,10 +88,15 @@ jobs::Admit Model::admit(const jobs::Job &job, const jobs::View &view)
         return Admit::start;
     case JobClass::channels:
         // start_refresh's wait (reap_workers): every worker let go has left the network and its
-        // memory, and one download at a time.
-        return view.running(JobClass::channels) == 0 && view.stopping() == 0 && !view.freeing() &&
-                       !vod_.retiring() && !home_series_.retiring() && !search_movies_.retiring() &&
-                       !search_shows_.retiring() && guide_retired_.empty() && probe_retired_.empty()
+        // memory, and one download at a time. A preview, a picture, the portal link or sharing
+        // let go holds neither, so is not waited for.
+        return view.running(JobClass::channels) == 0 &&
+                       view.stopping_with(&jobs::ClassInfo::network_slot) +
+                               view.stopping_with(&jobs::ClassInfo::big_results) ==
+                           0 &&
+                       !view.freeing_big() && !vod_.retiring() && !home_series_.retiring() &&
+                       !search_movies_.retiring() && !search_shows_.retiring() &&
+                       guide_retired_.empty() && probe_retired_.empty()
                    ? Admit::start
                    : Admit::wait;
     case JobClass::guide:
@@ -126,10 +131,12 @@ jobs::Admit Model::admit(const jobs::Job &job, const jobs::View &view)
         // Nothing alive has a file of the source, a refresh let go before its save included.
         return view.touching(job.files().front()) == 0 ? Admit::start : Admit::wait;
     case JobClass::source_check:
-        // poll_source_check's releasing(), and one probe at a time: one let go has ended first.
+        // poll_source_check's releasing(), and one decoder at a time: a probe or preview, let go
+        // or not, has ended first.
         return view.stopping(JobClass::address_check) == 0 &&
                        view.running(JobClass::source_check) +
-                               view.stopping(JobClass::source_check) ==
+                               view.stopping(JobClass::source_check) +
+                               view.running(JobClass::preview) + view.stopping(JobClass::preview) ==
                            0
                    ? Admit::start
                    : Admit::wait;
