@@ -432,8 +432,7 @@ void Model::DiscoveryJob::run()
                 if (cancelled())
                     break;
                 add(source, SearchResult::Kind::programme, item, programme.title,
-                    std::string(item.name) + " / " + programme_time(programme.start, true),
-                    programme.start);
+                    std::string(item.name), programme.start);
             }
         }
         guide = {};

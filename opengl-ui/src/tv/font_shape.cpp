@@ -58,6 +58,29 @@ bool rtl_script(hb_script_t script)
 {
     return script == HB_SCRIPT_ARABIC || script == HB_SCRIPT_HEBREW;
 }
+// The FSI, LRI and RLI marks a cut leaves open, in order; each needs a PDI.
+std::string open_isolates(std::string_view text)
+{
+    std::string open;
+    for (std::size_t at = 0; at + 2 < text.size(); ++at)
+    {
+        if (text[at] != '\xe2' || text[at + 1] != '\x81')
+            continue;
+        const char last = text[at + 2];
+        if (last >= '\xa6' && last <= '\xa8')
+            open += text.substr(at, 3);
+        else if (last == '\xa9' && !open.empty())
+            open.resize(open.size() - 3);
+    }
+    return open;
+}
+std::string closing(std::string_view open)
+{
+    std::string pdis;
+    for (std::size_t n = 0; n < open.size() / 3; ++n)
+        pdis += "\xe2\x81\xa9";
+    return pdis;
+}
 } // namespace
 class FontShaper
 {
@@ -169,6 +192,9 @@ class FontShaper
                          [](const Run &a, const Run &b) { return a.rank < b.rank; });
         for (const auto &run : runs)
         {
+            int scale = 0;
+            hb_font_get_scale(fonts[run.face], &scale, nullptr);
+            const float em = static_cast<float>(scale) / 64.0f;
             hb_buffer_t *buffer = hb_buffer_create();
             hb_buffer_set_direction(buffer, (run.level & 1) ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
             hb_buffer_set_script(buffer, run.script);
@@ -185,7 +211,10 @@ class FontShaper
                 {
                     const auto cluster =
                         std::min<std::size_t>(info[i].cluster, logical.bytes.size() - 1);
-                    const float advance = static_cast<float>(position[i].x_advance) / 64.0f;
+                    float advance = static_cast<float>(position[i].x_advance) / 64.0f;
+                    // U+202F, the French group separator, stays narrow in a monospaced face.
+                    if (info[i].cluster < points.size() && points[info[i].cluster] == 0x202f)
+                        advance = std::min(advance, em * 0.2f);
                     out.glyphs.push_back(
                         {(run.face << 16) | info[i].codepoint,
                          static_cast<std::uint32_t>(logical.bytes[cluster]),
@@ -362,7 +391,7 @@ std::string Font::shaped_fit(std::string_view text, float size, float width, flo
     {
         const auto middle = low + (high - low) / 2;
         std::string candidate(text.substr(0, shaped.boundaries[middle]));
-        candidate += mark;
+        candidate += closing(open_isolates(candidate)) + mark;
         if (measure(candidate, size, tracking) <= width)
         {
             best = std::move(candidate);
@@ -394,11 +423,13 @@ std::vector<std::string> Font::shaped_wrap(std::string_view text, float size, fl
         const std::string prefix = rtl ? "\xe2\x80\x8f" : "";
         if (paragraph.empty())
             lines.emplace_back();
+        // Isolates still open at a line's end close there and reopen on the next.
+        std::string reopen;
         while (!paragraph.empty())
         {
             if (measure(paragraph, size) <= width)
             {
-                lines.push_back(prefix + std::string(paragraph));
+                lines.push_back(prefix + reopen + std::string(paragraph));
                 break;
             }
             const auto shaped = shaping_->shape(paragraph, 0);
@@ -422,7 +453,9 @@ std::vector<std::string> Font::shaped_wrap(std::string_view text, float size, fl
             }
             if (!end)
                 end = shaped.boundaries.size() > 1 ? shaped.boundaries[1] : paragraph.size();
-            lines.push_back(prefix + std::string(paragraph.substr(0, end)));
+            const std::string line = reopen + std::string(paragraph.substr(0, end));
+            reopen = open_isolates(line);
+            lines.push_back(prefix + line + closing(reopen));
             paragraph.remove_prefix(std::min(end, paragraph.size()));
             while (!paragraph.empty() && paragraph.front() == ' ')
                 paragraph.remove_prefix(1);

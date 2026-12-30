@@ -64,6 +64,8 @@ i18n                i18n
 translations        i18n
 translations_rtl    i18n
 translations_share  i18n
+translations_plural i18n
+locale_format       i18n    # numbers, counts and dates in the interface's language
 
 model*              model   # model.hpp and every model_*.cpp
 play_request        model   # PlayRequest carries PortalCredentials (net), so not domain
@@ -125,6 +127,7 @@ bitmap_font_engine  common      # the legacy app's font engine
 entry      -> ui presenter i18n model net store domain infra common shared_io
 ui         -> presenter model domain infra i18n common
 presenter  -> model domain i18n
+i18n       -> infra common  # local time comes from platform::calendar_time
 model      -> domain store net infra common
 store      -> domain infra common shared_io
 net        -> domain infra common shared_io
@@ -187,3 +190,4 @@ allow model_home.cpp -> tr( x1  # a Home row's "No programme information"
 allow model_library.cpp -> tr( x5  # keyboard prompts; the IME leaves Model in L3/L5
 allow model_parental.cpp -> tr( x4  # keyboard prompts; the IME leaves Model in L3/L5
 forbid iptv_ime_ store net domain  # the keyboard belongs to the interface
+forbid locale:: model store net domain  # formatting is the interface's job (3a)

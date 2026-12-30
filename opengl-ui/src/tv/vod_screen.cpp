@@ -5,6 +5,7 @@
 #include "tv/vod_screen.hpp"
 #include "tv/category_path.hpp"
 #include "tv/draw.hpp"
+#include "tv/locale_format.hpp"
 #include <chrono>
 #include <algorithm>
 #include <map>
@@ -639,8 +640,7 @@ void VodScreen::draw(ui::Canvas &canvas) const
                                    tone::accent.with_alpha(0.6f));
             const auto &font = face_for(fonts, fonts.semibold, row.text);
             ui::text(draw, font, readable(font, row.text), box.x + 40, box.y + 116, 48, white);
-            const auto count = row.count ? group_digits(*row.count) + " " +
-                                               (*row.count == 1 ? tr("title") : tr("titles"))
+            const auto count = row.count ? locale::count("%s title", "%s titles", *row.count)
                                : model.search_loading() ? std::string(tr("Loading…"))
                                                         : std::string("—");
             ui::text(draw, fonts.regular, count, box.x + 42, box.y + 166, 24, muted);
@@ -695,9 +695,9 @@ void VodScreen::draw(ui::Canvas &canvas) const
                      1352, 848, 24, white);
         }
         ui::text(draw, fonts.mono,
-                 rows_.empty()
-                     ? "0 / 0"
-                     : group_digits(view.vod_focus + 1) + " / " + group_digits(rows_.size()),
+                 rows_.empty() ? "0 / 0"
+                               : locale::isolate(locale::number(view.vod_focus + 1) + " / " +
+                                                 locale::number(rows_.size())),
                  1232, 951, 19, muted, gfx::Align::right);
     }
     else

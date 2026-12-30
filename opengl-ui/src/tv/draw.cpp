@@ -82,7 +82,9 @@ std::string readable(const ui::FontRef &font, std::string_view decorated)
             space = !kept.empty();
             continue;
         }
-        if (!font.font->has_glyph(codepoint))
+        // Bidi isolates (locale::isolate) draw nothing but keep a value's order in RTL.
+        const bool isolate = codepoint >= 0x2066 && codepoint <= 0x2069;
+        if (!isolate && !font.font->has_glyph(codepoint))
             continue;
         if (space)
             kept.push_back(' ');

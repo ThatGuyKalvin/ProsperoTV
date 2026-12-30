@@ -348,6 +348,15 @@ class Controllers
 // Empty once the folder is set up; until then a start that failed is begun again.
 constexpr char kMarker[] = ".prosperotv-live";
 
+// The saved settings; TV_LANGUAGE_OVERRIDE picks the language, as in host-snapshots.sh.
+ptv::Settings load_settings(const std::string &data)
+{
+    auto settings = ptv::load_settings(data);
+    if (const char *value = std::getenv("TV_LANGUAGE_OVERRIDE"))
+        settings.interface_language = std::clamp(std::atoi(value), 0, 9);
+    return settings;
+}
+
 // One program at a time uses a data folder. Returns the lock, or -1 with the reason.
 int open_data(const Options &options, bool *fresh, std::string *error)
 {
@@ -397,8 +406,7 @@ class Preview
     Preview(const Options &options, live::Server &server, live::Screen &screen)
         : options_(options), server_(server), screen_(screen),
           encoder_(server, screen.width(), screen.height()),
-          model_(std::make_unique<ptv::Model>(options.data)),
-          settings_(ptv::load_settings(options.data))
+          model_(std::make_unique<ptv::Model>(options.data)), settings_(load_settings(options.data))
     {
     }
 
@@ -756,7 +764,7 @@ class Preview
         model_->view.tab = 5; // back to Settings
         model_->sleep_timer = sleep_timer;
         model_->resume_last(false);
-        settings_ = ptv::load_settings(options_.data);
+        settings_ = load_settings(options_.data);
         notice_ = ok ? "Done (usb/usb0)" : error;
         return open_menu();
     }

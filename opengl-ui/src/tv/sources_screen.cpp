@@ -6,13 +6,13 @@
 #include "tv/sources_screen.hpp"
 #include "tv/usb_playlist.hpp"
 #include "tv/draw.hpp"
+#include "tv/locale_format.hpp"
 #include "tv/stream_sniff.hpp"
 #include "tv/platform.hpp"
 #include "tv/workers.hpp"
 
 #include <algorithm>
 #include <cstdio>
-#include <ctime>
 
 namespace ptv
 {
@@ -26,18 +26,16 @@ constexpr std::int64_t kSourceCheckRow = -7;
 // Compatibility strings, not a claim that this app runs either client.
 constexpr const char *kUserAgents[] = {"", "", "IPTVSmartersPro", "VLC/3.0.21 LibVLC/3.0.21"};
 
-std::string account_date(std::int64_t stamp)
+// An expiry date, or a check that may be today or yesterday.
+std::string account_date(std::int64_t stamp, bool expiry)
 {
     if (stamp < 0)
         return tr("Not supplied");
     if (stamp == 0)
         return tr("No expiry reported");
-    char text[32]{};
-    std::tm utc{};
-    if (platform::calendar_time(stamp, false, utc) &&
-        std::strftime(text, sizeof(text), "%Y-%m-%d UTC", &utc))
-        return text;
-    return tr("Not supplied");
+    const auto now = static_cast<std::int64_t>(platform::unix_time());
+    const auto text = expiry ? locale::day_month(stamp, now) : locale::when(stamp, now);
+    return text.empty() ? std::string(tr("Not supplied")) : text;
 }
 
 // A source with nothing to open yet.
@@ -55,16 +53,13 @@ bool removable_source(const SavedSource *source)
 std::string ago(std::int64_t stamp, std::int64_t now)
 {
     const auto seconds = std::max<std::int64_t>(0, now - stamp);
-    char text[96]{};
     if (seconds < 60)
         return tr("Just now");
     if (seconds < 3600)
-        std::snprintf(text, sizeof(text), tr("%d min ago"), static_cast<int>(seconds / 60));
-    else if (seconds < 2 * 86400)
-        std::snprintf(text, sizeof(text), tr("%d h ago"), static_cast<int>(seconds / 3600));
-    else
-        std::snprintf(text, sizeof(text), tr("%d days ago"), static_cast<int>(seconds / 86400));
-    return text;
+        return locale::count("%s min ago", "%s min ago", static_cast<std::uint64_t>(seconds / 60));
+    if (seconds < 2 * 86400)
+        return locale::count("%s h ago", "%s h ago", static_cast<std::uint64_t>(seconds / 3600));
+    return locale::count("%s day ago", "%s days ago", static_cast<std::uint64_t>(seconds / 86400));
 }
 
 // An address's last failure, as the failover code words it, in the interface language.
@@ -196,13 +191,15 @@ void SourcesScreen::sync()
             }
             if (info.checked_unix)
             {
-                status.push_back(tr("Expires: ") + account_date(info.expires_unix));
+                status.push_back(tr("Expires: ") +
+                                 locale::isolate(account_date(info.expires_unix, true)));
                 status.push_back(tr("Connection limit: ") +
                                  (info.max_connections < 0 ? std::string(tr("Not supplied"))
                                   : info.max_connections == 0
                                       ? std::string(tr("No limit reported"))
                                       : std::to_string(info.max_connections)));
-                status.push_back(tr("Last checked: ") + account_date(info.checked_unix));
+                status.push_back(tr("Last checked: ") +
+                                 locale::isolate(account_date(info.checked_unix, false)));
             }
             else
                 status.emplace_back(tr("Details are checked on the next refresh."));
@@ -1096,11 +1093,11 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     if (id == model.selected_source_id())
     {
         const auto &counts = model.counts();
-        std::string line = group_digits(counts.channels) + tr(" channels");
+        std::string line = locale::count("%s channel", "%s channels", counts.channels);
         if (counts.movies)
-            line += " \xc2\xb7 " + group_digits(*counts.movies) + tr(" movies");
+            line += " \xc2\xb7 " + locale::count("%s movie", "%s movies", *counts.movies);
         if (counts.shows)
-            line += " \xc2\xb7 " + group_digits(*counts.shows) + tr(" TV shows");
+            line += " \xc2\xb7 " + locale::count("%s TV show", "%s TV shows", *counts.shows);
         ui::text(draw, fonts.semibold, fonts.semibold.font->fit(line, 24, width), left, 477, 24,
                  theme.text);
         ui::paragraph(draw, fonts.regular, model.source_detail(), left, 509, 22, width, 30,

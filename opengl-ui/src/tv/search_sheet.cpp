@@ -6,6 +6,7 @@
 #include "tv/search_sheet.hpp"
 
 #include "tv/draw.hpp"
+#include "tv/locale_format.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -23,15 +24,26 @@ constexpr float kFieldHeight = 68.0f;
 constexpr float kRowHeight = 64.0f;
 constexpr float kRowGap = 12.0f;
 
+} // namespace
+
+std::string search_result_line(const Model::SearchResult &result)
+{
+    auto line =
+        result.source_name.empty() ? result.detail : result.source_name + " · " + result.detail;
+    if (result.kind == Model::SearchResult::Kind::programme)
+        line += " · " + locale::isolate(locale::date_time(result.programme_start));
+    return line;
+}
+
+namespace
+{
 std::vector<ui::SelectOption> options_of(const char *any, std::span<const Facet> facets)
 {
     std::vector<ui::SelectOption> options;
     options.reserve(facets.size() + 1);
     options.emplace_back(any);
     for (const Facet &facet : facets)
-        options.emplace_back(facet.value,
-                             group_digits(facet.count) +
-                                 (facet.count == 1 ? tr(" channel") : tr(" channels")));
+        options.emplace_back(facet.value, locale::count("%s channel", "%s channels", facet.count));
     return options;
 }
 
@@ -490,9 +502,9 @@ void SearchSheet::draw_content(ui::Canvas &canvas, float) const
     const float answer = quality_.bounds().y + quality_.bounds().h + 78.0f;
     const unsigned shown = static_cast<unsigned>(std::lround(std::max(count_.value, 0.0f)));
     const float number =
-        ui::text(list, fonts.mono, group_digits(shown), area.x, answer, 56.0f, theme.text);
+        ui::text(list, fonts.mono, locale::number(shown), area.x, answer, 56.0f, theme.text);
     ui::text(list, fonts.regular,
-             model.visible_count() == 1 ? tr("channel matches") : tr("channels match"),
+             locale::count("channel matches", "channels match", model.visible_count()),
              area.x + number + 18.0f, answer - 4.0f, 26.0f, theme.text_muted);
 
     // ---- what to do with it ----
@@ -615,8 +627,7 @@ void SearchSheet::draw_results(ui::Canvas &canvas) const
         ui::text(canvas.list, canvas.fonts.semibold, tr(kinds[unsigned(result.kind)]), kMargin + 26,
                  y + 32, 18, tone::accent);
         const auto &title = face_for(canvas.fonts, canvas.fonts.semibold, result.title);
-        const auto description =
-            result.source_name.empty() ? result.detail : result.source_name + " · " + result.detail;
+        const auto description = search_result_line(result);
         const auto &detail = face_for(canvas.fonts, canvas.fonts.regular, description);
         ui::text(canvas.list, title, title.font->fit(readable(title, result.title), 26, 748),
                  kMargin + 174, y + 32, 26, theme.text);
@@ -630,7 +641,7 @@ void SearchSheet::draw_results(ui::Canvas &canvas) const
                   850, 18, 900, 26, theme.text_muted, 3);
     ui::text(canvas.list, canvas.fonts.regular,
              truncated_ ? tr("First 250 matches per kind. Narrow the search.")
-                        : group_digits(results_.size()) + tr(" results"),
+                        : locale::count("%s result", "%s results", results_.size()),
              kMargin + 24, 951, 19, theme.text_muted);
     const ui::Hint hints[] = {{ui::Button::l1, tr("Results")},
                               {ui::Button::r1, tr("Search and filter")},

@@ -76,6 +76,7 @@ hash of every file it sent, so it uploads only what changed (usually
 tools/dev.sh live            # then open http://localhost:8780
 tools/dev.sh live 9000       # on another port
 tools/dev.sh live --reset    # forget what earlier runs saved
+TV_LANGUAGE_OVERRIDE=4 tools/dev.sh live   # in German (1..9: en es fr de it pt nl ar he)
 ```
 
 The real interface runs in a browser page with demo channels and films, and

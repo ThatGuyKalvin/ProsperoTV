@@ -1293,10 +1293,6 @@ TEST(ChannelText, MonogramsPlacesAndNumbers)
     channel.group_title = "News;Business";
     EXPECT_EQ(ptv::place_line(channel), "US  \xC2\xB7  English");
     EXPECT_EQ(ptv::category_of(channel), "News");
-    EXPECT_EQ(ptv::group_digits(0), "0");
-    EXPECT_EQ(ptv::group_digits(999), "999");
-    EXPECT_EQ(ptv::group_digits(12886), "12,886");
-    EXPECT_EQ(ptv::group_digits(1234567), "1,234,567");
 }
 
 // The suite fails a test whose UI thread waits (ui_thread_check.hpp).

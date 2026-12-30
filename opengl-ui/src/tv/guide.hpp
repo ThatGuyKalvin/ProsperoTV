@@ -23,9 +23,8 @@ struct Programme
     std::string title, description, catchup_id;
 };
 
-// Uses UTC internally; only display strings use the console's timezone.
+// Seconds since 1970, UTC; locale::time_of_day shows them in the console's timezone.
 std::int64_t xmltv_time(std::string_view value);
-std::string programme_time(std::int64_t value, bool date = false);
 std::string catchup_url(const iptv::ChannelView &channel, const Programme &programme,
                         std::int64_t now, int correction_minutes = 0);
 

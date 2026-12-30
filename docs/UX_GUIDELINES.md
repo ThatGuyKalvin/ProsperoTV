@@ -164,11 +164,11 @@ zero counts (`Recent 0`). No hand-made K or M. Numerals, not words.
 these examples). Times are 24-hour in every language, English too, as the
 interface shows them today. No ISO `2026-12-27  10:42`, no `UTC` labels.
 
-Neither helper exists yet: `group_digits` (`opengl-ui/src/tv/channel_text.cpp`,
-lines 538–546) always inserts ",", and dates are formatted ISO by hand
-(`guide.cpp:134`, `sources_screen.cpp:37`). Both are to be built in the shared
-UI components layer (L3). Until then, don't add new hand-formatted numbers or
-dates; use the helpers once they exist.
+The helpers are `ptv::locale` in `opengl-ui/src/tv/locale_format.hpp`:
+`number`, `count` (its forms in `translations_plural.inc`), `time_of_day`,
+`day_month`, `updated`, `list_from` and `duration`. Model code passes plain
+digits in status codes and `status_text.cpp` formats them; `locale::` is
+not allowed below the interface (`tools/layers.txt`).
 
 ## Counts
 
@@ -257,7 +257,8 @@ and Fire TV)*
 - Every new string goes through `tr()` in all nine languages: en (keys), es,
   fr, de, it, pt, nl in `opengl-ui/src/tv/translations.inc` (sharing:
   `translations_share.inc`), ar and he in `translations_rtl.inc`. The catalog
-  is `opengl-ui/src/tv/i18n.cpp`.
+  is `opengl-ui/src/tv/i18n.cpp`. Counted phrases (`locale::count`) have
+  every plural form in `translations_plural.inc`.
 - One whole phrase per key, never fragments
   (not `tr("Expires in ") + N + tr(" seconds")`).
 - German runs about 40 % longer than English: leave room, test the longest

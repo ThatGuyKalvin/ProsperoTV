@@ -821,7 +821,7 @@ StatusLine<VodStatus> VodLibrary::status_line() const
             return {VodStatus::saving_list};
         return {films ? VodStatus::saving_films : VodStatus::saving_shows,
                 Level::ready,
-                {group_digits(job.titles.load(std::memory_order_relaxed))}};
+                {std::to_string(job.titles.load(std::memory_order_relaxed))}};
     };
     const auto waiting = [&]() -> Line
     {
@@ -854,7 +854,7 @@ StatusLine<VodStatus> VodLibrary::status_line() const
                 return {films ? VodStatus::downloading_films : VodStatus::downloading_shows};
             return {films ? VodStatus::downloading_films_count : VodStatus::downloading_shows_count,
                     Level::ready,
-                    {group_digits(titles)}};
+                    {std::to_string(titles)}};
         case VodJob::Phase::saving:
             return saving(*job_);
         default:

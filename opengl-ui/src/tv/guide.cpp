@@ -126,15 +126,6 @@ std::int64_t xmltv_time(std::string_view value)
            hour * 3600 + minute * 60 + second - offset;
 }
 
-std::string programme_time(std::int64_t value, bool date)
-{
-    std::tm parts{};
-    char text[64]{};
-    if (value >= 0 && platform::calendar_time(value, true, parts))
-        std::strftime(text, sizeof(text), date ? "%Y-%m-%d  %H:%M" : "%H:%M", &parts);
-    return text;
-}
-
 std::string catchup_url(const iptv::ChannelView &channel, const Programme &programme,
                         std::int64_t now, int correction_minutes)
 {
