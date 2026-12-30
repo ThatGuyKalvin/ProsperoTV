@@ -103,8 +103,9 @@ jobs::Admit Model::admit(const jobs::Job &job, const jobs::View &view)
         // poll()'s gate before poll_guide: a guide asked for waited for it.
         if (home_waiting_ || vod_.busy() || vod_.requested() || search_busy() || search_pending())
             return Admit::wait;
-        // refresh_guide's refusals, as it began.
-        if (refreshing() || probe_busy() || !has_catalog())
+        // refresh_guide's refusals, as it began. probe_busy() as the pass sees it: the probe is
+        // the one address check.
+        if (refreshing() || view.running(JobClass::address_check) != 0 || !has_catalog())
             return Admit::drop;
         // guide_requested_: it began once the one let go had left the network.
         return network_free() && view.stopping(JobClass::guide) == 0 && guide_retired_.empty()
