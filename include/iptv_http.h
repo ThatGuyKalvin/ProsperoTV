@@ -214,6 +214,28 @@ Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
 int ReadStream(StreamRequest *stream, void *buffer, std::size_t bytes);
 void CloseStream(StreamRequest *stream);
 
+// One media playlist, in sequence. Only the current response is handed to
+// the demuxer. On multiplexed connections one following segment can start
+// while this one is still arriving.
+class SegmentReader
+{
+  public:
+    explicit SegmentReader(const RequestHeaders *headers) : headers_(headers)
+    {
+    }
+    ~SegmentReader()
+    {
+        CloseStream(&next_);
+    }
+    SegmentReader(const SegmentReader &) = delete;
+    SegmentReader &operator=(const SegmentReader &) = delete;
+    Status Open(const char *url, const char *following, StreamRequest *stream);
+
+  private:
+    const RequestHeaders *headers_;
+    StreamRequest next_;
+};
+
 } // namespace iptv::http
 
 #endif

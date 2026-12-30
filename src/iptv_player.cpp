@@ -2781,14 +2781,14 @@ int FetchPlaylist(const char *url, char *data, std::size_t capacity, std::size_t
     return result.status == iptv::http::Status::ok ? 0 : -static_cast<int>(result.status);
 }
 
-int OpenAndFeedSegment(const char *url, StreamRunner *runner, std::uint8_t *buffer,
-                       const iptv::http::RequestHeaders *headers)
+int OpenAndFeedSegment(const char *url, const char *following, StreamRunner *runner,
+                       std::uint8_t *buffer, iptv::http::SegmentReader &segments)
 {
     for (unsigned attempt = 0; attempt < 3u; ++attempt)
     {
         iptv::http::StreamRequest request{};
         const auto opened_at = MonotonicUsec();
-        const auto status = iptv::http::OpenStream(url, "video/mp2t, */*", &request, headers);
+        const auto status = segments.Open(url, following, &request);
         runner->NetworkSample(0, MonotonicUsec() - opened_at);
         if (status != iptv::http::Status::ok)
         {
@@ -2898,6 +2898,7 @@ int RunHlsMedia(const char *source_url, StreamRunner *runner, std::uint8_t *read
         {
             start = playlist->segment_count - 3u;
         }
+        iptv::http::SegmentReader segments(headers);
         for (std::uint32_t i = start; i < playlist->segment_count; ++i)
         {
             const iptv_hls_segment_t &segment = playlist->segments[i];
@@ -2915,7 +2916,14 @@ int RunHlsMedia(const char *source_url, StreamRunner *runner, std::uint8_t *read
                 session_has_data = false;
                 last_presented = 0;
             }
-            result = OpenAndFeedSegment(segment.url, runner, read_buffer, headers);
+            const auto *next =
+                i + 1 < playlist->segment_count ? &playlist->segments[i + 1] : nullptr;
+            const bool continuous =
+                next && !next->discontinuity &&
+                next->discontinuity_sequence == segment.discontinuity_sequence &&
+                next->sequence == segment.sequence + 1;
+            result = OpenAndFeedSegment(segment.url, continuous ? next->url : nullptr, runner,
+                                        read_buffer, segments);
             if (result != 0)
             {
                 if (result == 1 || !playlist->is_live || ++consecutive_segment_failures >= 3u)

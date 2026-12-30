@@ -4,6 +4,10 @@
 
 #include "iptv_http.h"
 
+#if __has_include("tv_http.h")
+#include "tv_http.h"
+#endif
+
 #include <atomic>
 #include <charconv>
 #include <cctype>
@@ -1410,8 +1414,20 @@ FetchResult GetList(const char *url, const ListSink &sink, std::size_t max_bytes
     return {status, bytes, http_status, status == Status::ok ? 0 : result};
 }
 
-Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
-                  const RequestHeaders *headers)
+static int PrepareStream(const char *url, const char *accept, const RequestHeaders &headers,
+                         StreamRequest *stream)
+{
+    stream->connection = sceHttpCreateConnectionWithURL(g_http_template, url, 0);
+    if (stream->connection < 0)
+        return stream->connection;
+    stream->request = sceHttpCreateRequestWithURL(stream->connection, kHttpMethodGet, url, 0);
+    if (stream->request < 0)
+        return stream->request;
+    return ConfigureRequest(stream->request, accept, kStreamReceiveTimeoutUsec, &headers);
+}
+
+static Status OpenStreamRequest(const char *url, const char *accept, StreamRequest *stream,
+                                const RequestHeaders *headers, StreamRequest *pending)
 {
     if (!stream)
         return Status::invalid_argument;
@@ -1434,24 +1450,18 @@ Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
     for (;;)
     {
         stream->http_status = 0;
-        stream->connection = sceHttpCreateConnectionWithURL(g_http_template, history.Current(), 0);
-        if (stream->connection < 0)
-        {
-            stream->native_error = stream->connection;
-            return Status::request_failed;
-        }
-        stream->request =
-            sceHttpCreateRequestWithURL(stream->connection, kHttpMethodGet, history.Current(), 0);
-        if (stream->request < 0)
-        {
-            stream->native_error = stream->request;
-            CloseStream(stream);
-            return Status::request_failed;
-        }
         const auto scoped =
             headers ? HeadersForUrl(url, history.Current(), *headers) : RequestHeaders{};
-        int result =
-            ConfigureRequest(stream->request, accepted, kStreamReceiveTimeoutUsec, &scoped);
+        int result = 0;
+        if (pending && pending->request >= 0 && history.count == 1 &&
+            std::strcmp(pending->effective_url, url) == 0)
+        {
+            stream->connection = pending->connection;
+            stream->request = pending->request;
+            *pending = {};
+        }
+        else
+            result = PrepareStream(history.Current(), accepted, scoped, stream);
         if (result >= 0)
             result = sceHttpSendRequest(stream->request, nullptr, 0);
         if (result >= 0)
@@ -1497,6 +1507,35 @@ Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
             return Status::redirect_error;
         }
     }
+}
+
+Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
+                  const RequestHeaders *headers)
+{
+    return OpenStreamRequest(url, accept, stream, headers, nullptr);
+}
+
+Status SegmentReader::Open(const char *url, const char *following, StreamRequest *stream)
+{
+    constexpr const char *accept = "video/mp2t, */*";
+    const auto status = OpenStreamRequest(url, accept, stream, headers_, &next_);
+#if __has_include("tv_http.h")
+    // A retry of the current segment may already have its successor queued.
+    if (status == Status::ok && following && next_.request < 0 &&
+        tv_http_multiplexed(stream->request) && std::strcmp(url, stream->effective_url) == 0 &&
+        RequestOrigin(url) == RequestOrigin(following))
+    {
+        const auto scoped = headers_ ? HeadersForUrl(url, following, *headers_) : RequestHeaders{};
+        if (!CopyText(next_.effective_url, sizeof(next_.effective_url), following,
+                      std::strlen(following)) ||
+            PrepareStream(following, accept, scoped, &next_) < 0 ||
+            tv_http_queue(next_.request) < 0)
+            CloseStream(&next_);
+    }
+#else
+    (void)following;
+#endif
+    return status;
 }
 
 int ReadStream(StreamRequest *stream, void *buffer, std::size_t bytes)
@@ -1589,6 +1628,11 @@ Status OpenStream(const char *url, const char *, StreamRequest *stream, const Re
     if (!CopyText(stream->effective_url, sizeof(stream->effective_url), url, length))
         return Status::invalid_argument;
     return Status::platform_unavailable;
+}
+
+Status SegmentReader::Open(const char *url, const char *, StreamRequest *stream)
+{
+    return OpenStream(url, "video/mp2t, */*", stream, headers_);
 }
 
 int ReadStream(StreamRequest *, void *, std::size_t)
