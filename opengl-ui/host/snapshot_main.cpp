@@ -552,7 +552,7 @@ int main(int argc, char **argv)
     appearance.larger_text = std::getenv("TV_LARGER_TEXT") != nullptr;
     appearance.high_contrast = std::getenv("TV_HIGH_CONTRAST") != nullptr;
     ptv::App app(model, session, fonts, renderer.glass_texture(), appearance, "host build");
-    app.configure_images(
+    app.resume_art(
         [&renderer](const ptv::ImagePixels &pixels) {
             return renderer.batch().create_texture(pixels.width, pixels.height, pixels.rgba.data());
         },
@@ -633,7 +633,6 @@ int main(int argc, char **argv)
         tick(Action::left, Direction::left);
         render("guide-timing");
         app.stop_preview();
-        app.release_images();
         model.close();
         return ok ? 0 : 1;
     }
@@ -667,7 +666,6 @@ int main(int argc, char **argv)
         render("sharing-receive");
         tick(Action::back);
         app.stop_preview();
-        app.release_images();
         model.close();
         return ok ? 0 : 1;
     }

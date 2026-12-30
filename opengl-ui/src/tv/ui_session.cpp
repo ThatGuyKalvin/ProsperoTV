@@ -32,6 +32,7 @@ void UiSession::detach()
 void UiSession::reset()
 {
     focus.clear();
+    art.clear();
 }
 
 } // namespace ptv

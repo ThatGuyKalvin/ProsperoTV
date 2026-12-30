@@ -452,7 +452,7 @@ class Preview
         app_ = std::make_unique<ptv::App>(*model_, session_, screen_.fonts(),
                                           renderer.glass_texture(), settings_, "live preview");
         app_->set_usb_root(options_.data + "/usb");
-        app_->configure_images(
+        app_->resume_art(
             [this, &renderer](const ptv::ImagePixels &pixels)
             {
                 changed_ = true;
@@ -485,7 +485,6 @@ class Preview
         if (!app_)
             return;
         app_->stop_preview();
-        app_->release_images();
         app_.reset();
         model_->close();
     }
@@ -750,7 +749,6 @@ class Preview
             ok = ptv::export_failure_report(options_.data,
                                             request.drive + "/ProsperoTV-failure.txt", error);
         app_->stop_preview();
-        app_->release_images();
         app_.reset();
         const auto sleep_timer = model_->sleep_timer;
         model_.reset();

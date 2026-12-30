@@ -368,7 +368,8 @@ void draw_channel_tile(ui::Canvas &canvas, const Shared &shared, const Rect &cel
     list.bordered_rect(cell, kRadius, kClear, 1.5f, kWhite.with_alpha(0.12f + 0.14f * focus));
     const Rect art{cell.x + kInset, cell.y + kInset, cell.w - 2.0f * kInset, kArtHeight};
     list.rounded_rect(art.inset(-2.0f), 18.0f, tone::night.with_alpha(0.5f));
-    draw_channel_screen(list, fonts, art, 16.0f, channel, shared.images.find(channel.tvg_logo));
+    draw_channel_screen(list, fonts, art, 16.0f, channel,
+                        shared.art.find(channel.tvg_logo, ArtRole::logo));
 
     const float x = cell.x + 20.0f;
     const float room = cell.w - 40.0f;

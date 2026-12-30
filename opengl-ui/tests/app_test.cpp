@@ -22,6 +22,7 @@
 #include "iptv_xtream.h"
 
 #include <gtest/gtest.h>
+#include <png.h>
 
 #include <algorithm>
 #include <chrono>
@@ -4608,4 +4609,79 @@ TEST_F(AppTest, TheShareSummaryCountsTheUsbPlaylistsLeftOut)
     const auto &font = font_set().fonts.regular;
     EXPECT_TRUE(drawn(list, font, "1 network source · 0 favorites"));
     EXPECT_TRUE(drawn(list, font, "2 USB playlists skipped (not portable)."));
+}
+
+// 3m: the art is the session's. ~App lets its jobs go and releases its textures without
+// waiting, and keeps the pixels in view: the next App shows them without a download.
+TEST_F(AppTest, ArtComesBackAfterPlaybackWithoutADownload)
+{
+    std::vector<std::uint8_t> pixels(8 * 8 * 4, 200), bytes(4096);
+    png_image png{};
+    png.version = PNG_IMAGE_VERSION;
+    png.width = png.height = 8;
+    png.format = PNG_FORMAT_RGBA;
+    png_alloc_size_t size = bytes.size();
+    ASSERT_NE(png_image_write_to_memory(&png, bytes.data(), &size, 0, pixels.data(), 0, nullptr),
+              0);
+    png_image_free(&png);
+    const auto logo = dir_ + "/logo.png";
+    std::ofstream(logo, std::ios::binary)
+        .write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(size));
+    std::string text = "#EXTM3U\n";
+    for (int i = 0; i < 4; ++i)
+    {
+        const auto url = "https://logos.example.invalid/c" + std::to_string(i) + ".png";
+        host::set_network_response(url, logo);
+        text += "#EXTINF:-1 tvg-logo=\"" + url + "\",Channel " + std::to_string(i) +
+                "\nhttps://streams.example.invalid/c" + std::to_string(i) + "/index.m3u8\n";
+    }
+    use_playlist(text);
+    // Shared: an early return leaves them to the fixture's ~App.
+    const auto counts = std::make_shared<std::pair<unsigned, unsigned>>();
+    unsigned &uploads = counts->first, &released = counts->second;
+    const auto resume = [&]
+    {
+        app_->resume_art([counts](const ptv::ImagePixels &) { return ++counts->first; },
+                         [counts](std::uint32_t) { ++counts->second; });
+    };
+    const auto until = [&](const std::function<bool()> &done)
+    {
+        for (int i = 0; i < 2000 && !done(); ++i)
+        {
+            idle(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return done();
+    };
+    const auto art_alive = [&]
+    {
+        return model_->jobs().view().stopping(ptv::jobs::JobClass::art) +
+               model_->jobs().view().running(ptv::jobs::JobClass::art);
+    };
+    // A player start with a download in flight.
+    const auto held = host::hold({"ptv-art", "network.transfer"});
+    resume();
+    ASSERT_TRUE(until([&] { return uploads >= 3 && host::held(held); }));
+    const auto from = std::chrono::steady_clock::now();
+    app_.reset();
+    EXPECT_LT(std::chrono::steady_clock::now() - from, std::chrono::milliseconds(500));
+    EXPECT_TRUE(host::held(held));
+    EXPECT_EQ(released, uploads);
+    EXPECT_GT(session_.art.kept_bytes(), 0u);
+    host::release(held);
+    // Back from it: every logo, the one let go included.
+    make_app();
+    resume();
+    ASSERT_TRUE(until([&] { return uploads - released == 4 && art_alive() == 0; }));
+    const auto fetched = host::art_connections().urls.size();
+    EXPECT_EQ(fetched, 4u);
+    // Once more: the four come back at two a frame, with nothing fetched.
+    app_.reset();
+    EXPECT_EQ(session_.art.kept_bytes(), 4u * 8 * 8 * 4);
+    make_app();
+    const auto before = uploads;
+    resume();
+    idle(2);
+    EXPECT_EQ(uploads - before, 4u);
+    EXPECT_EQ(host::art_connections().urls.size(), fetched);
 }

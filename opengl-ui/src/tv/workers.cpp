@@ -279,7 +279,7 @@ constexpr ClassInfo kClasses[] = {
     {"ptv-remove", 512 * kKiB, false, false, false, false, OnClose::finish},      // remove_files
     {"ptv-check", 2 * kMiB, false, false, true, true, OnClose::cancel},           // source_check
     {"ptv-preview", 2 * kMiB, false, false, true, true, OnClose::cancel},         // preview
-    {"ptv-image", 1 * kMiB, false, false, false, true, OnClose::cancel},          // image
+    {"ptv-art", 1 * kMiB, false, false, false, true, OnClose::cancel},            // art
     {"iptv-record", 2 * kMiB, false, false, false, false, OnClose::finish},       // recording
     {"ptv-portal-link", 2 * kMiB, false, false, false, true, OnClose::cancel},    // portal_link
     {"ptv-share", 2 * kMiB, false, false, false, true, OnClose::cancel},          // share
@@ -917,6 +917,11 @@ unsigned Scheduler::alive() const
 {
     const std::lock_guard lock(core_->mutex);
     return core_->alive;
+}
+unsigned Scheduler::alive(JobClass job_class) const
+{
+    const std::lock_guard lock(core_->mutex);
+    return core_->live[static_cast<std::size_t>(job_class)];
 }
 unsigned Scheduler::alive_with(bool ClassInfo::*flag) const
 {

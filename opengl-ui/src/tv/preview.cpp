@@ -80,7 +80,7 @@ jobs::Scheduler &LivePreview::jobs()
         own_ = std::make_unique<jobs::Scheduler>(nullptr);
     return *own_;
 }
-void LivePreview::configure(Upload upload, ImageCache::Release release, bool multiview,
+void LivePreview::configure(Upload upload, ArtService::Release release, bool multiview,
                             std::function<bool()> permit_start, jobs::Scheduler *jobs)
 {
     clear();

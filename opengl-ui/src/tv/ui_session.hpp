@@ -4,13 +4,14 @@
 
 #pragma once
 
+#include "tv/art_service.hpp"
 #include "tv/focus_memory.hpp"
 
 namespace ptv
 {
 
 // Made once beside the Model and given to every App by reference. It never
-// points into an App; messages and art move in later.
+// points into an App; messages move in later.
 class UiSession
 {
   public:
@@ -35,6 +36,8 @@ class UiSession
     void reset();
 
     FocusMemory focus;
+    // Each App resumes it and suspends it as it goes (App::~App).
+    ArtService art;
 
   private:
     bool attached_ = false;

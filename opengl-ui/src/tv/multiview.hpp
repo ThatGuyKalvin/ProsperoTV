@@ -17,7 +17,7 @@ class Multiview
     {
         stop();
     }
-    void configure(LivePreview::Upload upload, ImageCache::Release release);
+    void configure(LivePreview::Upload upload, ArtService::Release release);
     void open(std::string channel);
     void stop();
     void handle(const InputFrame &input, ui::Feedback &feedback);

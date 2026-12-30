@@ -42,15 +42,12 @@ class App
     ~App();
 
     void update(const InputFrame &input, float dt, ui::Feedback &feedback);
-    void configure_images(ImageCache::Upload upload, ImageCache::Release release)
+    // The session's art uploads through these until ~App suspends it.
+    void resume_art(ArtService::Upload upload, ArtService::Release release)
     {
-        shared_.images.configure(std::move(upload), std::move(release), &shared_.model.jobs());
+        shared_.art.resume(std::move(upload), std::move(release), &shared_.model.jobs());
     }
-    void release_images()
-    {
-        shared_.images.clear();
-    }
-    void configure_preview(LivePreview::Upload upload, ImageCache::Release release)
+    void configure_preview(LivePreview::Upload upload, ArtService::Release release)
     {
         shared_.preview.configure(
             upload, release, false, [this] { return shared_.model.viewing_tick(true); },

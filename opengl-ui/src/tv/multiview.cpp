@@ -11,7 +11,7 @@
 
 namespace ptv
 {
-void Multiview::configure(LivePreview::Upload upload, ImageCache::Release release)
+void Multiview::configure(LivePreview::Upload upload, ArtService::Release release)
 {
     stop();
     for (auto &preview : previews_)

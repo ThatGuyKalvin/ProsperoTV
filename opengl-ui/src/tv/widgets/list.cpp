@@ -98,23 +98,27 @@ Window::Range Window::wanted() const
     return range;
 }
 
-std::vector<std::string> Window::art() const
+std::vector<ArtAsk> Window::art() const
 {
-    std::vector<std::string> urls;
+    std::vector<ArtAsk> urls;
+    ArtPriority priority = ArtPriority::focused;
     const auto add = [&](std::size_t first, std::size_t end)
     {
         for (std::size_t i = first; i < end; ++i)
             if (const RowView *view = row(i);
                 view != nullptr && !view->art.empty() &&
-                std::find(urls.begin(), urls.end(), view->art) == urls.end())
-                urls.push_back(view->art);
+                std::none_of(urls.begin(), urls.end(),
+                             [&](const ArtAsk &ask) { return ask.url == view->art; }))
+                urls.push_back({view->art, priority});
     };
     const Range all = wanted(), seen = visible();
     const auto across = static_cast<std::size_t>(columns_);
     add(focus_, focus_ + 1);
+    priority = ArtPriority::visible;
     add(seen.first, seen.end);
     if (shown_.end > shown_.first)
         add(std::max(shown_.first, all.first), std::min(shown_.end, all.end));
+    priority = ArtPriority::prefetch;
     const std::size_t above = seen.first > across ? seen.first - across : 0;
     add(std::max(above, all.first), seen.first);
     add(seen.end, std::min(seen.end + across, all.end));

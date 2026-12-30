@@ -1,7 +1,7 @@
 // ProsperoTV - Artwork limits, asynchronous lifetime, and cache eviction.
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "tv/images.hpp"
+#include "tv/art_service.hpp"
 #include "tv/art_decode.hpp"
 #include "host_platform.hpp"
 #include <gtest/gtest.h>
@@ -114,8 +114,9 @@ TEST(Images, CacheUploadsOnCallerThreadBoundsTexturesAndCancels)
     host::set_unix_time(1000);
     unsigned uploads = 0, released = 0;
     const auto owner = std::this_thread::get_id();
-    ptv::ImageCache cache;
-    cache.configure(
+    // 64 logos of 32x16, and the pixels of the one in view.
+    ptv::ArtService cache(65 * 32 * 16 * 4);
+    cache.resume(
         [&](const ptv::ImagePixels &image)
         {
             EXPECT_EQ(std::this_thread::get_id(), owner);
@@ -131,21 +132,21 @@ TEST(Images, CacheUploadsOnCallerThreadBoundsTexturesAndCancels)
     {
         const auto url = "https://logos.invalid/" + std::to_string(i);
         host::set_network_response(url, file);
-        for (int wait = 0; wait < 500 && cache.find(url).id == 0; ++wait)
+        for (int wait = 0; wait < 500 && cache.find(url, ptv::ArtRole::logo).id == 0; ++wait)
         {
-            cache.update({url});
+            cache.want_each({url});
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        ASSERT_NE(cache.find(url).id, 0u);
-        cache.update({url, url});
+        ASSERT_NE(cache.find(url, ptv::ArtRole::logo).id, 0u);
+        cache.want_each({url, url});
         EXPECT_EQ(uploads, static_cast<unsigned>(i + 1));
     }
     EXPECT_EQ(released, 6u);
-    EXPECT_EQ(cache.find("https://logos.invalid/0").id, 0u);
+    EXPECT_EQ(cache.find("https://logos.invalid/0", ptv::ArtRole::logo).id, 0u);
     const auto slow = "https://logos.invalid/slow";
     host::set_network_response(slow, file);
     host::set_network(true, "", 10000);
-    cache.update({slow});
+    cache.want_each({slow});
     const auto start = std::chrono::steady_clock::now();
     cache.clear();
     EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));

@@ -143,6 +143,15 @@ void ArtFetcher::close_idle()
     for (auto *connection : idle)
         platform::art_connection_close(connection);
 }
+void ArtFetcher::set_suspended(bool suspended)
+{
+    {
+        const std::lock_guard lock(mutex_);
+        suspended_ = suspended;
+    }
+    if (suspended)
+        close_idle();
+}
 platform::ArtConnection *ArtFetcher::borrow()
 {
     {
@@ -168,7 +177,7 @@ void ArtFetcher::give_back(platform::ArtConnection *connection)
     {
         const std::lock_guard lock(mutex_);
         --lent_;
-        if (idle_.size() < kHandles)
+        if (!suspended_ && idle_.size() < kHandles)
         {
             idle_.push_back(connection);
             return;

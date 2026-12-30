@@ -859,22 +859,22 @@ void VodScreen::handle_input(const InputFrame &input, ui::Feedback &feedback)
 }
 std::vector<ArtWant> VodScreen::image_urls() const
 {
-    // The focused title first, then the window: what is in view and the page ahead.
+    // The focused title first, then the window's art in its order and priorities.
     std::vector<ArtWant> urls;
-    const auto add = [&](std::string image)
+    const auto add = [&](std::string image, ArtPriority priority)
     {
         if (!image.empty() && std::none_of(urls.begin(), urls.end(),
                                            [&](const ArtWant &want) { return want.url == image; }))
-            urls.emplace_back(std::move(image), ArtRole::poster);
+            urls.emplace_back(std::move(image), ArtRole::poster, priority);
     };
     if (const auto *row = focused())
-        add(art_of(*row));
+        add(art_of(*row), ArtPriority::focused);
     if (columns() > 2)
-        for (std::string &url : grid_.art())
-            add(std::move(url));
+        for (auto &ask : grid_.art())
+            add(std::move(ask.url), ask.priority);
     else if (columns() == 1)
-        for (std::string &url : list_.window.art())
-            add(std::move(url));
+        for (auto &ask : list_.window.art())
+            add(std::move(ask.url), ask.priority);
     return urls;
 }
 void VodScreen::draw_poster(ui::Canvas &canvas, const Row &row, const Rect &box, float ring) const
@@ -888,7 +888,8 @@ void VodScreen::draw_poster(ui::Canvas &canvas, const Row &row, const Rect &box,
         draw_focus(draw, box, 12, FocusKind::large, ring);
     draw.bordered_rect(box, 12, theme.surface, 1.0f, theme.outline);
     const std::string url = art_of(row);
-    const ImageTexture image = url.empty() ? ImageTexture{} : shared_.images.find(url);
+    const ImageTexture image =
+        url.empty() ? ImageTexture{} : shared_.art.find(url, ArtRole::poster);
     if (image.id)
     {
         const float scale = std::min((box.w - 8) / image.width, (box.h - 8) / image.height);
@@ -1234,7 +1235,8 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
     ui::text(list, summary_face, summary_face.font->fit(readable(summary_face, summary), 24, 1560),
              140, 230, 24, tone::accent_text);
     const auto urls = image_urls();
-    const auto image = urls.empty() ? ImageTexture{} : shared_.images.find(urls.front().url);
+    const auto image =
+        urls.empty() ? ImageTexture{} : shared_.art.find(urls.front().url, ArtRole::poster);
     const Rect cover{140, 270, 320, 480};
     if (image.id)
     {

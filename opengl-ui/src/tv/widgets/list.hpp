@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "tv/art_url.hpp"
 #include "tv/kit.hpp"
 #include "tv/widgets/marquee.hpp"
 
@@ -27,6 +28,12 @@ struct RowView
 inline constexpr std::size_t kUnknownSize = static_cast<std::size_t>(-1);
 
 // Where a list's rows come from. A paged source (L4) answers row() false until its page is in.
+struct ArtAsk
+{
+    std::string url;
+    ArtPriority priority;
+};
+
 struct WindowSource
 {
     virtual ~WindowSource() = default;
@@ -97,8 +104,9 @@ class Window
     // still shows as it glides away, and what set_shown() named.
     Range wanted() const;
     // The wanted rows' art, in the order to fetch it: the focus, the rows in view (and those a
-    // glide shows), the row each side, then the page ahead. Each address once.
-    std::vector<std::string> art() const;
+    // glide shows), the row each side, then the page ahead. Each address once, at the
+    // priority of where it first comes: focused, visible (a glide's too), then prefetch.
+    std::vector<ArtAsk> art() const;
 
     // Reads the wanted rows (again after invalidate() or once they move) and asks for the next
     // page. Rows that were not loaded are asked again each time.

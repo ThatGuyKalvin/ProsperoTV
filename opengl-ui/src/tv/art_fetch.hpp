@@ -79,6 +79,8 @@ class ArtFetcher
     ArtFetcher &operator=(const ArtFetcher &) = delete;
     // Closes the idle connections (the next download opens one).
     void close_idle();
+    // Suspended: a connection handed back is closed, not kept. Suspending closes the idle ones.
+    void set_suspended(bool suspended);
 
   private:
     friend ImageFetch fetch_image(ArtFetcher &, const char *, std::vector<std::uint8_t> *,
@@ -88,6 +90,7 @@ class ArtFetcher
     std::mutex mutex_;
     std::vector<platform::ArtConnection *> idle_;
     std::size_t lent_ = 0;
+    bool suspended_ = false;
 };
 
 // A download of `url`, rewritten to `fetch_url` for its role. When the rewrite is a different
