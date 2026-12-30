@@ -114,6 +114,40 @@ TEST(IptvHttpTest, AcceptsARedundantFullFileRangeButNeverAnIgnoredSeek)
         EXPECT_FALSE(iptv::http::ParseStreamRange(headers, 200, -1, &size));
 }
 
+TEST(IptvHttpTest, ContentEncodingIsParsed)
+{
+    using iptv::http::ContentEncoding;
+    using iptv::http::ParseContentEncoding;
+    EXPECT_EQ(ParseContentEncoding(""), ContentEncoding::identity);
+    EXPECT_EQ(ParseContentEncoding("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"),
+              ContentEncoding::identity);
+    EXPECT_EQ(ParseContentEncoding("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n"),
+              ContentEncoding::gzip);
+    EXPECT_EQ(ParseContentEncoding("content-encoding:\tGZIP \r\n"), ContentEncoding::gzip);
+    EXPECT_EQ(ParseContentEncoding("Content-Encoding: x-gzip\n"), ContentEncoding::gzip);
+    EXPECT_EQ(ParseContentEncoding("Content-Encoding: identity\r\n"), ContentEncoding::identity);
+    EXPECT_EQ(ParseContentEncoding("Content-Encoding: br\r\n"), ContentEncoding::other);
+    EXPECT_EQ(ParseContentEncoding("Content-Encoding: gzip, br\r\n"), ContentEncoding::other);
+    EXPECT_EQ(ParseContentEncoding("Content-Encoding: gzip\r\nContent-Encoding: br\r\n"),
+              ContentEncoding::other);
+    EXPECT_EQ(ParseContentEncoding("Content-Encoding: br\r\nContent-Encoding: gzip\r\n"),
+              ContentEncoding::other);
+    // Not the field: a name that only starts or ends the same.
+    EXPECT_EQ(ParseContentEncoding("X-Content-Encoding: gzip\r\n"), ContentEncoding::identity);
+    EXPECT_EQ(ParseContentEncoding("Content-Encodings: gzip\r\n"), ContentEncoding::identity);
+}
+
+TEST(IptvHttpTest, OriginsAreCanonical)
+{
+    EXPECT_EQ(iptv::http::CanonicalOrigin("HTTP://Panel.Example.invalid:80/player_api.php?a=1"),
+              "http://panel.example.invalid");
+    EXPECT_EQ(iptv::http::CanonicalOrigin("https://panel.example.invalid:443"),
+              "https://panel.example.invalid");
+    EXPECT_EQ(iptv::http::CanonicalOrigin("http://panel.example.invalid:8080/x"),
+              "http://panel.example.invalid:8080");
+    EXPECT_EQ(iptv::http::CanonicalOrigin("ftp://panel.example.invalid/"), "");
+}
+
 TEST(IptvHttpTest, ExplainsStandardHttpFailures)
 {
     EXPECT_EQ(Describe(iptv::http::Status::http_status_error, 404),

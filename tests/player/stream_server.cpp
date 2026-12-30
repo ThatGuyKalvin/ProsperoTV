@@ -259,6 +259,7 @@ void StreamServer::Answer(Client &client)
     request.path = head.substr(first + 1, head.find(' ', first + 1) - first - 1);
     request.at_us = console::Now();
     request.authorization = Header(head, "Authorization");
+    request.accept_encoding = Header(head, "Accept-Encoding");
     if (const auto range = Header(head, "Range"); range.starts_with("bytes="))
     {
         char *rest = nullptr;
@@ -310,6 +311,7 @@ void StreamServer::Answer(Client &client)
                          "\r\nConnection: close\r\n" + range;
     if (!reply.location.empty())
         answer += "Location: " + reply.location + "\r\n";
+    answer += reply.headers;
     if (reply.sized)
         answer += "Content-Length: " + std::to_string(end - begin) + "\r\n";
     if (!Send(client, (answer + "\r\n").data(), answer.size() + 2u))

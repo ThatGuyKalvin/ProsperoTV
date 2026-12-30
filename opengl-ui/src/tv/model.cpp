@@ -2046,8 +2046,10 @@ void Model::RefreshJob::run()
                     account_status = iptv::XtreamStatus::invalid_argument;
                     return false;
                 }
+                // The sign-in (a few hundred bytes) shows whether the server sends gzip.
                 fetched = fetch_via_hosts(routes, saved_source_id, endpoint, response.data(),
-                                          response.size(), response.max_bytes, &control, &headers);
+                                          response.size(), response.max_bytes, &control, &headers,
+                                          action.empty() ? AskGzip::sign_in : AskGzip::never);
                 return fetched.status == iptv::http::Status::ok && !stopping();
             };
             account_stage = "authentication";
@@ -2104,9 +2106,9 @@ void Model::RefreshJob::run()
                             return read && !to->parser->full();
                         },
                         &receiver};
-                    fetched =
-                        fetch_list_via_hosts(routes, saved_source_id, endpoint, sink,
-                                             iptv::kMaxXtreamResponseBytes, &control, &headers);
+                    fetched = fetch_list_via_hosts(routes, saved_source_id, endpoint, sink,
+                                                   iptv::kMaxXtreamResponseBytes, &control,
+                                                   &headers, AskGzip::if_shown);
                     // Stopped by the parser: what it says is the answer.
                     if (fetched.status == iptv::http::Status::stopped)
                         fetched.status = iptv::http::Status::ok;

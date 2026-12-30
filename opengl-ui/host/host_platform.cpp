@@ -61,6 +61,13 @@ struct Network
     std::vector<host::RequestRecord> requests;
     std::vector<std::pair<std::string, int>> down, statuses;
     std::vector<std::pair<std::string, std::string>> mirrors;
+    struct Encoded
+    {
+        std::string base;
+        host::Encoding encoding;
+        std::size_t after;
+    };
+    std::vector<Encoded> encodings; // the last that matches wins
     unsigned delay_ms = 0;
     std::size_t piece_bytes = iptv::http::kListPieceBytes;
     std::vector<struct ActiveRequest *> active; // under the mutex, as the console keeps them
@@ -292,7 +299,8 @@ void record_request(const char *url, const iptv::http::RequestHeaders *headers)
                                   headers && headers->authorization ? headers->authorization : "",
                                   headers && headers->user_agent ? headers->user_agent : "",
                                   headers && headers->referrer ? headers->referrer : "",
-                                  headers && headers->extra_headers ? headers->extra_headers : ""});
+                                  headers && headers->extra_headers ? headers->extra_headers : "",
+                                  headers && headers->accept_gzip});
 }
 
 // What the stand-in answers a URL with: a file, or a failure of its address. Holds the lock.
@@ -300,11 +308,19 @@ struct Answer
 {
     std::string path;
     int native_error = 0, http_status = 0;
+    host::Encoding encoding = host::Encoding::identity;
+    std::size_t broken_after = 0;
 };
 Answer answer_for(const char *url)
 {
     Answer answer{g_network.playlist_path};
     const std::string target = url ? url : "";
+    for (const auto &rule : g_network.encodings)
+        if (target == rule.base || iptv::UrlOnBase(target, rule.base) != std::string::npos)
+        {
+            answer.encoding = rule.encoding;
+            answer.broken_after = rule.after;
+        }
     for (const auto &[base, native] : g_network.down)
         if (iptv::UrlOnBase(target, base) != std::string::npos)
             answer.native_error = native;
@@ -406,6 +422,13 @@ void set_host_status(const std::string &base, int http_status)
     std::erase_if(g_network.statuses, [&](const auto &rule) { return rule.first == base; });
     if (http_status != 0)
         g_network.statuses.emplace_back(base, http_status);
+}
+
+void serve_encoding(const std::string &base, Encoding encoding, std::size_t after)
+{
+    const std::lock_guard<std::mutex> lock(g_network.mutex);
+    std::erase_if(g_network.encodings, [&](const auto &rule) { return rule.base == base; });
+    g_network.encodings.push_back({base, encoding, after});
 }
 
 void mirror_responses(const std::string &from, const std::string &to)
@@ -639,6 +662,7 @@ void reset()
         g_network.down.clear();
         g_network.statuses.clear();
         g_network.mirrors.clear();
+        g_network.encodings.clear();
     }
     set_network_piece(0);
     g_network.fetches.store(0);
@@ -948,6 +972,14 @@ iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacit
         return {iptv::http::Status::request_failed, 0, 0, answer.native_error};
     if (answer.http_status != 0)
         return {iptv::http::Status::http_status_error, 0, answer.http_status, 0};
+    const bool gzip =
+        headers && headers->accept_gzip && answer.encoding != host::Encoding::identity;
+    if (gzip && answer.encoding == host::Encoding::broken)
+        return {iptv::http::Status::read_failed, 0, 200, iptv::http::kBadContentEncoding};
+    if (gzip && answer.encoding == host::Encoding::bomb)
+        return {iptv::http::Status::response_too_large, 0, 200, iptv::http::kPauseBufferFull};
+    const auto encoding =
+        gzip ? iptv::http::ContentEncoding::gzip : iptv::http::ContentEncoding::identity;
     std::FILE *file = std::fopen(playlist_path.c_str(), "rb");
     if (file == nullptr)
         return {iptv::http::Status::http_status_error, 0, 404, 0};
@@ -964,8 +996,8 @@ iptv::http::FetchResult fetch(const char *url, char *buffer, std::size_t capacit
             return {iptv::http::Status::cancelled, bytes, 200, 0};
     }
     if (more)
-        return {iptv::http::Status::response_too_large, bytes, 200, 0};
-    return {iptv::http::Status::ok, bytes, 200, 0};
+        return {iptv::http::Status::response_too_large, bytes, 200, 0, encoding};
+    return {iptv::http::Status::ok, bytes, 200, 0, encoding};
 }
 
 iptv::http::FetchResult fetch_list(const char *url, const iptv::http::ListSink &sink,
@@ -1007,6 +1039,14 @@ iptv::http::FetchResult fetch_list(const char *url, const iptv::http::ListSink &
         return {iptv::http::Status::request_failed, 0, 0, answer.native_error};
     if (answer.http_status != 0)
         return {iptv::http::Status::http_status_error, 0, answer.http_status, 0};
+    const bool gzip =
+        headers && headers->accept_gzip && answer.encoding != host::Encoding::identity;
+    if (gzip && answer.encoding == host::Encoding::bomb)
+        return {iptv::http::Status::response_too_large, 0, 200, iptv::http::kPauseBufferFull};
+    // Broken: what comes before `broken_after` arrives, then the decoder fails.
+    const bool broken = gzip && answer.encoding == host::Encoding::broken;
+    if (broken && answer.broken_after == 0)
+        return {iptv::http::Status::read_failed, 0, 200, iptv::http::kBadContentEncoding};
     std::FILE *file = std::fopen(playlist_path.c_str(), "rb");
     if (file == nullptr)
         return {iptv::http::Status::http_status_error, 0, 404, 0};
@@ -1021,7 +1061,15 @@ iptv::http::FetchResult fetch_list(const char *url, const iptv::http::ListSink &
             status = iptv::http::Status::cancelled;
             break;
         }
-        const std::size_t read = std::fread(piece.data(), 1, piece.size(), file);
+        if (broken && bytes >= answer.broken_after)
+        {
+            std::fclose(file);
+            return {iptv::http::Status::read_failed, bytes, 200, iptv::http::kBadContentEncoding,
+                    iptv::http::ContentEncoding::gzip};
+        }
+        const std::size_t read = std::fread(
+            piece.data(), 1,
+            broken ? std::min(piece.size(), answer.broken_after - bytes) : piece.size(), file);
         if (read == 0)
             break;
         if (read > max_bytes - bytes)
@@ -1040,7 +1088,8 @@ iptv::http::FetchResult fetch_list(const char *url, const iptv::http::ListSink &
             stall_body();
     }
     std::fclose(file);
-    return {status, bytes, 200, 0};
+    return {status, bytes, 200, 0,
+            gzip ? iptv::http::ContentEncoding::gzip : iptv::http::ContentEncoding::identity};
 }
 
 } // namespace ptv::platform

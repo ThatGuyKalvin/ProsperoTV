@@ -60,6 +60,10 @@ Verdict classify(const iptv::http::FetchResult &result, Endpoint endpoint, bool 
                  bool shape_ok)
 {
     using iptv::http::Status;
+    // The server answered; only the gzip it was asked for failed (fetch_list_via_hosts). Relies on
+    // -10061 and -10100 coming only from requests that asked for gzip.
+    if (iptv::http::GzipFailed(result))
+        return Verdict::answered;
     switch (result.status)
     {
     case Status::ok:
@@ -506,10 +510,39 @@ HostRoutes::CheckProgress HostRoutes::check_progress(std::int64_t id) const
     return row != rows_.end() ? row->second.progress : CheckProgress{};
 }
 
+HostRoutes::GzipState HostRoutes::gzip_state(std::string_view origin) const
+{
+    const std::lock_guard lock(mutex_);
+    const auto found = gzip_.find(origin);
+    return found == gzip_.end() ? GzipState::unknown
+           : found->second      ? GzipState::shown
+                                : GzipState::refused;
+}
+
+void HostRoutes::note_gzip(std::string_view origin, bool works)
+{
+    const std::lock_guard lock(mutex_);
+    const auto found = gzip_.find(origin);
+    if (found == gzip_.end())
+        gzip_.emplace(origin, works);
+    else if (found->second) // a refusal stays for the session
+        found->second = works;
+}
+
 // ---- the walk ----
 
 namespace
 {
+bool asks_gzip(const HostRoutes *routes, AskGzip gzip, const std::string &origin)
+{
+    if (!routes || origin.empty())
+        return false;
+    const auto state = routes->gzip_state(origin);
+    return gzip == AskGzip::sign_in
+               ? state != HostRoutes::GzipState::refused
+               : gzip == AskGzip::if_shown && state == HostRoutes::GzipState::shown;
+}
+
 // Bounds moving between addresses only: once a reply has begun it may take as long as it needs.
 struct Deadline
 {
@@ -671,49 +704,105 @@ iptv::http::FetchResult fetch_via_hosts(HostRoutes *routes, std::int64_t row,
                                         const std::string &url, char *buffer, std::size_t capacity,
                                         std::size_t max_bytes,
                                         const iptv::http::RequestControl *control,
-                                        const iptv::http::RequestHeaders *headers)
+                                        const iptv::http::RequestHeaders *headers, AskGzip gzip)
 {
     const auto endpoint = endpoint_of(url);
-    return walk(routes, row, url, control, headers,
-                [&](const std::string &target, const iptv::http::RequestHeaders *moved,
-                    const iptv::http::RequestControl *limited, Deadline &deadline)
+    return walk(
+        routes, row, url, control, headers,
+        [&](const std::string &target, const iptv::http::RequestHeaders *moved,
+            const iptv::http::RequestControl *limited, Deadline &deadline)
+        {
+            Attempt attempt;
+            if (capacity != 0)
+            {
+                buffer[0] = '\0';
+                deadline.buffer = buffer;
+            }
+            const auto origin = iptv::http::CanonicalOrigin(target.c_str());
+            auto asked = moved ? *moved : iptv::http::RequestHeaders{};
+            asked.accept_gzip = asks_gzip(routes, gzip, origin);
+            const auto get = [&]
+            {
+                if (capacity != 0)
+                    buffer[0] = '\0';
+                attempt.result = platform::fetch(target.c_str(), buffer, capacity, max_bytes,
+                                                 limited, asked.accept_gzip ? &asked : moved);
+                // A whole reply in the buffer: a broken one is simply asked for again.
+                const std::string_view body(buffer, std::min(attempt.result.bytes, capacity));
+                attempt.shape_ok = endpoint == Endpoint::signin ? signin_shape(body)
+                                   : endpoint == Endpoint::list ? list_shape(body)
+                                                                : true;
+                attempt.empty = endpoint == Endpoint::list && first_text(body).empty();
+            };
+            get();
+            const bool ok = attempt.result.status == iptv::http::Status::ok;
+            const bool in_gzip =
+                attempt.result.content_encoding == iptv::http::ContentEncoding::gzip;
+            // Not decodable, or decoded into no answer: this request again at once, plain.
+            if (asked.accept_gzip &&
+                (iptv::http::GzipFailed(attempt.result) || (ok && in_gzip && !attempt.shape_ok)))
+            {
+                const bool failed = !ok;
+                asked.accept_gzip = false;
+                get();
+                // Plain for the session when gzip was the trouble.
+                if (failed || attempt.shape_ok)
                 {
-                    Attempt attempt;
-                    if (capacity != 0)
-                    {
-                        buffer[0] = '\0';
-                        deadline.buffer = buffer;
-                    }
-                    attempt.result = platform::fetch(target.c_str(), buffer, capacity, max_bytes,
-                                                     limited, moved);
-                    deadline.buffer = nullptr;
-                    // A whole reply in the buffer: a broken one is simply asked for again.
-                    const std::string_view body(buffer, std::min(attempt.result.bytes, capacity));
-                    attempt.shape_ok = endpoint == Endpoint::signin ? signin_shape(body)
-                                       : endpoint == Endpoint::list ? list_shape(body)
-                                                                    : true;
-                    attempt.empty = endpoint == Endpoint::list && first_text(body).empty();
-                    return attempt;
-                });
+                    routes->note_gzip(origin, false);
+                    diag::event("[http] gzip origin=<redacted> shown=0 (asked again plain)");
+                }
+            }
+            // Decoded and parsed (one that did not was asked again above).
+            else if (gzip == AskGzip::sign_in && asked.accept_gzip && ok && in_gzip)
+            {
+                if (routes->gzip_state(origin) != HostRoutes::GzipState::shown)
+                    diag::event("[http] gzip origin=<redacted> shown=1");
+                routes->note_gzip(origin, true);
+            }
+            deadline.buffer = nullptr;
+            return attempt;
+        });
 }
 
-iptv::http::FetchResult fetch_list_via_hosts(HostRoutes *routes, std::int64_t row,
-                                             const std::string &url,
-                                             const iptv::http::ListSink &sink,
-                                             std::size_t max_bytes,
-                                             const iptv::http::RequestControl *control,
-                                             const iptv::http::RequestHeaders *headers)
+iptv::http::FetchResult
+fetch_list_via_hosts(HostRoutes *routes, std::int64_t row, const std::string &url,
+                     const iptv::http::ListSink &sink, std::size_t max_bytes,
+                     const iptv::http::RequestControl *control,
+                     const iptv::http::RequestHeaders *headers, AskGzip gzip)
 {
     const auto endpoint = endpoint_of(url);
     return walk(routes, row, url, control, headers,
                 [&](const std::string &target, const iptv::http::RequestHeaders *moved,
                     const iptv::http::RequestControl *limited, Deadline &deadline)
                 {
-                    ShapeGate gate{&sink, endpoint, &deadline.started};
-                    const iptv::http::ListSink gated{&ShapeGate::write, &gate};
+                    ShapeGate gate;
                     Attempt attempt;
-                    attempt.result =
-                        platform::fetch_list(target.c_str(), gated, max_bytes, limited, moved);
+                    const auto origin = iptv::http::CanonicalOrigin(target.c_str());
+                    auto asked = moved ? *moved : iptv::http::RequestHeaders{};
+                    asked.accept_gzip = asks_gzip(routes, gzip, origin);
+                    const auto get = [&]
+                    {
+                        gate = ShapeGate{&sink, endpoint, &deadline.started};
+                        const iptv::http::ListSink gated{&ShapeGate::write, &gate};
+                        attempt.result =
+                            platform::fetch_list(target.c_str(), gated, max_bytes, limited,
+                                                 asked.accept_gzip ? &asked : moved);
+                    };
+                    get();
+                    if (asked.accept_gzip && iptv::http::GzipFailed(attempt.result))
+                    {
+                        routes->note_gzip(origin, false);
+                        // Nothing taken yet: again at once, plain. Otherwise classify() blames
+                        // no address and only later requests go plain.
+                        const bool again = !deadline.started;
+                        diag::event("[http] gzip origin=<redacted> shown=0 (a list%s)",
+                                    again ? ", asked again plain" : "");
+                        if (again)
+                        {
+                            asked.accept_gzip = false;
+                            get();
+                        }
+                    }
                     attempt.body_started = gate.started;
                     attempt.shape_ok = !gate.bad && (endpoint == Endpoint::other || gate.decided);
                     attempt.empty = endpoint == Endpoint::list && !gate.decided;
