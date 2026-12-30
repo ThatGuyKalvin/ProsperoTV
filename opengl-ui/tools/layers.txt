@@ -140,11 +140,11 @@ allow share_sheet.hpp -> backup.hpp x1  # share sheet builds the bundle itself (
 allow share_sheet.hpp -> share_tls.hpp x1  # share sheet owns the TLS server thread (audit 1.4)
 allow sources_screen.cpp -> usb_playlist.hpp x1  # USB scan while building rows (audit 1.4)
 
-allow model.cpp -> i18n.hpp x1  # status text; codes in 2d
+allow model.cpp -> i18n.hpp x1  # keyboard prompts; the IME leaves Model in L3/L5
 allow model_guide.cpp -> i18n.hpp x1  # keyboard prompts; the IME leaves Model in L3/L5
 allow model_home.cpp -> i18n.hpp x1  # a Home row's "No programme information"
-allow model_library.cpp -> i18n.hpp x1  # status text; codes in 2d
-allow model_parental.cpp -> i18n.hpp x1  # status text; codes in 2d
+allow model_library.cpp -> i18n.hpp x1  # keyboard prompts; the IME leaves Model in L3/L5
+allow model_parental.cpp -> i18n.hpp x1  # keyboard prompts; the IME leaves Model in L3/L5
 allow model_library.cpp -> settings.hpp x1  # interface settings in Model (audit 1.4)
 allow source_check.cpp -> preview_decode.hpp x1  # the probe runs the preview decoder
 
@@ -180,6 +180,10 @@ cycle-allowed ps5/elevation/elevation ps5/elevation/protocol  # the storage help
 
 # --- Forbidden symbols -----------------------------------------------------
 
-forbid tr( store net domain  # text is a presenter's job
-forbid tr( vod model_check model_recording model_search  # codes since 2d; the rest of model in 2d's second part
+forbid tr( model store net domain  # text is a presenter's job; model says codes (2d)
+allow model.cpp -> tr( x21  # keyboard prompts; the IME leaves Model in L3/L5
+allow model_guide.cpp -> tr( x2  # keyboard prompts; the IME leaves Model in L3/L5
+allow model_home.cpp -> tr( x1  # a Home row's "No programme information"
+allow model_library.cpp -> tr( x5  # keyboard prompts; the IME leaves Model in L3/L5
+allow model_parental.cpp -> tr( x4  # keyboard prompts; the IME leaves Model in L3/L5
 forbid iptv_ime_ store net domain  # the keyboard belongs to the interface

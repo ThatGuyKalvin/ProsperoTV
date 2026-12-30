@@ -29,7 +29,7 @@ bool Model::set_viewing_limits(unsigned minutes, int bedtime, unsigned wake)
     (void)viewing_tick(false);
     if (!parental_.set_limits(minutes, bedtime, wake))
     {
-        notify(Level::error, tr("Parental settings could not be saved"));
+        notify(Level::error, NoticeCode::parental_not_saved);
         return false;
     }
     parental_changed();
@@ -39,8 +39,7 @@ bool Model::require_parent()
 {
     if (parental_.unlocked())
         return true;
-    notify(Level::warning, tr("Parent PIN required"),
-           tr("Unlock parental controls in Settings first."));
+    notify(Level::warning, NoticeCode::pin_required);
     return false;
 }
 int Model::category_rule(std::string_view category, bool inherited) const
@@ -127,9 +126,7 @@ void Model::parental_action(ParentalAction action)
     clear_pin();
     if (!parental_.valid())
     {
-        notify(
-            Level::error, tr("Parental settings could not be read"),
-            tr("Restore the profile's parental settings from a trusted backup outside the app."));
+        notify(Level::error, NoticeCode::parental_restore);
         return;
     }
     if (action == ParentalAction::unlock)
@@ -138,8 +135,7 @@ void Model::parental_action(ParentalAction action)
             return;
         if (platform::unix_time() < parental_.wait_until())
         {
-            notify(Level::warning, tr("Too many PIN attempts"),
-                   tr("Wait 30 seconds before trying again."));
+            notify(Level::warning, NoticeCode::pin_attempts);
             return;
         }
         pin_step_ = PinStep::unlock;
@@ -148,7 +144,7 @@ void Model::parental_action(ParentalAction action)
     {
         parental_.lock();
         parental_changed();
-        notify(Level::ready, tr("Parental controls locked"));
+        notify(Level::ready, NoticeCode::parental_locked);
         return;
     }
     else
@@ -163,8 +159,7 @@ void Model::parental_action(ParentalAction action)
                                 ? parental_.set_kids(!parental_.kids_only())
                                 : parental_.remove();
             if (!ok)
-                notify(Level::error, tr("Parental settings could not be saved"),
-                       tr("Set a PIN before enabling kids mode."));
+                notify(Level::error, NoticeCode::kids_needs_pin);
             else
                 parental_changed();
             return;
@@ -197,7 +192,7 @@ void Model::on_pin(const char *text, void *self)
     {
         if (!Parental::valid_pin(text))
         {
-            model.notify(Level::warning, tr("Use a PIN of 4 to 8 digits"));
+            model.notify(Level::warning, NoticeCode::pin_length);
             model.clear_pin();
             return;
         }
@@ -213,11 +208,7 @@ void Model::on_pin(const char *text, void *self)
     model.clear_pin();
     model.parental_changed();
     model.notify(ok ? Level::ready : Level::warning,
-                 ok ? (unlocking ? tr("Parental controls unlocked for this session")
-                                 : tr("Parent PIN saved; controls locked"))
-                    : tr("PIN not accepted"),
-                 ok ? ""
-                    : tr("Check the PIN and available storage. Five failed attempts require a "
-                         "30-second wait."));
+                 ok ? (unlocking ? NoticeCode::pin_unlocked : NoticeCode::pin_saved)
+                    : NoticeCode::pin_refused);
 }
 } // namespace ptv

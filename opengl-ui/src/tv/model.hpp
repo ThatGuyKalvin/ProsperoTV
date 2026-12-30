@@ -95,6 +95,7 @@ struct Notice
     std::string title;             // NoticeCode::text: said as they are
     std::string body;
     float seconds = 0.0f; // how long it stays; 0: as long as notices usually do
+    std::vector<StatusLine<ModelStatus>> lines{}; // put into the code's wording
 };
 
 // The last channel that would not open.
@@ -358,10 +359,12 @@ class Model final : private jobs::Policy
     }
     std::vector<SearchResult> search_results(std::string_view query,
                                              bool *truncated = nullptr) const;
-    std::string search_status() const; // status_text.cpp
+    // worded in status_text.cpp; moves to the presenter in L3
+    std::string search_status() const;
     // What an empty result list says: never "no matches" while anything is on its way.
     ModelStatus search_empty() const;
-    std::string search_empty_text() const; // status_text.cpp
+    // worded in status_text.cpp; moves to the presenter in L3
+    std::string search_empty_text() const;
     unsigned search_revision() const
     {
         return search_movies_.revision() + search_shows_.revision() + discovery_revision_;
@@ -588,7 +591,8 @@ class Model final : private jobs::Policy
     {
         return check_active_;
     }
-    std::string source_check_status() const; // status_text.cpp
+    // worded in status_text.cpp; moves to the presenter in L3
+    std::string source_check_status() const;
 
     void cancel_programme_job(std::int64_t id);
     std::vector<ProgrammeJob> programme_jobs() const
@@ -598,7 +602,7 @@ class Model final : private jobs::Policy
             return {};
         return programme_jobs_.list();
     }
-    // status_text.cpp
+    // worded in status_text.cpp; moves to the presenter in L3
     std::string programme_notice() const;
     std::string take_programme_notice();
     bool recording() const
@@ -613,7 +617,8 @@ class Model final : private jobs::Policy
     {
         return guide_job_ != nullptr && !guide_job_->let_go();
     }
-    std::string guide_status() const; // status_text.cpp
+    // worded in status_text.cpp; moves to the presenter in L3
+    std::string guide_status() const;
     void refresh_guide();
     std::pair<int, int> guide_timing(std::int64_t source) const
     {
@@ -640,10 +645,8 @@ class Model final : private jobs::Policy
     void report_watch(std::string_view channel_id);
     void report_playback_failure(const char *channel_id, const char *channel_name, int result,
                                  unsigned attempts, const char *detail);
-    const PlaybackFailure *failure() const
-    {
-        return has_failure_ ? &failure_ : nullptr;
-    }
+    // worded in status_text.cpp; moves to the presenter in L3
+    const PlaybackFailure *failure() const;
     void dismiss_failure();
     bool retry_failure();
 
@@ -703,28 +706,21 @@ class Model final : private jobs::Policy
         return level_;
     }
     // A few words for the corner of the screen.
-    const std::string &status() const
-    {
-        return status_;
-    }
+    // worded in status_text.cpp; moves to the presenter in L3
+    std::string status() const;
     // The source in use: a headline and a sentence.
-    const std::string &source_title() const
-    {
-        return source_title_;
-    }
-    const std::string &source_detail() const
-    {
-        return source_detail_;
-    }
+    // worded in status_text.cpp; moves to the presenter in L3
+    std::string source_title() const;
+    // worded in status_text.cpp; moves to the presenter in L3
+    std::string source_detail() const;
     // Nothing to browse and the download failed: why.
     bool catalog_failed() const
     {
         return catalog_failed_;
     }
-    const std::string &catalog_error() const
-    {
-        return catalog_error_;
-    }
+    // worded in status_text.cpp; moves to the presenter in L3
+    std::string catalog_error() const;
+    // worded in status_text.cpp; moves to the presenter in L3
     std::vector<Notice> take_notices();
     // Something the app itself has to say (a newer version exists).
     void announce(Level level, std::string title, std::string body, float seconds);
@@ -790,10 +786,11 @@ class Model final : private jobs::Policy
     void mark_lists();
     void recount_groups();
     void rebuild_visible();
-    void set_status(std::string label, Level level);
-    void set_source_text(std::string title, std::string detail);
+    void set_status(ModelStatus label, Level level);
+    void set_source_text(StatusLine<ModelStatus> title, StatusLine<ModelStatus> detail);
     void notify(Level level, std::string title, std::string body = {});
-    void notify(Level level, NoticeCode code, std::vector<std::string> args = {});
+    void notify(Level level, NoticeCode code, std::vector<std::string> args = {},
+                std::vector<StatusLine<ModelStatus>> lines = {});
     void announce(Level level, NoticeCode code, std::vector<std::string> args, float seconds);
     void warn_account_expiry();
     void apply_source_http(PlayRequest &request) const;
@@ -1192,15 +1189,16 @@ class Model final : private jobs::Policy
     bool play_requested_ = false;
     PlayRequest play_request_;
     bool has_failure_ = false;
-    PlaybackFailure failure_;
+    PlaybackFailure failure_;               // its name and reason may be empty
+    mutable PlaybackFailure failure_shown_; // worded, by failure()
 
     // ---- words ----
     Level level_ = Level::ready;
-    std::string status_ = "Starting";
-    std::string source_title_;
-    std::string source_detail_;
+    ModelStatus status_ = ModelStatus::starting;
+    StatusLine<ModelStatus> source_title_;
+    StatusLine<ModelStatus> source_detail_;
     bool catalog_failed_ = false;
-    std::string catalog_error_;
+    StatusLine<ModelStatus> catalog_error_;
     std::vector<Notice> notices_;
 };
 

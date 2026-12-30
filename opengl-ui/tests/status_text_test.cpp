@@ -34,7 +34,11 @@ const std::set<std::string_view> untranslated = {
     "On-demand titles from the playlist",
     "Saved sources searched offline",
     "Searching saved sources…",
+    "Playback position could not be saved",
+    "Programme schedules could not be opened",
     "Set up an Xtream account in Sources.",
+    "Starting",
+    "The USB playlist is no longer available",
     "The on-demand connection could not start.",
     "The playlist has no titles in this list.",
     "The provider metadata cache is full.",
@@ -68,16 +72,17 @@ TEST(StatusText, EveryCodeHasAKey)
     }
     for (unsigned code = 1; code < static_cast<unsigned>(ptv::ModelStatus::count); ++code)
     {
-        const char *key = ptv::status_key(static_cast<ptv::ModelStatus>(code));
-        EXPECT_TRUE(key && *key) << "ModelStatus " << code;
+        EXPECT_TRUE(ptv::status_worded(static_cast<ptv::ModelStatus>(code)))
+            << "ModelStatus " << code;
     }
     for (unsigned code = 1; code < static_cast<unsigned>(ptv::NoticeCode::count); ++code)
     {
-        const char *key = ptv::notice_key(static_cast<ptv::NoticeCode>(code), false);
-        EXPECT_TRUE(key && *key) << "NoticeCode " << code;
+        EXPECT_TRUE(ptv::notice_worded(static_cast<ptv::NoticeCode>(code)))
+            << "NoticeCode " << code;
     }
     EXPECT_EQ(ptv::status_key(ptv::VodStatus::none), nullptr);
     EXPECT_EQ(ptv::status_key(ptv::ModelStatus::none), nullptr);
-    EXPECT_EQ(ptv::notice_key(ptv::NoticeCode::text, false), nullptr);
+    EXPECT_FALSE(ptv::status_worded(ptv::ModelStatus::none));
+    EXPECT_FALSE(ptv::notice_worded(ptv::NoticeCode::text));
 }
 } // namespace

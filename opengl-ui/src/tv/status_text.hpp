@@ -12,6 +12,7 @@ struct Notice;
 
 std::string status_text(VodStatus code, const std::vector<std::string> &args = {});
 std::string status_text(ModelStatus code, const std::vector<std::string> &args = {});
+std::string status_text(const StatusLine<ModelStatus> &line);
 template <class Code> std::string status_text(const StatusLine<Code> &line)
 {
     auto text = status_text(line.code, line.args);
@@ -26,9 +27,10 @@ struct NoticeText
 };
 NoticeText notice_text(const Notice &notice);
 
-// The English keys, for tests: nullptr for a code with none.
+// For tests: a code's one English key (nullptr for none), whether it has a wording, every key.
 const char *status_key(VodStatus code);
 const char *status_key(ModelStatus code);
-const char *notice_key(NoticeCode code, bool body);
+bool status_worded(ModelStatus code);
+bool notice_worded(NoticeCode code);
 std::vector<const char *> status_keys();
 } // namespace ptv
