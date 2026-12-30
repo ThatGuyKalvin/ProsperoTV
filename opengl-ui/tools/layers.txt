@@ -59,6 +59,7 @@ preview             ui      # LivePreview draws into a texture
 preview_decode      ui      # the decoder port and its RGBA conversion into ImagePixels
 
 kit                 widgets # the kit bundle: short names, Frame, the screen's metrics
+widgets/tokens      widgets # Dusk extended: colours, sizes, pace
 widgets/*           widgets # components: never a presenter or Model
 
 status_text         presenter   # status and notice codes, worded
@@ -190,3 +191,5 @@ allow model_home.cpp -> tr( x1  # a Home row's "No programme information"
 allow model_library.cpp -> tr( x5  # keyboard prompts; the IME leaves Model in L3/L5
 allow model_parental.cpp -> tr( x4  # keyboard prompts; the IME leaves Model in L3/L5
 forbid iptv_ime_ store net domain  # the keyboard belongs to the interface
+forbid Color::rgb( ui widgets presenter  # colours are tokens (3e)
+allow widgets/tokens.cpp -> Color::rgb( x1  # the one place a colour is made

@@ -269,7 +269,7 @@ void PlayerSheet::draw_preview(ui::Canvas &canvas, const Rect &row, const SheetR
         const float height = frame.h * scale;
         const float width = height * 4.0f / 3.0f;
         const Rect picture{frame.cx() - width * 0.5f, frame.cy() - height * 0.5f, width, height};
-        list.rounded_rect(frame, 3.0f, Color::rgb(0x000000, 0.55f));
+        list.rounded_rect(frame, 3.0f, tone::black.with_alpha(0.55f));
         list.push_clip(frame);
         list.rounded_rect(picture, 2.0f, tint.with_alpha(0.6f));
         list.pop_clip();
@@ -281,7 +281,7 @@ void PlayerSheet::draw_preview(ui::Canvas &canvas, const Rect &row, const SheetR
     case SheetRow::Preview::swatch:
     {
         const float x = right - kPreviewWidth * 0.5f;
-        list.circle(x, cy, 13.0f, Color::rgb(item.rgb));
+        list.circle(x, cy, 13.0f, tone::swatch(item.rgb));
         list.ring(x, cy, 15.0f, 2.0f, tint);
         break;
     }

@@ -103,7 +103,7 @@ void apply_appearance(Frame &frame, const Settings &settings)
     {
         frame.backdrop.mode = gfx::BackdropMode::gradient;
         for (auto &color : frame.backdrop.colors)
-            color = Color::rgb(0);
+            color = tone::black;
         frame.glass = false;
     }
     else
@@ -127,38 +127,38 @@ ui::Theme dusk()
 
     t.backdrop = dusk_sky(tone::ember, tone::wine, 0.0f, 0.0f);
     t.page = tone::night;
-    t.surface = tone::panel.with_alpha(0.5f);
-    t.surface_high = Color::rgb(0xffffff, 0.1f);
+    t.surface = tone::panel.with_alpha(0.5f); // today's glass; s1 waits for the components
+    t.surface_high = tone::glass_high;
     t.text = tone::cream;
-    t.text_muted = tone::cream.with_alpha(0.62f);
+    t.text_muted = tone::muted;
     t.primary = tone::cream;
     t.on_primary = tone::ink;
-    t.secondary = Color::rgb(0xffffff, 0.1f);
+    t.secondary = tone::glass_high;
     t.on_secondary = tone::cream;
     t.accent = tone::accent;
-    t.outline = Color::rgb(0xffffff, 0.16f);
+    t.outline = tone::line;
     t.focus = tone::cream;
-    t.shadow = Color::rgb(0x000000, 0.45f);
-    t.light = Color::rgb(0xffffff, 0.22f);
+    t.shadow = tone::panel_shadow;
+    t.light = tone::light;
     t.danger = tone::bad;
     t.success = tone::good;
     t.warning = tone::wait;
 
     t.style = ui::SurfaceStyle::glass;
     t.corner = ui::Corner::round;
-    t.radius = 16.0f;
-    t.radius_card = 24.0f;
-    t.border = 1.5f;
+    t.radius = metric::radius;
+    t.radius_card = metric::radius_card;
+    t.border = metric::border;
     t.pill_chips = true;
-    t.shadow_offset = 12.0f;
-    t.shadow_blur = 34.0f;
-    t.focus_width = 3.0f;
-    t.focus_gap = 5.0f;
+    t.shadow_offset = metric::shadow_offset;
+    t.shadow_blur = metric::shadow_blur;
+    t.focus_width = metric::focus_width;
+    t.focus_gap = metric::focus_gap;
 
     t.heading = ui::FontRole::display;
     t.label = ui::FontRole::semibold;
-    t.omega = 18.0f;
-    t.damping = 1.0f;
+    t.omega = motion::spring_omega;
+    t.damping = motion::spring_damping;
     t.sounds = audio::SoundSet::glass;
     t.dark = true;
     return t;
@@ -168,12 +168,12 @@ gfx::BackdropSpec dusk_sky(Color lean, Color lean_dark, float amount, float time
 {
     gfx::BackdropSpec sky;
     sky.mode = gfx::BackdropMode::aurora;
-    sky.colors[0] = Color::rgb(0x240a08);
-    sky.colors[1] = Color::rgb(0x100504);
+    sky.colors[0] = tone::sky_top;
+    sky.colors[1] = tone::sky_bottom;
     // The clouds stay dark: they are a mood behind text, not a picture. One
     // is red, the other burnt orange.
-    sky.colors[2] = gfx::mix(Color::rgb(0xb8261b), gfx::mix(lean, tone::night, 0.5f), amount);
-    sky.colors[3] = gfx::mix(Color::rgb(0xc4521a), gfx::mix(lean_dark, lean, 0.2f), amount);
+    sky.colors[2] = gfx::mix(tone::cloud_red, gfx::mix(lean, tone::night, 0.5f), amount);
+    sky.colors[3] = gfx::mix(tone::cloud_orange, gfx::mix(lean_dark, lean, 0.2f), amount);
     sky.time = time;
     return sky;
 }
