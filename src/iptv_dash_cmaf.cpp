@@ -282,6 +282,17 @@ Time ChunkReader::wait(Time now) const
     return request_.open ? 0 : AvailabilityWait(track_.routes[route_], ref_, now);
 }
 
+std::string FollowingPart(const Track &track, const Segment &ref, std::size_t route, Time now)
+{
+    if (!ref.parts || route >= track.routes.size() || ref.end_us >= ref.parent_end_us)
+        return {};
+    const auto next = track.next(ref.end_us, ref.parent_end_us);
+    if (!next || next->number != ref.number || next->sub_number != ref.sub_number + 1 ||
+        !Available(track.routes[route], *next, now))
+        return {};
+    return track.segment(*next, route).url;
+}
+
 bool ChunkReader::open(Time now, bool dynamic)
 {
     if (request_.open)
@@ -290,8 +301,11 @@ bool ChunkReader::open(Time now, bool dynamic)
         return false;
     // Encoder waits do not measure the viewer's available bandwidth.
     paced_ = dynamic && (now == maximum || ref_.end_us > now);
+    const auto following =
+        paced_ || retries_ ? std::string{} : FollowingPart(track_, ref_, route_, now);
     const auto began = Now();
-    if (http::OpenStream(url_.c_str(), "*/*", &request_, &headers_) != http::Status::ok)
+    if (reader_.Open(url_.c_str(), following.empty() ? nullptr : following.c_str(), &request_,
+                     "*/*") != http::Status::ok)
         return false;
     if (request_.http_status != 200 || request_.size > static_cast<Time>(ChunkFramer::max_bytes))
     {

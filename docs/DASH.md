@@ -85,6 +85,12 @@ default video entry point. A supported `SegmentSequenceProperties`
 cadence can advertise more entry points. The player also checks the first
 decoded access unit when joining or recovering.
 
+On HTTP/2 and HTTP/3, each track can queue one more part while reading
+the current one. The next part must already be available on the same
+origin and belong to the same parent segment. Retries, redirects and
+responses still paced by the encoder skip this optimization. HTTP/1.x
+continues to request parts in order.
+
 ## Quality and audio controls
 
 The playback menu offers the same **Best available**, manual resolution

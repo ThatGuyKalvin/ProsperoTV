@@ -251,6 +251,27 @@ class DashSubsegments : public PlayerTest
     Bytes interrupted;
 };
 
+TEST_F(DashSubsegments, PrefetchOnlyTheNextPublishedPartWithinItsParent)
+{
+    Manifest mpd;
+    std::string error;
+    ASSERT_TRUE(Parse(manifest(), server.url("/sub.mpd"), mpd, error)) << error;
+    const auto &track = mpd.periods.front().tracks.front();
+    const auto first = track.next(0, 12 * second);
+    ASSERT_TRUE(first);
+    const auto next = track.next(first->end_us, 12 * second);
+    ASSERT_TRUE(next);
+    EXPECT_TRUE(FollowingPart(track, *first, 0, next->end_us - 1).empty());
+    EXPECT_EQ(FollowingPart(track, *first, 0, next->end_us), server.url(videoUrl(0, 1)));
+    EXPECT_TRUE(FollowingPart(track, *first, track.routes.size(), next->end_us).empty());
+    const auto last = track.next(6 * second - 1, 12 * second);
+    ASSERT_TRUE(last);
+    EXPECT_TRUE(FollowingPart(track, *last, 0, 12 * second).empty());
+    auto whole = *first;
+    whole.parts = 0;
+    EXPECT_TRUE(FollowingPart(track, whole, 0, 12 * second).empty());
+}
+
 TEST_F(DashSubsegments, IndependentUrlsPlayUnevenPartsOnOneClock)
 {
     files();

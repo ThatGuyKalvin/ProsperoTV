@@ -38,7 +38,10 @@ bool Available(const Route &route, const Segment &ref, Time now);
 Time AvailabilityWait(const Route &route, const Segment &ref, Time now);
 bool Available(const Track &track, const Segment &ref, Time now);
 
-// One active response per track. Numbered parts share the parent's decode
+// A successor is eligible only within the same parent on the current route.
+std::string FollowingPart(const Track &track, const Segment &ref, std::size_t route, Time now);
+
+// One response per track feeds the decoder. Numbered parts share the parent's decode
 // clock and reorder queue, but each URL has its own HTTP retry history.
 class ChunkReader
 {
@@ -83,6 +86,7 @@ class ChunkReader
     std::string url_;
     bool need_key_, paced_ = false, advanced_ = false;
     http::RequestHeaders headers_;
+    http::SegmentReader reader_{&headers_};
     http::StreamRequest request_{};
     ChunkFramer framer_;
     unsigned retries_ = 0;

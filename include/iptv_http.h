@@ -229,7 +229,8 @@ class SegmentReader
     }
     SegmentReader(const SegmentReader &) = delete;
     SegmentReader &operator=(const SegmentReader &) = delete;
-    Status Open(const char *url, const char *following, StreamRequest *stream);
+    Status Open(const char *url, const char *following, StreamRequest *stream,
+                const char *accept = "video/mp2t, */*");
 
   private:
     const RequestHeaders *headers_;

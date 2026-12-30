@@ -1515,9 +1515,9 @@ Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
     return OpenStreamRequest(url, accept, stream, headers, nullptr);
 }
 
-Status SegmentReader::Open(const char *url, const char *following, StreamRequest *stream)
+Status SegmentReader::Open(const char *url, const char *following, StreamRequest *stream,
+                           const char *accept)
 {
-    constexpr const char *accept = "video/mp2t, */*";
     const auto status = OpenStreamRequest(url, accept, stream, headers_, &next_);
 #if __has_include("tv_http.h")
     // A retry of the current segment may already have its successor queued.
@@ -1630,9 +1630,9 @@ Status OpenStream(const char *url, const char *, StreamRequest *stream, const Re
     return Status::platform_unavailable;
 }
 
-Status SegmentReader::Open(const char *url, const char *, StreamRequest *stream)
+Status SegmentReader::Open(const char *url, const char *, StreamRequest *stream, const char *accept)
 {
-    return OpenStream(url, "video/mp2t, */*", stream, headers_);
+    return OpenStream(url, accept, stream, headers_);
 }
 
 int ReadStream(StreamRequest *, void *, std::size_t)
