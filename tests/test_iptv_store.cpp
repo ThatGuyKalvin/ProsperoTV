@@ -5,7 +5,12 @@
 #include "iptv_store.h"
 
 #include <gtest/gtest.h>
+#include <fcntl.h>
+#include <grp.h>
 #include <sqlite3.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -14,6 +19,7 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace
 {
@@ -352,6 +358,174 @@ TEST_F(IptvStoreTest, EnforcesSaveAndLoadFileSizeLimits)
     ASSERT_EQ(iptv::LoadCatalog(path_.string(), &loaded), iptv::StoreStatus::ok);
     EXPECT_EQ(loaded.source_id, original.source_id);
     EXPECT_EQ(loaded.size(), original.size());
+}
+
+// What is no list file, as each reader reports it.
+TEST_F(IptvStoreTest, TellsMissingUnreadableEmptyAndHugeFilesApart)
+{
+    iptv::Catalog output;
+    iptv::StoreReport report;
+    const auto load = [&] { return iptv::LoadCatalog(path_.string(), &output, {}, &report); };
+    const auto results = [&]
+    {
+        std::vector<iptv::PlaybackResult> rows;
+        return iptv::ReadPlaybackResults(path_.string(), kSourceId, &rows);
+    };
+    const auto inspect = [&] { return iptv::InspectCatalog(path_.string(), &report); };
+
+    EXPECT_EQ(load(), iptv::StoreStatus::not_found);
+    EXPECT_EQ(inspect(), iptv::StoreStatus::not_found);
+    EXPECT_EQ(results(), iptv::StoreStatus::not_found);
+
+    ASSERT_TRUE(fs::create_directory(path_));
+    EXPECT_EQ(load(), iptv::StoreStatus::io_error);
+    EXPECT_EQ(report.bytes, 0u);
+    EXPECT_EQ(inspect(), iptv::StoreStatus::io_error);
+    EXPECT_EQ(results(), iptv::StoreStatus::io_error);
+    ASSERT_TRUE(fs::remove(path_));
+
+    WriteBytes(path_, "");
+    EXPECT_EQ(load(), iptv::StoreStatus::unsupported_version); // a database without tables
+    EXPECT_EQ(report.bytes, 0u);
+
+    fs::resize_file(path_, 3ull << 30); // sparse
+    iptv::StoreLimits limits;
+    limits.max_file_bytes = (3ull << 30) - 1;
+    EXPECT_EQ(iptv::LoadCatalog(path_.string(), &output, limits, &report),
+              iptv::StoreStatus::too_large);
+    EXPECT_EQ(report.bytes, 3ull << 30);
+    ASSERT_TRUE(fs::remove(path_));
+
+    // One that cannot be opened is there. Root reads everything: another user looks then.
+    ASSERT_EQ(iptv::SaveCatalog(path_.string(), MakeCatalog(1)), iptv::StoreStatus::ok);
+    fs::permissions(path_, fs::perms::none);
+    const bool root = geteuid() == 0;
+    if (root)
+    {
+        EXPECT_EQ(load(), iptv::StoreStatus::ok); // whatever its mode says
+        ASSERT_EQ(seteuid(65534), 0);
+    }
+    const auto loaded = load(), inspected = inspect(), read = results();
+    if (root)
+    {
+        ASSERT_EQ(seteuid(0), 0);
+    }
+    EXPECT_EQ(loaded, iptv::StoreStatus::io_error);
+    EXPECT_EQ(inspected, iptv::StoreStatus::io_error);
+    EXPECT_EQ(read, iptv::StoreStatus::io_error);
+}
+
+// It may be whole: an older backup neither takes its place nor is read for it, and a save does.
+TEST_F(IptvStoreTest, AFileThatCannotBeOpenedIsNotReplacedByItsBackup)
+{
+    ASSERT_EQ(iptv::SaveCatalog(path_.string(), MakeCatalog(2)), iptv::StoreStatus::ok);
+    ASSERT_EQ(iptv::SaveCatalog(BackupPath().string(), MakeCatalog(1)), iptv::StoreStatus::ok);
+    fs::permissions(path_, fs::perms::none);
+    fs::permissions(root_, fs::perms::all);
+    const bool root = geteuid() == 0;
+    if (root)
+    {
+        ASSERT_EQ(seteuid(65534), 0);
+    }
+    iptv::Catalog output;
+    iptv::StoreReport report;
+    const auto loaded = iptv::LoadCatalog(path_.string(), &output);
+    const auto inspected = iptv::InspectCatalog(path_.string(), &report);
+    if (root)
+    {
+        ASSERT_EQ(seteuid(0), 0);
+    }
+    EXPECT_EQ(loaded, iptv::StoreStatus::io_error);
+    EXPECT_EQ(inspected, iptv::StoreStatus::io_error);
+    EXPECT_TRUE(output.empty());
+    EXPECT_TRUE(fs::exists(BackupPath()));
+    fs::permissions(path_, fs::perms::owner_all);
+    ASSERT_EQ(iptv::LoadCatalog(path_.string(), &output), iptv::StoreStatus::ok);
+    EXPECT_EQ(output.size(), 2u);
+
+    fs::permissions(path_, fs::perms::none);
+    if (root)
+    {
+        ASSERT_EQ(seteuid(65534), 0);
+    }
+    const auto saved = iptv::SaveCatalog(path_.string(), MakeCatalog(3));
+    const auto after = iptv::LoadCatalog(path_.string(), &output);
+    if (root)
+    {
+        ASSERT_EQ(seteuid(0), 0);
+    }
+    EXPECT_EQ(saved, iptv::StoreStatus::ok);
+    EXPECT_EQ(after, iptv::StoreStatus::ok);
+    EXPECT_EQ(output.size(), 3u);
+}
+
+// Another's file is there for us whatever its mode; whether it opens, the open says.
+TEST_F(IptvStoreTest, AnothersFileIsReadWhenItsModeLetsUs)
+{
+    if (geteuid() != 0)
+        GTEST_SKIP() << "only root can look as another user";
+    constexpr gid_t kGroup = 4321, kOther = 4322;
+    ASSERT_EQ(iptv::SaveCatalog(path_.string(), MakeCatalog(1)), iptv::StoreStatus::ok);
+    ASSERT_EQ(chown(path_.c_str(), 0, kGroup), 0);
+    const gid_t old_group = getegid();
+    std::vector<gid_t> old_groups(static_cast<std::size_t>(getgroups(0, nullptr)));
+    ASSERT_GE(getgroups(static_cast<int>(old_groups.size()), old_groups.data()), 0);
+    for (const bool main : {true, false})
+        for (const mode_t mode : {0640, 0604, 0600, 0644, 0040, 0004})
+        {
+            ASSERT_EQ(chmod(path_.c_str(), mode), 0);
+            ASSERT_EQ(setgroups(main ? 0 : 1, &kGroup), 0);
+            ASSERT_EQ(setegid(main ? kGroup : kOther), 0);
+            ASSERT_EQ(seteuid(65534), 0);
+            std::FILE *file = std::fopen(path_.c_str(), "rb");
+            const bool opens = file != nullptr;
+            if (file)
+                std::fclose(file);
+            iptv::Catalog output;
+            const auto status = iptv::LoadCatalog(path_.string(), &output);
+            ASSERT_EQ(seteuid(0), 0);
+            ASSERT_EQ(setegid(old_group), 0);
+            ASSERT_EQ(setgroups(old_groups.size(), old_groups.data()), 0);
+            EXPECT_EQ(opens, (mode & S_IRGRP) != 0);
+            EXPECT_EQ(status, opens ? iptv::StoreStatus::ok : iptv::StoreStatus::io_error)
+                << std::oct << mode << (main ? " main" : " further");
+        }
+}
+
+// Another connection of this process keeps its lock while the file is looked at, whatever its mode.
+TEST_F(IptvStoreTest, LookingAtAFileKeepsTheLocksOnIt)
+{
+    ASSERT_EQ(iptv::SaveCatalog(path_.string(), MakeCatalog(1)), iptv::StoreStatus::ok);
+    sqlite3 *writer = nullptr;
+    ASSERT_EQ(sqlite3_open(path_.string().c_str(), &writer), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(writer, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+    const auto locked = [&] // as another process sees it
+    {
+        const pid_t child = fork();
+        if (child == 0)
+        {
+            struct flock lock
+            {
+            };
+            lock.l_type = F_WRLCK;
+            lock.l_whence = SEEK_SET;
+            const int file = open(path_.c_str(), O_RDWR);
+            _exit(fcntl(file, F_GETLK, &lock) == 0 && lock.l_type != F_UNLCK ? 1 : 0);
+        }
+        int status = 0;
+        return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1;
+    };
+    ASSERT_TRUE(locked());
+    iptv::Catalog output;
+    EXPECT_EQ(iptv::LoadCatalog(path_.string(), &output), iptv::StoreStatus::ok);
+    EXPECT_TRUE(locked());
+    if (geteuid() == 0) // who opens it all the same
+    {
+        fs::permissions(path_, fs::perms::none);
+        EXPECT_EQ(iptv::LoadCatalog(path_.string(), &output), iptv::StoreStatus::ok);
+        EXPECT_TRUE(locked());
+    }
+    sqlite3_close(writer);
 }
 
 TEST_F(IptvStoreTest, EnforcesChannelLimitsOnSaveAndLoad)

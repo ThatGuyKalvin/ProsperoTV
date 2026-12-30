@@ -133,6 +133,8 @@ enum class JobClass : std::uint8_t
     history,
     programme_lookup,
     usb_scan,
+    source_open,
+    results_load,
     check_flush,
     remove_files,
     source_check,
@@ -314,10 +316,14 @@ class View
     unsigned running(JobClass job_class) const;  // not let go
     unsigned stopping(JobClass job_class) const; // let go, not ended
     unsigned stopping() const;
+    // Let go, not ended, and past its download: it reads or saves what it holds, and ends soon.
+    unsigned stopping_off_network(JobClass job_class) const;
     // Let go, not ended, of the classes with `flag`.
     unsigned stopping_with(bool ClassInfo::*flag) const;
     // Started jobs, let go or not, with a file that starts so.
     unsigned touching(std::string_view prefix) const;
+    // Queued or started, let go or not, of the class with a file that starts so.
+    unsigned holding(JobClass job_class, std::string_view prefix) const;
     bool freeing() const;
     // Freeing what was not disposed as small.
     bool freeing_big() const;

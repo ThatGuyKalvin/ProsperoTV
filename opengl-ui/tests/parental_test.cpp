@@ -10,6 +10,7 @@
 #include "host_platform.hpp"
 #include "iptv_store.h"
 #include "iptv_ime.h"
+#include "list_shown.hpp"
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 #include <map>
@@ -133,7 +134,7 @@ TEST_F(ParentalTest, PinAndKidsPolicyCoverListsFavoritesDirectPlayPreviewGuideRe
     host::set_network(true, playlist);
     host::add_playlist_source(dir);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     ASSERT_EQ(model.channel_count(), 4u);
     EXPECT_EQ(model.toggle_favorite(0), ptv::Model::Starred::added);
@@ -192,7 +193,7 @@ TEST_F(ParentalTest, PinAndKidsPolicyCoverListsFavoritesDirectPlayPreviewGuideRe
     EXPECT_TRUE(model.play(0));
     model.close();
     ptv::Model reopened(dir);
-    ASSERT_TRUE(reopened.open());
+    ASSERT_TRUE(opened(reopened));
     settle(reopened);
     EXPECT_FALSE(reopened.parental().unlocked());
     EXPECT_FALSE(reopened.play(0));
@@ -340,7 +341,7 @@ TEST_F(ParentalTest, ViewingQuotaBlocksLivePreviewQueuedResumeAndPhoneWithoutHid
     host::set_network(true, playlist);
     host::add_playlist_source(dir);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     ASSERT_EQ(model.visible_count(), 1u);
     ASSERT_TRUE(model.play(0));
@@ -496,7 +497,7 @@ TEST_F(ParentalTest, RepeatedDstHourDoesNotReopenBedtimeAndOrderlyStopRefunds)
 TEST_F(ParentalTest, LockedProfileCannotExportSharingCredentials)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.parental_action(ptv::Model::ParentalAction::set_pin);
     answer(model, "836295");
     answer(model, "836295");
@@ -514,7 +515,7 @@ TEST_F(ParentalTest, LockedProfileCannotExportSharingCredentials)
 TEST_F(ParentalTest, LockedProfileCannotChangeSourceUserAgent)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.parental_action(ptv::Model::ParentalAction::set_pin);
     answer(model, "836295");
     answer(model, "836295");
@@ -549,7 +550,7 @@ TEST_F(ParentalTest, AWrittenRuleStandsWhenItsReadBackFails)
     host::set_network(true, playlist);
     host::add_playlist_source(dir);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     ASSERT_EQ(model.channel_count(), 2u);
     model.parental_action(ptv::Model::ParentalAction::set_pin);

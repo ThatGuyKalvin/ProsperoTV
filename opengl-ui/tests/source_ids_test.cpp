@@ -8,6 +8,7 @@
 #include "legacy_library.hpp"
 #include "host_platform.hpp"
 #include "iptv_store.h"
+#include "list_shown.hpp"
 
 #include <gtest/gtest.h>
 #include <sqlite3.h>
@@ -629,10 +630,11 @@ TEST_F(SourceIdTest, ALegacyProfileKeepsTheSameIdsInTheInterface)
                   iptv::StoreStatus::ok);
     {
         ptv::Model model(directory);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         for (const auto &[id, cache] : caches)
         {
             model.use_saved_source(id);
+            ASSERT_TRUE(list_shown(model));
             for (int i = 0; i < 400 && model.refreshing(); ++i)
                 model.poll();
             ASSERT_EQ(model.selected_source_id(), id);
@@ -648,6 +650,7 @@ TEST_F(SourceIdTest, ALegacyProfileKeepsTheSameIdsInTheInterface)
         }
         EXPECT_EQ(model.category_rule("Locked"), 0); // the tuner has none
         model.use_saved_source(3);
+        ASSERT_TRUE(list_shown(model));
         EXPECT_EQ(model.category_rule("Locked"), 1);
         model.close();
     }
@@ -803,7 +806,7 @@ TEST_F(SourceIdTest, RowOneIsNeverRemovedSoItsOldXtreamNameNeverMattered)
         std::ofstream(directory + "/" + file) << "cache";
     {
         ptv::Model model(directory);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         EXPECT_FALSE(model.remove_source(1));
         model.close();
     }

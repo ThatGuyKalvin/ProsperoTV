@@ -24,10 +24,21 @@ class LibrarySheet
 
   private:
     void sync();
+    // Another source is shown now: its lists are not the ones this was opened on.
+    bool left() const
+    {
+        return editing_source_ != shared_.model.selected_source_id();
+    }
+    // The keyboard stays: what is being typed is still saved.
+    void close_left()
+    {
+        open_ = false;
+    }
     void handle_number_pad(const InputFrame &input, ui::Feedback &feedback);
     void draw_number_pad(ui::Canvas &canvas) const;
     void handle_channel_options(const InputFrame &input, ui::Feedback &feedback);
     static void renamed_channel(const char *text, void *context);
+    Model::ChannelKey renaming_; // the keyboard's, whatever is shown when it answers
     bool channel_options_ = false;
     bool hidden_list_ = false;
     std::int64_t editing_source_ = 0;

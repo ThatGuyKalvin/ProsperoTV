@@ -14,6 +14,7 @@
 #include "tv/platform.hpp"
 #include "tv/workers.hpp"
 #include "ui_thread_check.hpp"
+#include "list_shown.hpp"
 #include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -194,7 +195,7 @@ TEST_F(UiThread, AViolationInAMemberDestructorFailsTheTest)
 // a source chosen, a refresh taken in, back from playback, and the channel history (§6, pinned
 // until L4's single library writer). The guide, the counts, another source's recording, the USB
 // scan and the check results are jobs'.
-TEST_F(UiThread, OnlyTheSourceSwitchStallsAreLeft)
+TEST_F(UiThread, OnlyTheChannelHistoryStallIsLeft)
 {
     host::reset();
     char pattern[] = "/tmp/prosperotv-stalls-XXXXXX";
@@ -288,7 +289,7 @@ TEST_F(UiThread, OnlyTheSourceSwitchStallsAreLeft)
         };
         const auto idle = [&]
         { return !model.refreshing() && !model.guide_refreshing() && !model.reading(); };
-        ASSERT_TRUE(model.open()); // the list chosen: load_cache
+        ASSERT_TRUE(opened(model));
         ASSERT_TRUE(until(idle));
         model.toggle_source_check();
         ASSERT_TRUE(until([&] { return !model.checking_source() && idle(); }));
@@ -296,19 +297,19 @@ TEST_F(UiThread, OnlyTheSourceSwitchStallsAreLeft)
         ASSERT_TRUE(until([&] { return model.programme_jobs().front().state != 0 && idle(); }));
         model.close();
         ASSERT_TRUE(soon([&] { return model.settle(); }));
-        ASSERT_TRUE(model.open()); // back from playback: Model::open reads
+        ASSERT_TRUE(opened(model)); // back from playback
         ASSERT_TRUE(until(idle));
-        model.refresh(); // taken in: refresh adopt reads
+        model.refresh();
         ASSERT_TRUE(until(idle));
-        model.use_saved_source(6); // load_cache
+        model.use_saved_source(6);
+        ASSERT_TRUE(list_shown(model));
         ASSERT_TRUE(until(idle));
         model.close();
         ASSERT_TRUE(soon([&] { return model.settle(); }));
     }
     ptv::jobs::watch_known_stalls(nullptr);
     std::sort(sites.begin(), sites.end());
-    EXPECT_EQ(sites, (std::vector<std::string>{"Model::open reads", "load_cache",
-                                               "observe_channels", "refresh adopt reads"}));
+    EXPECT_EQ(sites, std::vector<std::string>{"observe_channels"});
     host::reset();
     std::filesystem::remove_all(dir);
 }

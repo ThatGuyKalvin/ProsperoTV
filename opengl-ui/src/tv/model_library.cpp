@@ -142,24 +142,19 @@ void Model::reload_sources()
     sync_routes();
 }
 
-// A row never refreshed in this build: its saved list's time, from the file. Read with the
-// source switch's reads (load_cache); a refresh records its own time.
-void Model::read_list_times()
+// The rows never refreshed in this build, whose time is their saved list's file's. Read with a
+// source's list; a refresh records its own time.
+ListFiles Model::list_files() const
 {
-    list_unix_.clear();
+    ListFiles files;
     for (const auto &source : sources_)
         if (source.kind >= 1 && source.kind <= 5 && !source.url.empty() &&
             !source_prefs(source.id).ok_unix)
-        {
-            struct stat file
-            {
-            };
-            const auto catalog =
+            files.emplace_back(
+                source.id,
                 SourcePaths::of(cache_dir_, source.id, static_cast<iptv::SourceKind>(source.kind))
-                    .catalog;
-            if (stat(catalog.c_str(), &file) == 0 && file.st_mtime > 0)
-                list_unix_[source.id] = static_cast<std::int64_t>(file.st_mtime);
-        }
+                    .catalog);
+    return files;
 }
 
 bool Model::all_sources_off() const
@@ -250,7 +245,7 @@ bool Model::set_source_enabled(std::int64_t id, bool enabled)
 {
     const auto *source = saved_source(id);
     if (source == nullptr || id <= 1 || source->kind == 0 ||
-        (!enabled && id == selected_source_id_) || !require_parent())
+        (!enabled && (id == selected_source_id_ || id == chosen_source_id())) || !require_parent())
         return false;
     if (!enabled && recording_from(id))
     {
@@ -284,7 +279,7 @@ bool Model::use_turning_on(std::int64_t id)
         diag::event("source %lld turned on to be used", static_cast<long long>(id));
     }
     use_saved_source(id);
-    return selected_source_id_ == id;
+    return chosen_source_id() == id;
 }
 
 void Model::sync_routes()
@@ -590,6 +585,12 @@ void Model::select_source_record(const SavedSource &source)
     stop_search_lists();
     vod_refetch_.clear();
     const bool changed = selected_source_id_ != source.id;
+    if (changed)
+    {
+        update_left_ = false;
+        for (auto *library : {&vod_, &search_movies_, &search_shows_})
+            library->take_back(false); // of the source left
+    }
     selected_source_id_ = source.id;
     active_source_ = static_cast<iptv::SourceKind>(source.kind);
     schedule_ = source.schedule;
@@ -634,6 +635,7 @@ bool Model::refresh_needed() const
 
 void Model::apply_source_http(PlayRequest &request) const
 {
+    request.library_source = selected_source_id_;
     if (const auto *source = saved_source(selected_source_id_))
     {
         request.extra_headers = source->extra_headers;
@@ -799,6 +801,7 @@ void Model::warn_account_expiry()
 
 void Model::use_saved_source(std::int64_t id)
 {
+    drop_search_result();
     if (refresh_running())
     {
         notify(Level::warning, NoticeCode::update_running_choose);
@@ -819,34 +822,40 @@ void Model::use_saved_source(std::int64_t id)
         if (!no_source)
             return;
     }
-    const bool changed = id != selected_source_id_;
-    select_source_record(*source);
-    if (changed)
-    {
-        provider_category_.clear();
-        load_cache();
-    }
     if (id <= 3)
-        (void)iptv::SaveActiveSource(path("iptv-active-source-v1.txt"), active_source_);
+        (void)iptv::SaveActiveSource(path("iptv-active-source-v1.txt"),
+                                     static_cast<iptv::SourceKind>(source->kind));
     if (no_source)
     {
+        const bool changed = id != selected_source_id_;
+        if (changed)
+            drop_open();
+        else
+            leave_open();
+        show_source(id);
+        if (changed)
+            show_list(nullptr);
         catalog_failed_ = false;
         catalog_error_ = {};
         set_status(ModelStatus::no_source, Level::ready);
         set_source_text(say(ModelStatus::no_channels_yet), say(ModelStatus::add_source));
         return;
     }
-    // After a refresh that did not work, the panel says so, as the row's state line does.
-    const auto failure = catalog_loaded_ ? last_failure() : std::nullopt;
-    set_source_text(say(ModelStatus::verbatim, {source->name}),
-                    say(failure           ? *failure
-                        : catalog_loaded_ ? ModelStatus::showing_saved_list
-                                          : ModelStatus::downloading_first));
-    if (refresh_needed())
-        refresh();
+    if (opening_ && opening_->source == id)
+    {
+        opening_->reason = Opening::For::choice; // on its way already
+        return;
+    }
+    // Without a list in memory its file is read too: an earlier try may have been given up.
+    if (id != selected_source_id_ || !catalog_loaded_ || newer_list_saved() || reread_dropped_)
+        begin_open(id, Opening::For::choice);
     else
-        set_status(ModelStatus::saved_copy, failure ? Level::warning : Level::ready);
-    warn_account_expiry();
+    {
+        leave_open(); // back to the one still on screen
+        show_source(id);
+    }
+    if (!opening_)
+        finish_open(Opening::For::choice, std::exchange(update_left_, false));
 }
 
 void Model::add_source(iptv::SourceKind kind)
@@ -997,21 +1006,40 @@ bool Model::commit_source(SavedSource source, bool activate)
         return false;
     }
     reload_sources();
-    // Editing the selected source must discard the old source's in-memory catalog.
+    // The stored record, never the caller's copy, carries the address and identity.
+    const auto *found = saved_source(source.id);
+    const SavedSource stored = found ? *found : source;
+    const bool chosen = source.id == chosen_source_id();
     if (source.id == selected_source_id_)
     {
-        // The stored record, never the caller's copy, carries the address and identity.
-        const auto *stored = saved_source(source.id);
-        select_source_record(stored ? SavedSource(*stored) : source);
-        load_cache();
+        const bool update = refresh_job_ && refresh_job_->queued();
+        select_source_record(stored);
+        // The list of another account or playlist is not this source's any more: it goes at once.
+        if (stored.fingerprint != catalog_.source_id)
+        {
+            show_list(nullptr);
+            if (opening_ && !chosen && !activate)
+            {
+                show_source(opening_->source); // nothing on screen to keep until it is in
+                show_list(nullptr);
+            }
+        }
+        if (chosen || activate) // its list again, with what follows from the new record
+        {
+            begin_open(source.id, Opening::For::choice);
+            if (opening_)
+                opening_->refresh |= update;
+        }
     }
+    else if (chosen && opening_)
+        submit_open();
     // Saved, but an Off source is not used until it is turned on.
-    if (source.id != selected_source_id_ && !source_prefs(source.id).enabled)
+    if (!chosen && source.id != selected_source_id_ && !source_prefs(source.id).enabled)
     {
         notify(Level::ready, NoticeCode::source_saved_off);
         ++revision_;
     }
-    else if (activate || source.id == selected_source_id_)
+    else if (activate || chosen)
         use_saved_source(source.id);
     else
         ++revision_;
@@ -1113,7 +1141,8 @@ bool Model::remove_source(std::int64_t id)
         return false;
     // A download let go before its save never touches the files, and a save past stopping is
     // ended, or it would bring them back. They are deleted once free, off the UI thread.
-    if (id == selected_source_id_)
+    const bool shown = id == selected_source_id_, chosen = id == chosen_source_id();
+    if (shown)
     {
         drop_queued_refresh();
         release_workers();
@@ -1159,8 +1188,9 @@ bool Model::remove_source(std::int64_t id)
                       [&](const auto &list) { return list.first.starts_with(files); });
     }
     health_.erase(id);
+    list_unix_.erase(id);
     reload_sources();
-    if (selected_source_id_ == id)
+    if (shown)
     {
         switch (active_source_)
         {
@@ -1180,7 +1210,16 @@ bool Model::remove_source(std::int64_t id)
         case iptv::SourceKind::BuiltIn:
             break;
         }
+    }
+    if (chosen)
         use_saved_source(1);
+    else if (shown)
+    {
+        show_source(opening_->source); // nothing on screen to keep until it is in
+        show_list(nullptr);
+        catalog_failed_ = false;
+        catalog_error_ = {};
+        set_status(ModelStatus::loading, Level::busy);
     }
     else
         ++revision_;
@@ -1316,6 +1355,7 @@ bool Model::ask_vod_query()
 {
     if (!keyboard_ready_)
         return false;
+    vod_query_source_ = shown_source();
     iptv_ime_request_prompt(view.vod_query.c_str(), tr("Search on demand"),
                             tr("Movie, show or episode title"), IPTV_IME_BUFFER_CHARACTERS,
                             &Model::on_vod_query, this);
@@ -1326,6 +1366,8 @@ void Model::on_vod_query(const char *text, void *self)
     if (!self || !text)
         return;
     auto &model = *static_cast<Model *>(self);
+    if (model.vod_query_source_ != model.shown_source())
+        return; // a title of the source it was asked on
     model.view.vod_query = text;
     model.view.vod_focus = 0;
     ++model.revision_;
@@ -1362,7 +1404,7 @@ void Model::resume_last(bool enabled)
         resume_attempted_ = true;
         return;
     }
-    if (!has_catalog())
+    if (!has_catalog() || results_due()) // it may be the one that just failed
         return;
     resume_attempted_ = true;
     const auto last = library_.last_channel();
@@ -1472,6 +1514,24 @@ bool Model::rename_channel(std::string_view id, std::string_view name)
     index_.build(catalog_, channel_names_);
     rebuild_visible();
     return true;
+}
+
+bool Model::key_shown(const ChannelKey &channel) const
+{
+    return catalog_loaded_ && channel.row == selected_source_id_ &&
+           channel.source_id == source_id(active_source_);
+}
+bool Model::key_saved(const ChannelKey &channel) const
+{
+    const auto *source = saved_source(channel.row);
+    return source != nullptr && !source->url.empty() && source->fingerprint == channel.source_id;
+}
+bool Model::rename_channel(const ChannelKey &channel, std::string_view name)
+{
+    if (key_shown(channel) && catalog_.Find(channel.id) != iptv::Catalog::npos)
+        return rename_channel(channel.id, name);
+    return (key_shown(channel) || key_saved(channel)) &&
+           library_.rename_channel(channel.source_id, channel.id, name);
 }
 
 bool Model::hide_channel(std::string_view id, bool hidden)

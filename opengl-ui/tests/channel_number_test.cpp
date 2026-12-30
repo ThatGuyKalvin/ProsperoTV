@@ -4,6 +4,7 @@
 #include "tv/model.hpp"
 #include "tv/library_sheet.hpp"
 #include "host_platform.hpp"
+#include "list_shown.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <cstdlib>
@@ -37,7 +38,7 @@ TEST(ChannelNumbers, NumberPadPlaysUniqueVisibleChannelAndRejectsAmbiguousOrHidd
     host::set_network(true, dir + "/list.m3u");
     host::add_playlist_source(dir);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     for (int i = 0; i < 1000 && (!model.has_catalog() || model.refreshing()); ++i)
     {
         model.poll();
@@ -94,7 +95,7 @@ TEST(ChannelNumbers, NumberPadPlaysUniqueVisibleChannelAndRejectsAmbiguousOrHidd
     EXPECT_FALSE(model.take_play_request(&request));
     model.close();
     host::set_network(false, "");
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_GE(model.position_for_number("11"), 0); // persisted provider number
     model.close();
 }
@@ -123,7 +124,7 @@ TEST(ChannelOrganization, NamesHiddenChannelsAndIndependentOrdersSurviveRestart)
     host::set_network(true, dir + "/list.m3u");
     host::add_playlist_source(dir);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     for (int i = 0; i < 1000 && (!model.has_catalog() || model.refreshing()); ++i)
     {
         model.poll();
@@ -174,7 +175,7 @@ TEST(ChannelOrganization, NamesHiddenChannelsAndIndependentOrdersSurviveRestart)
     EXPECT_EQ(model.position_of(a), -1);
     model.close();
     host::set_network(false, "");
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     EXPECT_EQ(model.find(a)->name, "Zebra");
     EXPECT_EQ(model.position_of(a), -1);
     EXPECT_EQ(model.position_of(c), 0);

@@ -7,6 +7,7 @@
 #include "host_platform.hpp"
 #include "iptv_store.h"
 #include "iptv_xtream.h"
+#include "list_shown.hpp"
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 #include <filesystem>
@@ -198,7 +199,7 @@ TEST_F(RecordingTest, ReminderFiresOnceAfterReopeningProfile)
     host::add_playlist_source(dir);
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         for (unsigned i = 0; i < 400 && model.refreshing(); ++i)
         {
             model.poll();
@@ -211,7 +212,7 @@ TEST_F(RecordingTest, ReminderFiresOnceAfterReopeningProfile)
     }
     host::set_unix_time(1050);
     ptv::Model reopened(dir);
-    ASSERT_TRUE(reopened.open());
+    ASSERT_TRUE(opened(reopened));
     reopened.poll_programme_jobs();
     EXPECT_EQ(reopened.programme_notice(), "Programme starting: Next show");
     const auto jobs = reopened.programme_jobs();
@@ -240,7 +241,7 @@ TEST_F(RecordingTest, LockedProfileDoesNotShowOrRunSavedProgrammeJobs)
         ASSERT_TRUE(parental.set_pin("1234"));
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.poll_programme_jobs();
     EXPECT_TRUE(model.programme_jobs().empty());
     EXPECT_TRUE(model.programme_notice().empty());
@@ -277,8 +278,14 @@ TEST_F(RecordingTest, ChangedInactiveSourceCannotRecordItsOldCachedAccount)
     }
     host::set_network(false, "");
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
-    model.poll_programme_jobs();
+    ASSERT_TRUE(opened(model));
+    // The drives are scanned and the saved list is read on jobs.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    do
+    {
+        model.poll_programme_jobs();
+        std::this_thread::yield();
+    } while (model.programme_jobs()[0].state == 0 && std::chrono::steady_clock::now() < until);
     const auto jobs = model.programme_jobs();
     ASSERT_EQ(jobs.size(), 2u);
     EXPECT_EQ(jobs[0].state, 3);
@@ -320,7 +327,7 @@ TEST_F(RecordingTest, AnOffSourceRecordsNothingAndItsReminderSaysToTurnItOn)
         ASSERT_TRUE(jobs.save(job));
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     (void)model.take_notices();
     model.poll_programme_jobs();
     const auto jobs = model.programme_jobs();
@@ -383,7 +390,7 @@ TEST_F(RecordingTest, AnAccountsNewAddressStillRecordsButANewPasswordDoesNot)
     const auto result = [&]
     {
         ptv::Model model(dir);
-        EXPECT_TRUE(model.open());
+        EXPECT_TRUE(opened(model));
         // The other source's list is read, and the drives scanned, on jobs.
         for (int i = 0; i < 2000 && (model.programme_jobs().empty() ||
                                      model.programme_jobs().back().state == 0);

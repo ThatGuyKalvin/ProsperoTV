@@ -211,6 +211,40 @@ class Scope
     sqlite3_vfs vfs_{};
 };
 
+// Refuses to open files, on whatever thread: it counts nothing, as Scope does for one thread.
+// In place as SQLite's default for as long as it lives; `on_open` changes while nothing is opened.
+class Refusing
+{
+  public:
+    // The error this file's opening ends with; SQLITE_OK: it is opened.
+    static inline std::function<int(const std::string &)> on_open;
+    Refusing()
+    {
+        under_ = sqlite3_vfs_find(nullptr);
+        vfs_ = *under_;
+        vfs_.zName = "refusing";
+        vfs_.xOpen = [](sqlite3_vfs *, const char *name, sqlite3_file *file, int flags, int *out)
+        {
+            file->pMethods = nullptr;
+            const int refused = name && on_open ? on_open(name) : SQLITE_OK;
+            return refused != SQLITE_OK ? refused : under_->xOpen(under_, name, file, flags, out);
+        };
+        sqlite3_vfs_register(&vfs_, 1);
+    }
+    ~Refusing()
+    {
+        sqlite3_vfs_unregister(&vfs_);
+        sqlite3_vfs_register(under_, 1);
+        on_open = nullptr;
+    }
+    Refusing(const Refusing &) = delete;
+    Refusing &operator=(const Refusing &) = delete;
+
+  private:
+    static inline sqlite3_vfs *under_ = nullptr;
+    sqlite3_vfs vfs_{};
+};
+
 // SQLite's allocations, counted, and refused from one on. No connection may be open around it.
 class Memory
 {

@@ -5,6 +5,7 @@
 #include "tv/model.hpp"
 #include "tv/sources_screen.hpp"
 #include "host_platform.hpp"
+#include "list_shown.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <filesystem>
@@ -88,7 +89,7 @@ TEST_F(UsbPlaylistTest, ControllerImportsMixedPlaylistAndRefreshRetainsCacheWith
     {
         ptv::Model model(dir);
         model.set_usb_root(mount);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         ASSERT_TRUE(settle(model));
         const auto previous = model.saved_sources().size();
         hui::ui::Fonts fonts;
@@ -124,7 +125,7 @@ TEST_F(UsbPlaylistTest, ControllerImportsMixedPlaylistAndRefreshRetainsCacheWith
     }
     ptv::Model reopened(dir);
     reopened.set_usb_root(mount);
-    ASSERT_TRUE(reopened.open());
+    ASSERT_TRUE(opened(reopened));
     ASSERT_TRUE(settle(reopened));
     EXPECT_EQ(reopened.selected_source_id(), selected);
     EXPECT_EQ(reopened.channel_count(), 2u);
@@ -136,7 +137,7 @@ TEST_F(UsbPlaylistTest, ImportingAPlaylistThatIsOffTurnsItOn)
 {
     ptv::Model model(dir);
     model.set_usb_root(mount);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.import_usb_playlist("/mnt/usb0/list.m3u"));
     ASSERT_TRUE(settle(model));
@@ -144,6 +145,7 @@ TEST_F(UsbPlaylistTest, ImportingAPlaylistThatIsOffTurnsItOn)
     ASSERT_GT(imported, 4);
     const auto count = model.saved_sources().size();
     model.use_saved_source(1);
+    ASSERT_TRUE(list_shown(model));
     ASSERT_EQ(model.selected_source_id(), 1);
     ASSERT_TRUE(model.set_source_enabled(imported, false));
     write("Again");
@@ -160,7 +162,7 @@ TEST_F(UsbPlaylistTest, CustomHeadersUseInitialStreamOriginForLocalPlaylist)
 {
     ptv::Model model(dir);
     model.set_usb_root(mount);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.import_usb_playlist("/mnt/usb0/list.m3u"));
     ASSERT_TRUE(settle(model));

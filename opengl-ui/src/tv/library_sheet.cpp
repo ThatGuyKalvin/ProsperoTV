@@ -183,6 +183,11 @@ void LibrarySheet::named(const char *text, void *context)
 
 void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
 {
+    if (left())
+    {
+        close_left();
+        return;
+    }
     if (channel_options_)
     {
         handle_channel_options(input, feedback);
@@ -312,11 +317,10 @@ void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
 void LibrarySheet::renamed_channel(const char *text, void *context)
 {
     auto &self = *static_cast<LibrarySheet *>(context);
-    if (!text || !self.open_)
+    if (!text)
         return;
     auto &model = self.shared_.model;
-    if (model.selected_source_id() != self.editing_source_ ||
-        !model.rename_channel(self.channel_, text))
+    if (!model.rename_channel(self.renaming_, text))
         model.announce(Level::error, tr("The change could not be saved"), "", 3);
     self.dirty_ = true;
 }
@@ -340,11 +344,6 @@ void LibrarySheet::handle_channel_options(const InputFrame &input, ui::Feedback 
         return;
     const auto at = static_cast<unsigned>(list_.focus());
     bool saved = false;
-    if (model.selected_source_id() != editing_source_)
-    {
-        dismiss();
-        return;
-    }
     if (hidden_list_)
     {
         if (at >= values_.size())
@@ -361,9 +360,12 @@ void LibrarySheet::handle_channel_options(const InputFrame &input, ui::Feedback 
     else if (at == 0)
     {
         const auto channel = model.find(channel_);
-        if (channel && model.keyboard_ready())
+        if (channel && model.keyboard_ready() && !iptv_ime_busy())
+        {
+            renaming_ = model.channel_key(channel_);
             iptv_ime_request_prompt(std::string(channel->name).c_str(), tr("Rename channel"),
                                     tr("Channel name"), 64, &LibrarySheet::renamed_channel, this);
+        }
         return;
     }
     else if (at == 1)
@@ -467,6 +469,8 @@ void LibrarySheet::draw_number_pad(ui::Canvas &canvas) const
 
 void LibrarySheet::update(float dt)
 {
+    if (open_ && left())
+        close_left();
     if (open_ && (dirty_ || seen_revision_ != shared_.model.revision()))
         sync();
     list_.style.reduced_motion = shared_.settings.reduced_motion;

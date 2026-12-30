@@ -86,8 +86,10 @@ void HomeScreen::draw(ui::Canvas &canvas) const
                                int(column) == column_ ? 2 : 0, tone::accent);
             if (int(column) == column_)
                 list.rounded_rect({x + 8, 252, 5, 52}, 2, tone::accent);
-            ui::paragraph(list, fonts.regular, tr(empty[column]), x + 24, 298, 24, 504, 38,
-                          theme.text_muted, 8);
+            // Not known to be empty before the list is in.
+            if (!shared_.model.list_coming())
+                ui::paragraph(list, fonts.regular, tr(empty[column]), x + 24, 298, 24, 504, 38,
+                              theme.text_muted, 8);
         }
         for (int row = top_[column]; row < int(rows_[column].size()) && row < top_[column] + 5;
              ++row)

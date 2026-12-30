@@ -6,6 +6,7 @@
 #include "tv/preview.hpp"
 #include "host_platform.hpp"
 #include "host_preview.hpp"
+#include "list_shown.hpp"
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <ctime>
@@ -228,7 +229,7 @@ TEST_F(CheckStoreTest, ModelChecksRespectPolicyAndCancelBeforeAnotherResourceOwn
     host::set_network(true, dir + "/list.m3u");
     host::add_playlist_source(dir);
     Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     for (unsigned i = 0; i < 1000 && model.refreshing(); ++i)
     {
         model.poll();
@@ -331,7 +332,7 @@ TEST_F(CheckStoreTest, InvisibleChecksDoNotSpendViewingQuotaButVisiblePreviewsDo
             host::reset();
         }
     } cleanup{model};
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     for (unsigned i = 0; i < 600 && model.refreshing(); ++i)
     {
         model.poll();

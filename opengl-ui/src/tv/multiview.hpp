@@ -20,6 +20,8 @@ class Multiview
     void configure(LivePreview::Upload upload, ImageCache::Release release);
     void open(std::string channel);
     void stop();
+    // Its channels are of the source it was opened on.
+    void stop_if_source_changed();
     void handle(const InputFrame &input, ui::Feedback &feedback);
     bool choose(std::string channel);
     void cancel_choice()
@@ -64,6 +66,7 @@ class Multiview
     Shared &shared_;
     std::array<LivePreview, 4> previews_;
     std::array<std::string, 4> channels_, names_;
+    Model::ShownSource source_{};
     unsigned count_ = 2, selected_ = 0;
     bool active_ = false, choosing_ = false, muted_ = false, pinned_ = false;
 };

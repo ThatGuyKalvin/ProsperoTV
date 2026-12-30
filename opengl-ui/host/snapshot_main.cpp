@@ -29,12 +29,14 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb/stb_image_write.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -209,7 +211,7 @@ const Step kWalk[] = {
         []()
         {
             const auto at = g_model->visible(0);
-            g_model->report_watch(g_model->channel(at).id);
+            g_model->report_watch(g_model->selected_source_id(), g_model->channel(at).id);
             (void)g_model->play(at);
             ptv::PlayRequest ignored;
             (void)g_model->take_play_request(&ignored);
@@ -544,7 +546,23 @@ int main(int argc, char **argv)
     }
     ptv::Model model(data_dir);
     g_model = &model;
+    // A source's list is read on a job: the pictures begin once it is on screen.
+    const auto list_shown = [&model]
+    {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (model.opening())
+        {
+            if (std::chrono::steady_clock::now() >= until)
+            {
+                std::fprintf(stderr, "the saved list is not shown after a minute\n");
+                std::_Exit(1); // its job may never end: nothing waits for it
+            }
+            model.poll();
+            std::this_thread::yield();
+        }
+    };
     model.open();
+    list_shown();
     auto appearance = ptv::load_settings(data_dir);
     if (const char *value = std::getenv("TV_LANGUAGE_OVERRIDE"))
         appearance.interface_language = std::atoi(value);
@@ -654,6 +672,7 @@ int main(int argc, char **argv)
         };
         const auto settle = [&]
         {
+            list_shown();
             for (unsigned i = 0; model.refreshing() && i < 2000; ++i)
             {
                 app.update({}, kDt, feedback);
@@ -750,6 +769,7 @@ int main(int argc, char **argv)
     {
         if (step.before != nullptr)
             step.before();
+        list_shown();
         if (step.row != nullptr)
         {
             int moves = 0;

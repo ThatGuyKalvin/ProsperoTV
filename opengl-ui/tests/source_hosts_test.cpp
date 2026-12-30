@@ -7,6 +7,7 @@
 #include "host_platform.hpp"
 #include "iptv_origin.h"
 #include "iptv_xtream.h"
+#include "list_shown.hpp"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <chrono>
@@ -284,7 +285,7 @@ TEST_F(SourceHostsTest, AnUnknownServerNameMovesTheRequestToTheNextAddressAndIsR
 {
     host::set_host_down(kA, true, -10006);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.has_catalog());
     // Every request of the refresh was answered by the second address.
@@ -325,7 +326,7 @@ TEST_F(SourceHostsTest, ARefusedSignInNeverMovesOnOrMarksTheAddress)
     answer(signin_url(kB), R"({"user_info":{"auth":1,"status":"Active"}})");
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         ASSERT_TRUE(settle(model));
         EXPECT_FALSE(model.has_catalog());
         EXPECT_EQ(on_server(kB), 0);
@@ -337,7 +338,7 @@ TEST_F(SourceHostsTest, ARefusedSignInNeverMovesOnOrMarksTheAddress)
     host::set_host_status(kA, 401);
     const auto from = host::requests().size();
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     EXPECT_FALSE(model.has_catalog());
     EXPECT_EQ(on_server(kB, from), 0);
@@ -352,7 +353,7 @@ TEST_F(SourceHostsTest, AnOfflineConsoleMarksNothing)
     host::set_host_down(kA, true, -10006);
     host::set_host_down(kB, true, -10007);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     EXPECT_FALSE(model.has_catalog());
     // One pass over the addresses, then the usual failure.
@@ -384,7 +385,7 @@ TEST_F(SourceHostsTest, ServerErrorsAndDeadPanelPagesMoveOn)
         const auto from = host::requests().size();
         {
             ptv::Model model(dir);
-            ASSERT_TRUE(model.open());
+            ASSERT_TRUE(opened(model));
             ASSERT_TRUE(settle(model));
             EXPECT_TRUE(model.has_catalog()) << status;
             EXPECT_EQ(asked(action_url(kB, "get_live_streams"), from), 1) << status;
@@ -418,7 +419,7 @@ TEST_F(SourceHostsTest, StaysOnTheWorkingAddressAndReturnsAfterAProbeWithBackOff
     host::set_unix_time(start);
     host::set_host_down(kA, true, -10007);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     ASSERT_EQ(model.active_source_host(3), kB);
     const auto wait = [&](std::uint64_t at)
@@ -462,7 +463,7 @@ TEST_F(SourceHostsTest, AProbeGivesWayToARefreshAndACancelMarksNothing)
     host::set_unix_time(start);
     host::set_host_down(kA, true, -10007);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     const auto failures = model.source_hosts(3)[0].failures;
     // Slow answers: the probe is still waiting when the refresh is asked for.
@@ -486,7 +487,7 @@ TEST_F(SourceHostsTest, OnDemandAndTheGuideMoveOnToo)
 {
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         ASSERT_TRUE(settle(model));
         ASSERT_TRUE(model.has_catalog());
         ASSERT_EQ(model.active_source_host(3), kA);
@@ -659,7 +660,7 @@ TEST_F(SourceHostsTest, AnOfflineProbeOrCheckMarksNothingAndKeepsItsWait)
     host::set_unix_time(start);
     host::set_host_down(kA, true, -10007);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     ASSERT_EQ(model.active_source_host(3), kB);
     ASSERT_EQ(model.source_hosts(3)[0].failures, 1u);
@@ -709,7 +710,7 @@ TEST_F(SourceHostsTest, TheProbeWaitsForRecordingsPreviewsAndOtherDownloads)
     host::set_unix_time(start);
     host::set_host_down(kA, true, -10007);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     host::set_network(true, "", 60000);
     host::set_unix_time(start + 200);
@@ -749,7 +750,7 @@ TEST_F(SourceHostsTest, TheNextProbeWaitsUntilTheOneLetGoIsReported)
     host::set_unix_time(start);
     host::set_host_down(kA, true, -10007);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     ASSERT_EQ(model.active_source_host(3), kB);
     host::set_host_down(kA, false); // its probe reaches the transfer
@@ -810,7 +811,7 @@ TEST_F(SourceHostsTest, PlaybackCreditsTheAddressThePlayerMovedTo)
 {
     host::set_host_down(kA, true, -10006);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     ASSERT_EQ(model.active_source_host(3), kB);
     ASSERT_TRUE(model.play(0));
@@ -841,7 +842,7 @@ TEST_F(SourceHostsTest, AddressEditsKeepOneTurnedOnAndNeverReloadTheChannels)
         ASSERT_TRUE(library.save_hosts(3, hosts));
     }
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.has_catalog());
     // Reading the channel list again would miss its cache.

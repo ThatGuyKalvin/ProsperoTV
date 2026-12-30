@@ -906,3 +906,5 @@
 {"Stop it first.", {"Detenla primero.", "Arrêtez-le d’abord.", "Beende sie zuerst.", "Interrompila prima.", "Pare-a primeiro.", "Stop die eerst."}},
 {"Source saved", {"Fuente guardada", "Source enregistrée", "Quelle gespeichert", "Sorgente salvata", "Fonte salva", "Bron opgeslagen"}},
 {"It is turned off. Turn it on to use it.", {"Está desactivada. Actívala para usarla.", "Elle est désactivée. Activez-la pour l’utiliser.", "Sie ist ausgeschaltet. Schalte sie ein, um sie zu nutzen.", "È disattivata. Attivala per usarla.", "Ela está desativada. Ative-a para usá-la.", "Hij is uitgeschakeld. Schakel hem in om hem te gebruiken."}},
+{"Not enough memory", {"Memoria insuficiente", "Mémoire insuffisante", "Nicht genügend Speicher", "Memoria insufficiente", "Memória insuficiente", "Onvoldoende geheugen"}},
+{"The drive could not be read", {"No se pudo leer la unidad", "Impossible de lire le disque", "Das Laufwerk konnte nicht gelesen werden", "Impossibile leggere l’unità", "Não foi possível ler a unidade", "De schijf kon niet worden gelezen"}},

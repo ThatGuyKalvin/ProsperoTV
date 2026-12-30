@@ -79,6 +79,7 @@ class VodScreen
     bool letters_focused_ = false;
     bool details_open_ = false, filters_open_ = false;
     int filter_focus_ = 0;
+    Model::ShownSource source_{};
     float detail_scroll_ = 0;
     std::string detail_item_id_;
     // A held L2 or R2 keeps turning pages, faster the longer it is held.

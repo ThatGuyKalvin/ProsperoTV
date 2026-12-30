@@ -22,6 +22,7 @@ void Multiview::open(std::string channel)
 {
     stop();
     active_ = true;
+    source_ = shared_.model.shown_source();
     count_ = 2;
     selected_ = 0;
     muted_ = false;
@@ -38,6 +39,11 @@ void Multiview::stop()
         preview.clear();
     channels_ = {};
     names_ = {};
+}
+void Multiview::stop_if_source_changed()
+{
+    if (active_ && source_ != shared_.model.shown_source())
+        stop();
 }
 bool Multiview::choose(std::string channel)
 {

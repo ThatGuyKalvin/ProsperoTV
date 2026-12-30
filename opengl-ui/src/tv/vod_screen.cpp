@@ -102,6 +102,11 @@ void VodScreen::sync()
     auto &model = shared_.model;
     auto &view = model.view;
     const auto &vod = model.vod();
+    if (const auto source = model.shown_source(); source != source_)
+    {
+        source_ = source;
+        details_open_ = filters_open_ = letters_focused_ = false; // of the source that has gone
+    }
     model.set_vod_overview(view.vod_kind < 0);
     rows_.clear();
     if (view.vod_kind < 0)
@@ -265,7 +270,7 @@ void VodScreen::refresh()
 {
     if (shared_.model.active_source() == iptv::SourceKind::Custom)
     {
-        shared_.model.refresh();
+        shared_.model.retry_list();
         return;
     }
     const auto &view = shared_.model.view;
@@ -641,8 +646,9 @@ void VodScreen::draw(ui::Canvas &canvas) const
             ui::text(draw, font, readable(font, row.text), box.x + 40, box.y + 116, 48, white);
             const auto count = row.count ? group_digits(*row.count) + " " +
                                                (*row.count == 1 ? tr("title") : tr("titles"))
-                               : model.search_loading() ? std::string(tr("Loading…"))
-                                                        : std::string("—");
+                               : model.list_coming() || model.search_loading()
+                                   ? std::string(tr("Loading…"))
+                                   : std::string("—");
             ui::text(draw, fonts.regular, count, box.x + 42, box.y + 166, 24, muted);
             ui::text(draw, fonts.semibold, tr("Browse library"), box.x + 42, box.y + 376, 25,
                      selected ? accent : muted);
@@ -718,8 +724,9 @@ void VodScreen::draw(ui::Canvas &canvas) const
     }
     if (rows_.empty())
         ui::text(draw, fonts.regular,
-                 model.vod().busy() || model.vod().requested() ? tr("Loading…")
-                                                               : tr("No matching titles"),
+                 model.list_coming() || model.vod().busy() || model.vod().requested()
+                     ? tr("Loading…")
+                     : tr("No matching titles"),
                  kMargin, 370, 30, muted);
     const auto status = model.vod().status();
     ui::text(draw, fonts.regular, fonts.regular.font->fit(status, 19, 1050), kMargin, 951, 19,

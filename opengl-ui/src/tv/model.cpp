@@ -380,32 +380,25 @@ bool Model::open()
         (void)iptv::LoadUserState(path("iptv-favorites-v1.bin"), path("iptv-history-v1.bin"),
                                   &user_);
         load_library();
-        load_cache();
-    }
-    else if (catalog_loaded_ && saved_after_close_ != paths().catalog)
-    {
-        // The catalog is still in memory: only what the last channel changed
-        // is read again.
-        {
-            // Back from playback, until L4 gives it a loading state.
-            const jobs::KnownStall known("Model::open reads");
-            {
-                const jobs::DiskScope disk(jobs::Disk::bulk, "LoadPlaybackResults");
-                (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"),
-                                                catalog_.source_id, &catalog_);
-            }
-            load_source_checks("Model::open reads");
-        }
-        mark_visibility();
-        mark_lists();
-        recount_groups();
-        rebuild_visible();
+        show_list(nullptr); // what is hidden or locked is known before anything is shown
+        begin_open(selected_source_id_, Opening::For::menu);
     }
     else
     {
-        load_cache(); // nothing in memory, or a newer list was saved as the menu closed
+        if (opening_)
+            submit_open(); // close() cut it
+        else if (!catalog_loaded_ || newer_list_saved())
+            begin_open(selected_source_id_, Opening::For::menu);
+        if (catalog_loaded_)
+        {
+            // The catalog is still in memory: only what the last channel changed
+            // is read again.
+            read_results();
+            mark_lists();
+            recount_groups();
+            rebuild_visible();
+        }
     }
-    saved_after_close_.clear();
 
     keyboard_ready_ = iptv_ime_init();
 
@@ -415,24 +408,10 @@ bool Model::open()
         set_source_text(say(ModelStatus::no_channels_yet), say(ModelStatus::add_source));
         return true;
     }
-    const bool fresh = !refresh_needed();
-    if (catalog_loaded_)
-    {
-        // A refresh that did not work before the restart still shows, as the row's line does.
-        const auto failure = fresh ? last_failure() : std::nullopt;
-        set_status(ModelStatus::saved_copy, failure ? Level::warning : Level::ready);
-        set_source_text(say(ModelStatus::showing_saved_copy),
-                        say(failure ? *failure
-                            : fresh ? ModelStatus::copy_fresh
-                                    : ModelStatus::copy_stale));
-    }
-    else
-    {
+    if (!opening_)
+        finish_open(Opening::For::menu, false);
+    else if (!catalog_loaded_)
         set_status(ModelStatus::loading, Level::busy);
-        set_source_text(say(ModelStatus::downloading_list), say(ModelStatus::first_download));
-    }
-    if (!fresh)
-        refresh();
     return true;
 }
 
@@ -470,7 +449,16 @@ void Model::close()
     }
     if (health(selected_source_id_) == SourceHealth::refreshing)
         health_[selected_source_id_] = catalog_loaded_ ? SourceHealth::cached : SourceHealth::saved;
-    refresh_again_ = false;
+    refresh_again_ = update_left_ = false;
+    // Playback needs the memory: the next open() asks for both again.
+    if (opening_)
+    {
+        opening_->refresh = false;
+        opening_->again_us = 0;
+        put_away(std::exchange(opening_->job, {}));
+    }
+    drop_results();
+    drop_search_result();
     account_step_ = AccountStep::none;
     account_prompt_pending_ = false;
     flush_host_health(true);
@@ -499,7 +487,11 @@ bool Model::settle_closing()
     {
         // Never taken in from memory: a save that completed is read from its file.
         if (refresh->saved)
+        {
             saved_after_close_ = refresh->cache_path;
+            if (opening_)
+                opening_->newer = false; // may have read the file before that save
+        }
         put_away(std::move(refresh));
     }
     take_saved_lists();
@@ -684,8 +676,8 @@ void Model::poll()
     if (!home_waiting_ && !vod_.busy() && !vod_.requested() && !search_busy() && !search_pending())
         poll_guide();
     const auto now = platform::unix_time();
-    if (catalog_loaded_ && !home_waiting_ && !refreshing() && !vod_.busy() && !searching_ &&
-        now >= next_schedule_check_)
+    if (catalog_loaded_ && !opening_ && !home_waiting_ && !refreshing() && !vod_.busy() &&
+        !searching_ && now >= next_schedule_check_)
     {
         // A failed scheduled refresh retries in an hour, not on every frame.
         next_schedule_check_ = now + 3600;
@@ -862,8 +854,9 @@ void Model::poll_refetch()
         else
             return;
     }
-    if (vod_refetch_.empty() || searching_ || vod_overview_ || home_waiting_ || !network_free() ||
-        !lists_idle() || checking_source() || vod_.requested() || home_series_.requested())
+    if (vod_refetch_.empty() || vod_.aside() || searching_ || vod_overview_ || home_waiting_ ||
+        !network_free() || !lists_idle() || checking_source() || vod_.requested() ||
+        home_series_.requested())
         return;
     const auto kind = vod_refetch_.front();
     vod_refetch_.erase(vod_refetch_.begin());
@@ -876,70 +869,20 @@ void Model::poll_refetch()
 
 // ---- the catalog ------------------------------------------------------------
 
-void Model::load_cache()
-{
-    const diag::Section timed("frame: saved channel list read");
-    stop_guide();
-    drop_unsaved_guide();
-    guide_ = {};
-    guide_status_ = ModelStatus::none; // until this source's saved guide is read
-    drop_guide_load();
-    guide_reread_us_ = guide_unrun_ = 0;
-    guide_read_after_save_ = false;
-    guide_status_due_ = true;
-    next_guide_check_ = 0;
-    const std::uint64_t wanted = source_id(active_source_);
-    {
-        // The source switch's reads, until L4 gives it a loading state.
-        const jobs::KnownStall known("load_cache");
-        read_list_times();
-        iptv::Catalog cached;
-        iptv::StoreReport report;
-        const iptv::StoreStatus status = [&]
-        {
-            const jobs::DiskScope disk(jobs::Disk::bulk, "LoadCatalog");
-            return iptv::LoadCatalog(paths().catalog, &cached, {}, &report);
-        }();
-        catalog_loaded_ = status == iptv::StoreStatus::ok && report.catalog_version >= 5 &&
-                          cached.source_id == wanted && !cached.empty() &&
-                          active_source_ != iptv::SourceKind::BuiltIn;
-        playlist_cache_needs_refresh_ = catalog_loaded_ &&
-                                        active_source_ == iptv::SourceKind::Custom &&
-                                        report.catalog_version < 6;
-        catalog_ = catalog_loaded_ ? std::move(cached) : iptv::Catalog{};
-        saved_unix_ = catalog_loaded_ ? report.saved_unix : 0;
-        if (catalog_loaded_)
-        {
-            const jobs::DiskScope disk(jobs::Disk::bulk, "LoadPlaybackResults");
-            (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"), wanted,
-                                            &catalog_);
-        }
-        load_source_checks("load_cache");
-    }
-    const bool own = active_source_ != iptv::SourceKind::BuiltIn;
-    health_[selected_source_id_] =
-        catalog_loaded_ ? (last_failure() ? SourceHealth::stale : SourceHealth::cached)
-        : own           ? SourceHealth::saved
-                        : SourceHealth::empty;
-    index_.build(catalog_);
-    if (catalog_loaded_)
-    {
-        load_guide();
-    }
-    adopt_catalog(true);
-}
-
 // Takes in what the disk jobs read, each once it has ended.
 void Model::poll_reads()
 {
+    take_open(); // first: the others are of the source it shows
+    take_results();
     take_guide_load();
     take_counts();
     take_usb_scan();
 }
 bool Model::reading() const
 {
-    return observe_due_ || guide_load_ || guide_read_frames_ > 0 || count_jobs_[0] ||
-           count_jobs_[1] || lookup_ || usb_scan_ || check_flush_ || !check_batches_.empty();
+    return opening_ || results_due() || observe_due_ || guide_load_ || guide_read_frames_ > 0 ||
+           count_jobs_[0] || count_jobs_[1] || lookup_ || usb_scan_ || check_flush_ ||
+           !check_batches_.empty();
 }
 
 // New live channels noted as seen, then the history read by catalog position; only when the
@@ -947,6 +890,13 @@ bool Model::reading() const
 // writer (4e2).
 void Model::observe_history()
 {
+    if (catalog_.empty()) // nothing to note, and no positions to read for
+    {
+        observe_due_ = false;
+        observed_set_ = observed_order_ = 0;
+        channel_history_.clear();
+        return;
+    }
     const auto mix = [](std::uint64_t value)
     {
         value += 0x9e3779b97f4a7c15ull;
@@ -1003,13 +953,13 @@ void Model::observe_history()
 }
 
 // The catalog and its index are new: everything counted from them follows.
-void Model::adopt_catalog(bool inspect)
+void Model::adopt_catalog(bool inspect, const ChannelNames &indexed)
 {
     channel_names_ = library_.channel_names(source_id(active_source_));
     hidden_channels_ = library_.hidden_channels(source_id(active_source_));
     channel_order_ = library_.channel_order(source_id(active_source_), false);
     favorite_order_ = library_.channel_order(source_id(active_source_), true);
-    if (!channel_names_.empty())
+    if (channel_names_ != indexed) // renamed while the list was on its way
         index_.build(catalog_, channel_names_);
     vod_.set_catalog_saved(saved_unix_);
     vod_.playlist_updated();
@@ -1556,8 +1506,13 @@ bool Model::take_play_request(PlayRequest *request)
     return true;
 }
 
-void Model::report_watch(std::string_view channel_id)
+void Model::report_watch(std::int64_t source, std::string_view channel_id)
 {
+    if (source != selected_source_id_ || !catalog_loaded_)
+    {
+        (void)library_.record_watch(source, channel_id); // no longer on screen
+        return;
+    }
     const auto index = catalog_.Find(channel_id);
     if (index == iptv::Catalog::npos || catalog_[index].media_kind != iptv::MediaKind::live)
         return;
@@ -1648,7 +1603,9 @@ void Model::use_source(iptv::SourceKind source)
     if (changed)
     {
         active_source_ = source;
-        load_cache();
+        leave_open();
+        show_list(nullptr);
+        begin_open(selected_source_id_, Opening::For::kind);
     }
     if (iptv::SaveActiveSource(path("iptv-active-source-v1.txt"), source) !=
         iptv::SourceStateStatus::ok)
@@ -1656,10 +1613,17 @@ void Model::use_source(iptv::SourceKind source)
     else if (changed)
         notify(Level::ready, NoticeCode::now_using, {},
                {say(ModelStatus::now_using_source, {}, {source_name(source)})});
-    set_source_text(say(ModelStatus::using_source, {}, {source_name(source)}),
+    if (opening_)
+        refresh();
+    else
+        finish_open(Opening::For::kind, true);
+}
+
+void Model::say_using_kind()
+{
+    set_source_text(say(ModelStatus::using_source, {}, {source_name(active_source_)}),
                     say(catalog_loaded_ ? ModelStatus::saved_while_downloading
                                         : ModelStatus::nothing_saved_downloading));
-    refresh();
 }
 
 void Model::edit_source(iptv::SourceKind source)
@@ -1875,6 +1839,12 @@ void Model::apply_account_password(const char *password)
 
 void Model::refresh()
 {
+    if (opening_)
+    {
+        opening_->refresh = true; // of the source chosen, once its list is shown
+        return;
+    }
+    list_unread_ = iptv::StoreStatus::ok;
     stop_probe();
     cancel_source_check(ModelStatus::check_stopped_refresh);
     cancel_home_play();
@@ -1912,6 +1882,19 @@ void Model::refresh()
     jobs_.submit(refresh_job_, {paths().catalog});
     jobs_.admit_now(refresh_job_); // as start_refresh did: at once when nothing is in the way
 }
+void Model::retry_list()
+{
+    if (opening_ && opening_->again)
+        return; // on its way
+    if (list_unread_ == iptv::StoreStatus::ok)
+    {
+        refresh();
+        return;
+    }
+    begin_open(selected_source_id_, Opening::For::choice);
+    if (opening_)
+        opening_->again = true;
+}
 void Model::say_downloading()
 {
     set_source_text(say(ModelStatus::downloading_source, {}, {source_name(active_source_)}),
@@ -1929,7 +1912,8 @@ void Model::drop_queued_refresh()
 }
 bool Model::refresh_waiting() const
 {
-    return (refresh_job_ && refresh_job_->queued()) || refresh_again_;
+    return (refresh_job_ && refresh_job_->queued()) || refresh_again_ ||
+           (opening_ && opening_->refresh);
 }
 // As the download is admitted: what it needs, copied.
 void Model::prepare_refresh(RefreshJob &job)
@@ -1952,6 +1936,8 @@ void Model::prepare_refresh(RefreshJob &job)
     job.usb_root = usb_root_;
     job.routes = &routes_;
     job.gate = &cache_gate_;
+    job.results = result_files(selected_source_id_, job.source_id, paths().checks);
+    job.names = library_.channel_names(job.source_id);
 }
 // Its save, if it began, ends early and leaves the old file.
 std::shared_ptr<Model::RefreshJob> Model::stop_refresh()
@@ -2307,7 +2293,8 @@ void Model::RefreshJob::run()
                                    : "failed",
                       catalog.size(), store_report.rows_ms, store_report.commit_ms,
                       store_report.check_ms, store_report.swap_ms);
-            index.build(catalog);
+            checks_read = results.add_to(catalog);
+            index.build(catalog, names);
         }
     }
     if (!usb && network == iptv::http::Status::ok)
@@ -2357,6 +2344,16 @@ void Model::consume_refresh()
         return;
     auto held = std::exchange(refresh_job_, {});
     auto &job = *held;
+    if (job.ran() &&
+        (job.saved_source_id != selected_source_id_ || job.source_id != source_id(active_source_)))
+    {
+        // The source was edited meanwhile: this is the list of its old address.
+        refresh_again_ = false;
+        health_.erase(job.saved_source_id);
+        ++revision_;
+        put_away(std::move(held));
+        return;
+    }
     if (!job.ran())
     {
         refresh_again_ = false; // asked while it failed to start: the text below asks again
@@ -2413,6 +2410,14 @@ void Model::consume_refresh()
         job.saved ? 1 : 0);
     if (success)
     {
+        if (opening_ && opening_->source == selected_source_id_)
+        {
+            // This list again, from a file that is older if the save failed.
+            refresh_again_ |= opening_->refresh;
+            drop_open();
+            next_job_check_ = 0; // a recording due may have waited for it
+        }
+        reread_dropped_ = false;
         catalog_ = std::move(job.catalog);
         saved_after_close_.clear(); // newer than a list saved as the menu closed
         index_ = std::move(job.index);
@@ -2421,17 +2426,11 @@ void Model::consume_refresh()
         catalog_failed_ = false;
         catalog_error_ = {};
         saved_unix_ = job.saved ? platform::unix_time() : 0;
-        {
-            // Taking in a refresh, until L4 gives it a loading state.
-            const jobs::KnownStall known("refresh adopt reads");
-            {
-                const jobs::DiskScope disk(jobs::Disk::bulk, "LoadPlaybackResults");
-                (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"),
-                                                catalog_.source_id, &catalog_);
-            }
-            load_source_checks("refresh adopt reads");
-        }
-        adopt_catalog(false);
+        drop_results(); // the list brought its own
+        checks_apply_due_ = checks_unwritten();
+        if (!job.checks_read && !checks_apply_due_)
+            read_results(); // written since
+        adopt_catalog(false, job.names);
         next_guide_check_ = 0;
         if (has_failure_)
             failure_.can_retry = catalog_.Find(failure_.channel_id) != iptv::Catalog::npos;
@@ -2489,8 +2488,6 @@ void Model::consume_refresh()
                           job.account_status == XtreamStatus::account_inactive)
                 ? SourceOutcome::sign_in
                 : SourceOutcome::failed;
-        // Taking in a refresh, until 4e2's library writer takes it.
-        const jobs::KnownStall known("refresh adopt reads");
         if (library_.save_source_outcome(job.saved_source_id, outcome,
                                          static_cast<std::int64_t>(platform::unix_time())))
             (void)library_.read_source_prefs(&prefs_);

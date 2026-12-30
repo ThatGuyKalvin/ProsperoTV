@@ -20,6 +20,7 @@
 #include "tv/guide.hpp"
 #include "tv/recording.hpp"
 #include "tv/source_check.hpp"
+#include "tv/source_open.hpp"
 #include "tv/portal.hpp"
 #include "tv/play_request.hpp"
 #include "tv/vod.hpp"
@@ -201,9 +202,10 @@ class Model final : private jobs::Policy
     }
     // A removed source's files are still being deleted.
     bool removing_files() const;
-    // The guide or a list's count is being read off the UI thread, another source's channel
-    // looked up, the USB drives scanned, check results written, or the channel history is due.
-    // Also the frame after a saved guide is taken in, before a download may begin (poll_guide).
+    // A list, its results, the guide or a count is being read off the UI thread, another source's
+    // channel looked up, the USB drives scanned, check results written, or the channel history is
+    // due. Also the frame after a saved guide is taken in, before a download may begin
+    // (poll_guide).
     bool reading() const;
     // The drives and top-level playlists under `root` ("" is the namespace root), scanned on a
     // job, one at a time. The number of the scan that will answer; usb_scanned() once it is taken
@@ -305,9 +307,32 @@ class Model final : private jobs::Policy
     {
         return sources_;
     }
+    // The source on screen: every action on a channel, a title or the guide is this one's.
     std::int64_t selected_source_id() const
     {
         return selected_source_id_;
+    }
+    // The source in use as the user chose it: on screen once its list is read.
+    std::int64_t chosen_source_id() const
+    {
+        return opening_ ? opening_->source : selected_source_id_;
+    }
+    // The source shown and the account of it: what was begun on one is not for another.
+    using ShownSource = std::pair<std::int64_t, std::uint64_t>;
+    ShownSource shown_source() const
+    {
+        return {selected_source_id_, source_id(active_source_)};
+    }
+    // A saved list is being read, to be shown.
+    bool opening() const
+    {
+        return opening_.has_value();
+    }
+    // It will take the place of what is shown, so nothing is called empty yet. Not so while the
+    // list on screen is read again.
+    bool list_coming() const
+    {
+        return opening_ && (opening_->source != selected_source_id_ || !catalog_loaded_);
     }
     const SavedSource *saved_source(std::int64_t id) const;
     // ---- server addresses (Xtream) ----
@@ -471,7 +496,18 @@ class Model final : private jobs::Policy
         return search_movies_.revision() + search_shows_.revision() + discovery_revision_;
     }
     bool activate_search_vod(const SearchResult &result);
+    // One of another source is acted on once that source is on screen.
     bool activate_search_result(const SearchResult &result);
+    // Anything else the user does meanwhile drops it.
+    void drop_search_result()
+    {
+        after_open_.reset();
+    }
+    // A show or programme that was activated, for its screen to open.
+    std::optional<SearchResult> take_search_navigation()
+    {
+        return std::exchange(search_navigation_, std::nullopt);
+    }
     bool channel_visible(unsigned index) const;
     bool search_loading() const
     {
@@ -552,6 +588,19 @@ class Model final : private jobs::Policy
         return value;
     }
     bool rename_channel(std::string_view id, std::string_view name);
+    // A channel and the source it is of, for text typed while another source may take the screen.
+    struct ChannelKey
+    {
+        std::int64_t row = 0;
+        std::uint64_t source_id = 0;
+        std::string id;
+    };
+    ChannelKey channel_key(std::string_view id) const
+    {
+        return {selected_source_id_, source_id(active_source_), std::string(id)};
+    }
+    // On screen or not; false once its source was removed or is another account's.
+    bool rename_channel(const ChannelKey &channel, std::string_view name);
     bool hide_channel(std::string_view id, bool hidden);
     std::vector<unsigned> hidden_channels() const;
     bool move_channel(std::string_view id, int direction);
@@ -745,6 +794,7 @@ class Model final : private jobs::Policy
     void edit_guide_mapping(unsigned channel);
     bool set_guide_url(std::int64_t source, std::string_view url);
     bool set_guide_mapping(std::string_view channel, std::string_view guide_id);
+    bool set_guide_mapping(const ChannelKey &channel, std::string_view guide_id);
     std::string guide_url_override(std::int64_t source) const
     {
         return library_.guide_url(source);
@@ -756,7 +806,7 @@ class Model final : private jobs::Policy
     // Source health checks decode without showing video and do not spend viewing time.
     std::optional<PlayRequest> probe_request(std::string_view channel_id) const;
     // Called when the menu reopens after a channel that would not play.
-    void report_watch(std::string_view channel_id);
+    void report_watch(std::int64_t source, std::string_view channel_id);
     void report_playback_failure(const char *channel_id, const char *channel_name, int result,
                                  unsigned attempts, const char *detail);
     // worded in status_text.cpp; moves to the presenter in L3
@@ -781,10 +831,10 @@ class Model final : private jobs::Policy
         return xtream_.server_url;
     }
     bool is_set_up(iptv::SourceKind source) const;
-    // Queued, running, or not taken in yet.
+    // Queued, running, or not taken in yet; or asked for the source being opened.
     bool refreshing() const
     {
-        return refresh_job_ != nullptr;
+        return refresh_job_ != nullptr || (opening_ && opening_->refresh);
     }
     // The download itself has begun; until then the source can still be changed.
     bool refresh_running() const
@@ -806,6 +856,9 @@ class Model final : private jobs::Policy
     void edit_source(iptv::SourceKind source);
     // Downloads the source in use again.
     void refresh();
+    // What Try again and Options ask for: a saved list that could not be read is read again, any
+    // other downloaded.
+    void retry_list();
     // When the catalog on screen was saved (seconds since 1970; 0: unknown).
     std::uint64_t saved_unix() const
     {
@@ -843,9 +896,8 @@ class Model final : private jobs::Policy
 
   private:
     void poll_source_check();
-    // `site`: the caller's KnownStall, kept for a deferred apply (pump_check_flushes).
-    void load_source_checks(const char *site);
     std::uint64_t source_check_identity() const;
+    std::uint64_t check_identity(std::int64_t row, std::uint64_t source_id) const;
     // Check results are kept here and written by check_flush jobs, one at a time, each taking
     // every batch queued.
     struct CheckFlushJob;
@@ -868,8 +920,7 @@ class Model final : private jobs::Policy
     std::string check_path_;
     std::uint64_t check_flushed_ = 0, check_session_ = 0;
     bool check_opening_ = false;    // the opening batch has not ended
-    bool checks_apply_due_ = false; // the saved results wait for a check_flush job to end
-    const char *checks_apply_site_ = "load_cache";
+    bool checks_apply_due_ = false; // the saved results are read once a check_flush job ends
     bool check_active_ = false, check_blocked_ = false;
     std::uint64_t check_source_ = 0, check_fingerprint_ = 0, check_next_ = 0;
     std::size_t check_cursor_ = 0, check_total_ = 0, check_passed_ = 0, check_failed_ = 0,
@@ -922,8 +973,9 @@ class Model final : private jobs::Policy
     SourcePaths paths() const; // the selected source's
     static void remove_cache_files(const SourcePaths &paths);
     std::uint64_t source_id(iptv::SourceKind source) const;
-    void load_cache();
-    void adopt_catalog(bool inspect);
+    bool newer_list_saved() const; // than the one shown, as the menu closed
+    // `indexed`: the names index_ was built with.
+    void adopt_catalog(bool inspect, const ChannelNames &indexed);
     void mark_lists();
     void recount_groups();
     void rebuild_visible();
@@ -1015,6 +1067,7 @@ class Model final : private jobs::Policy
     // poll_libraries' turns, now Model::admit's: whose download may go next.
     bool library_turn(const VodLibrary &library) const;
     void say_downloading();
+    void say_using_kind();
     void poll_libraries();
     void tell_libraries();
     void leave_search_lists();
@@ -1026,6 +1079,7 @@ class Model final : private jobs::Policy
 
     static void on_query(const char *text, void *self);
     static void on_vod_query(const char *text, void *self);
+    ShownSource vod_query_source_{}; // the one it was asked on
     void reload_guide_configuration();
     static void on_guide_url(const char *text, void *self);
     static void on_guide_mapping(const char *text, void *self);
@@ -1047,8 +1101,8 @@ class Model final : private jobs::Policy
     std::vector<SavedSource> sources_;
     std::vector<SourcePrefs> prefs_;
     // When each row's saved list was written, for rows with no refresh on record yet.
-    std::map<std::int64_t, std::int64_t> list_unix_;
-    void read_list_times();
+    ListTimes list_unix_;
+    ListFiles list_files() const;
     // The saved-list line for the source in use after a refresh that did not work; none: none.
     std::optional<ModelStatus> last_failure() const;
     std::int64_t selected_source_id_ = 1;
@@ -1233,6 +1287,8 @@ class Model final : private jobs::Policy
     ModelStatus guide_status_ = ModelStatus::none;
     // A guide let go after its save is read from its file; the status follows that read.
     bool guide_status_due_ = false;
+    bool guide_settings_due_ = false;
+    void guide_settings_changed(std::int64_t source);
     // A saved guide just taken in is shown, with its status, for a frame before a download begins.
     int guide_read_frames_ = 0;
     // Reads that ended unrun in a row, and when the next is asked for (monotonic us).
@@ -1269,6 +1325,7 @@ class Model final : private jobs::Policy
     // A due recording's channel in another source's saved list (programme_lookup).
     struct LookupJob;
     std::shared_ptr<LookupJob> lookup_;
+    std::map<std::int64_t, unsigned> lookup_unread_; // by programme: files not read just now
     // The USB drives and playlists (usb_scan).
     struct UsbScanJob;
     std::shared_ptr<UsbScanJob> usb_scan_;
@@ -1296,6 +1353,69 @@ class Model final : private jobs::Policy
     std::vector<ProgrammeJob> usb_schedules_;
     std::string usb_import_;
     void take_usb_scan();
+    // The source whose saved list is on its way to the screen (source_open). What is shown stays
+    // until the whole of it can change at once (take_open).
+    struct Opening
+    {
+        enum class For : std::uint8_t
+        {
+            menu,   // open()
+            choice, // use_saved_source()
+            kind,   // use_source() without a library
+        };
+        std::int64_t source = 0;
+        For reason = For::menu;
+        bool refresh = false; // asked for meanwhile: once it is shown
+        std::shared_ptr<OpenJob> job;
+        unsigned tries = 0;         // reads that did not start, were cut short or failed
+        std::uint64_t again_us = 0; // read again then; 0: not waiting for that
+        bool newer = false;         // reads the list in saved_after_close_
+        bool again = false;         // asked for by retry_list()
+    };
+    std::optional<Opening> opening_;
+    bool reread_dropped_ = false; // the shown source's list was being read when another was chosen
+    // How often such a read is asked for again.
+    static constexpr unsigned kRereads = 3;
+    void begin_open(std::int64_t source, Opening::For reason);
+    void submit_open(); // for opening_, with copies of what it needs now
+    void leave_open();
+    void drop_open();
+    // While another source opens, the one shown keeps its live list alone: its films, series and
+    // search lists are read again if it stays.
+    void set_lists_aside();
+    void take_lists_back();
+    void configure_search_lists(bool reload = false);
+    bool update_left_ = false; // an update of the source shown was queued as another was chosen
+    void take_open();
+    void show_source(std::int64_t source);
+    void show_list(OpenJob *opened);
+    void say_unread(iptv::StoreStatus why, bool again);
+    // Not ok: retry_list() reads the file again.
+    iptv::StoreStatus list_unread_ = iptv::StoreStatus::ok;
+    void finish_open(Opening::For reason, bool refresh_asked);
+    ResultFiles result_files(std::int64_t row, std::uint64_t source, const std::string &checks);
+    bool checks_unwritten() const;
+    // What playback or a check found out about the list shown (results_load).
+    std::shared_ptr<ResultsJob> results_job_;
+    unsigned results_tries_ = 0;         // as Opening::tries
+    std::uint64_t results_again_us_ = 0; // as Opening::again_us
+    bool results_due() const
+    {
+        return results_job_ || results_again_us_ != 0;
+    }
+    void read_results();
+    void submit_results();
+    void drop_results();
+    void take_results();
+    // A search result of the source being opened.
+    struct AfterOpen
+    {
+        SearchResult result;
+        iptv::Channel item;
+    };
+    std::optional<AfterOpen> after_open_;
+    std::optional<SearchResult> search_navigation_;
+    bool follow_search_result(const SearchResult &result, const iptv::Channel &item);
     bool save_programme(ProgrammeJob &job);
     bool import_found(const std::string &file);
     void poll_reads();
@@ -1330,7 +1450,9 @@ class Model final : private jobs::Policy
     // The address the keyboard is editing; empty adds one.
     std::int64_t host_edit_source_ = 0;
     std::string host_edit_url_;
-    std::string guide_edit_channel_;
+    ChannelKey guide_edit_channel_;
+    bool key_shown(const ChannelKey &channel) const;
+    bool key_saved(const ChannelKey &channel) const;
     std::string custom_url_;
     std::string usb_root_ = "/mnt";
     iptv::XtreamCredentials xtream_;
@@ -1357,6 +1479,9 @@ class Model final : private jobs::Policy
         PortalCredentials portal;
         iptv::XtreamCredentials account;
         std::string url, cache_path, usb_root;
+        ResultFiles results;
+        ChannelNames names; // the index is sorted by them
+        bool checks_read = true;
         std::uint64_t source_id = 0;
         HostRoutes *routes = nullptr;
         CacheGate *gate = nullptr;
@@ -1392,7 +1517,8 @@ class Model final : private jobs::Policy
     bool refresh_again_ = false; // asked for while one runs: begins once it is taken in
     SourceHealth refresh_before_ = SourceHealth::empty;
     bool refresh_wait_told_ = false;
-    // A download let go by close() whose save had completed: its file is read at the next open.
+    // A download let go by close() whose save had completed: its file is read at the next open,
+    // and owed until its list is shown.
     std::string saved_after_close_;
 
     // ---- server addresses ----

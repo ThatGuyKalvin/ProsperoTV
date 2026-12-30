@@ -5,6 +5,7 @@
 #include "tv/model.hpp"
 #include "host_platform.hpp"
 #include "iptv_store.h"
+#include "list_shown.hpp"
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <filesystem>
@@ -167,7 +168,7 @@ TEST_F(PortalTest, SavesTheTwoFieldFormAndReopensItsCachedChannels)
     std::string first;
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         ASSERT_TRUE(settle(model));
         model.edit_saved_source(4);
         model.poll();
@@ -178,6 +179,7 @@ TEST_F(PortalTest, SavesTheTwoFieldFormAndReopensItsCachedChannels)
         EXPECT_EQ(host::keyboard_title(), "Portal MAC code (2 of 2)");
         host::set_keyboard_text("00-1a-79-12-34-56");
         model.poll();
+        ASSERT_TRUE(list_shown(model));
         ASSERT_TRUE(settle(model));
         ASSERT_EQ(model.active_source(), iptv::SourceKind::Portal);
         ASSERT_EQ(model.channel_count(), 2u);
@@ -194,7 +196,7 @@ TEST_F(PortalTest, SavesTheTwoFieldFormAndReopensItsCachedChannels)
     }
     const auto requests = host::requests().size();
     ptv::Model again(dir);
-    ASSERT_TRUE(again.open());
+    ASSERT_TRUE(opened(again));
     ASSERT_EQ(again.channel_count(), 2u);
     EXPECT_EQ(again.active_source(), iptv::SourceKind::Portal);
     EXPECT_FALSE(again.refreshing());

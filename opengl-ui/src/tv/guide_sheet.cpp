@@ -19,6 +19,7 @@ void GuideSheet::open(std::string_view channel, ui::Feedback &feedback, std::int
 {
     open_ = true;
     actions_ = jobs_ = false;
+    source_ = shared_.model.shown_source();
     channel_ = channel;
     row_ = static_cast<unsigned>(std::max(0, shared_.model.position_of(channel)));
     top_ = row_;
@@ -43,6 +44,8 @@ void GuideSheet::keep_in_view()
 }
 void GuideSheet::update()
 {
+    if (open_ && left())
+        dismiss();
     if (!open_)
         return;
     if (revision_ != shared_.model.revision())
@@ -62,6 +65,11 @@ const Programme *GuideSheet::selected() const
 void GuideSheet::handle(const InputFrame &input, ui::Feedback &feedback)
 {
     auto &model = shared_.model;
+    if (left())
+    {
+        dismiss();
+        return;
+    }
     if (actions_ || jobs_)
     {
         const auto jobs = model.programme_jobs();
@@ -259,8 +267,10 @@ void GuideSheet::draw(ui::Canvas &canvas) const
     }
     else if (model.visible_count() == 0)
         ui::text(list, fonts.regular,
-                 tr("No channels match the current category, folder or search."), kMargin, 400, 26,
-                 theme.text_muted);
+                 model.list_coming()
+                     ? tr("Loading…")
+                     : tr("No channels match the current category, folder or search."),
+                 kMargin, 400, 26, theme.text_muted);
     // What the buttons do, in two rows along the bottom.
     const ui::Hint keys[] = {{ui::Button::cross, tr("Watch")},
                              {ui::Button::dpad, tr("Channel / programme")},

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/model.hpp"
 #include "host_platform.hpp"
+#include "list_shown.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <cstdlib>
@@ -54,7 +55,7 @@ TEST(M3uVod, ImportsMixedPlusPlaylistAndKeepsMoviesAndEpisodesOutOfLiveAfterRest
     for (int launch = 0; launch < 2; ++launch)
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         for (int i = 0; i < 500 && model.refreshing(); ++i)
         {
             model.poll();
@@ -82,7 +83,7 @@ TEST(M3uVod, ImportsMixedPlusPlaylistAndKeepsMoviesAndEpisodesOutOfLiveAfterRest
             EXPECT_EQ(request.user_agent, "EpisodeAgent");
             EXPECT_EQ(request.referrer, "https://episode.invalid/");
             EXPECT_TRUE(model.vod().catalog().empty());
-            ASSERT_TRUE(model.open());
+            ASSERT_TRUE(opened(model));
         }
         auto &vod = model.vod();
         ASSERT_TRUE(vod.available());

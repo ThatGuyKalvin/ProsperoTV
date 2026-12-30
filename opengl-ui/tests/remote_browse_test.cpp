@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/model.hpp"
 #include "host_platform.hpp"
+#include "list_shown.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <filesystem>
@@ -64,7 +65,7 @@ class RemoteBrowseTest : public ::testing::Test
 TEST_F(RemoteBrowseTest, PagesSearchGuideAndPlaybackNeverExposeStreamAddresses)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     std::string output;
     ASSERT_EQ(model.remote_browse(R"({"operation":"list"})", output), 200);
@@ -96,7 +97,7 @@ TEST_F(RemoteBrowseTest, PagesSearchGuideAndPlaybackNeverExposeStreamAddresses)
 TEST_F(RemoteBrowseTest, RechecksHiddenAndParentalRulesBeforeReturningGuideOrTuning)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     std::string output;
     ASSERT_EQ(model.remote_browse(R"({"operation":"list"})", output), 200);
@@ -138,7 +139,7 @@ TEST_F(RemoteBrowseTest, RechecksHiddenAndParentalRulesBeforeReturningGuideOrTun
 TEST_F(RemoteBrowseTest, PlaybackViewBorrowsClosedModelWithoutTuningUntilRevalidation)
 {
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     settle(model);
     ASSERT_TRUE(model.hide_category("Private", true));
     ASSERT_TRUE(model.rename_channel(model.channel(80).id, "Phone football"));
@@ -181,7 +182,7 @@ TEST_F(RemoteBrowseTest, LargeCatalogueRequestCost)
              << i << ".ts\n";
     list.close();
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     for (unsigned i = 0; i < 12000 && model.refreshing(); ++i)
     {
         model.poll();

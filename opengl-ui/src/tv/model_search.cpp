@@ -18,8 +18,7 @@ void Model::begin_search()
         return;
     searching_ = true;
     vod_.drop_parked(); // room for the lists a search needs
-    search_movies_.configure_like(vod_);
-    search_shows_.configure_like(vod_);
+    configure_search_lists();
     search_movies_.select(VodKind::movies);
     search_shows_.select(VodKind::series);
 }
@@ -60,6 +59,42 @@ void Model::stop_search_lists()
     search_shows_.stop();
     vod_refetching_ = -1;
 }
+void Model::configure_search_lists(bool reload)
+{
+    for (auto *library : {&search_movies_, &search_shows_})
+    {
+        library->configure_like(vod_, reload);
+        if (vod_.aside())
+            library->set_aside();
+    }
+}
+void Model::set_lists_aside()
+{
+    if (vod_refetching_ >= 0)
+        vod_refetch_.insert(vod_refetch_.begin(),
+                            static_cast<VodKind>(std::exchange(vod_refetching_, -1)));
+    for (auto *library : {&vod_, &search_movies_, &search_shows_})
+        library->set_aside();
+}
+void Model::take_lists_back()
+{
+    if (!vod_.aside())
+        return;
+    vod_.take_back();
+    // Only what somebody looks at.
+    for (auto *library : {&search_movies_, &search_shows_})
+        library->take_back(false);
+    if (searching_)
+    {
+        search_movies_.select(VodKind::movies);
+        search_shows_.select(VodKind::series);
+    }
+    else if (vod_overview_)
+    {
+        search_movies_.select_counts(VodKind::movies);
+        search_shows_.select_counts(VodKind::series);
+    }
+}
 void Model::set_vod_overview(bool active, bool force)
 {
     if (active == vod_overview_ && !force)
@@ -73,8 +108,7 @@ void Model::set_vod_overview(bool active, bool force)
     if (!searching_ || force)
     {
         // The browser may have refreshed a shared cache: read the summaries again.
-        search_movies_.configure_like(vod_, true);
-        search_shows_.configure_like(vod_, true);
+        configure_search_lists(true);
         if (searching_)
         {
             search_movies_.select(VodKind::movies, {}, force);
@@ -255,7 +289,7 @@ ModelStatus Model::search_empty() const
 {
     if (query_.empty())
         return ModelStatus::search_prompt;
-    if (refreshing())
+    if (refreshing() || list_coming())
         return ModelStatus::search_wait_channels;
     const auto pending = [](const VodLibrary &library)
     { return library.busy() || library.requested(); };
@@ -582,11 +616,16 @@ bool Model::activate_search_result(const SearchResult &result)
         {
             const auto at = catalog_.Find(result.id);
             const auto programmes = guide().programmes(result.id);
-            return at != iptv::Catalog::npos && channel_visible(at) &&
-                   std::any_of(programmes.begin(), programmes.end(), [&](const Programme &p)
-                               { return p.start == result.programme_start; });
+            if (at == iptv::Catalog::npos || !channel_visible(at) ||
+                std::none_of(programmes.begin(), programmes.end(),
+                             [&](const Programme &p) { return p.start == result.programme_start; }))
+                return false;
         }
-        return activate_search_vod(result);
+        else if (!activate_search_vod(result))
+            return false;
+        if (result.kind != SearchResult::Kind::movie)
+            search_navigation_ = result;
+        return true;
     }
     const auto found =
         std::find_if(discovery_matches_.begin(), discovery_matches_.end(),
@@ -599,10 +638,21 @@ bool Model::activate_search_result(const SearchResult &result)
                      });
     if (found == discovery_matches_.end() || !discovery_allowed(*found) || refresh_running())
         return false;
-    const auto item = found->item; // Source selection closes search and releases its snapshots.
+    if (const auto *source = saved_source(result.saved_source_id);
+        source == nullptr || source->fingerprint != result.source_id)
+        return false;                     // edited since it was found
+    AfterOpen after{result, found->item}; // the switch ends the search and its snapshots
     use_saved_source(result.saved_source_id);
+    if (!opening_ || opening_->source != result.saved_source_id)
+        return false;
+    after_open_ = std::move(after);
+    return true;
+}
+// The source it is of has just been shown.
+bool Model::follow_search_result(const SearchResult &result, const iptv::Channel &item)
+{
     if (selected_source_id_ != result.saved_source_id ||
-        source_id(active_source_) != result.source_id)
+        source_id(active_source_) != result.source_id || pin_prompt() || !playback_allowed())
         return false;
     if (result.kind == SearchResult::Kind::channel)
         return play_channel(result.id);
@@ -611,10 +661,13 @@ bool Model::activate_search_result(const SearchResult &result)
         const auto at = catalog_.Find(result.id);
         const auto programmes = guide().programmes(result.id);
         // Its guide is still being read: the match was found in that file.
-        return at != iptv::Catalog::npos && channel_visible(at) &&
-               (guide_load_ != nullptr ||
-                std::any_of(programmes.begin(), programmes.end(),
-                            [&](const Programme &p) { return p.start == result.programme_start; }));
+        if (at == iptv::Catalog::npos || !channel_visible(at) ||
+            (guide_load_ == nullptr &&
+             std::none_of(programmes.begin(), programmes.end(),
+                          [&](const Programme &p) { return p.start == result.programme_start; })))
+            return false;
+        search_navigation_ = result;
+        return true;
     }
     if (!search_vod_allowed(item))
         return false;
@@ -631,6 +684,7 @@ bool Model::activate_search_result(const SearchResult &result)
     view.vod_all = false;
     view.vod_focus = 0;
     vod_.select(VodKind::episodes, view.vod_series);
+    search_navigation_ = result;
     return true;
 }
 bool Model::activate_search_vod(const SearchResult &result)

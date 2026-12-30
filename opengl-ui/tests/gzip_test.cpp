@@ -7,6 +7,7 @@
 #include "host_platform.hpp"
 #include "iptv_catalog.h"
 #include "iptv_xtream.h"
+#include "list_shown.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <cstdlib>
@@ -161,7 +162,7 @@ TEST_F(Gzip, NotAskedBeforeTheSignInShowedIt)
     // The refresh: its sign-in is the first request that asks, and the categories never do.
     const auto from = host::requests().size();
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     ASSERT_TRUE(model.has_catalog());
     const auto requests = host::requests();
@@ -176,7 +177,7 @@ TEST_F(Gzip, ASignInAnsweredWithGzipMakesTheListAsk)
 {
     host::serve_encoding(kA, host::Encoding::gzip);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     ASSERT_EQ(model.channel_count(), 1u);
     EXPECT_EQ(asked(action_url("")), Asked{true});
@@ -192,7 +193,7 @@ TEST_F(Gzip, APlainSignInKeepsTheListPlain)
 {
     host::serve_encoding(kA, host::Encoding::identity);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     ASSERT_EQ(model.channel_count(), 1u);
     EXPECT_EQ(asked(action_url("")), Asked{true});
@@ -207,7 +208,7 @@ TEST_F(Gzip, ABrokenSignInIsRepeatedPlainAndNeverAskedAgainThisSession)
     host::serve_encoding(kA, host::Encoding::broken);
     {
         ptv::Model model(dir);
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         ASSERT_TRUE(settle(model));
         ASSERT_EQ(model.channel_count(), 1u);
         // Asked again at once, plain, and the refresh went on.
@@ -231,7 +232,7 @@ TEST_F(Gzip, ABrokenSignInIsRepeatedPlainAndNeverAskedAgainThisSession)
     // Nothing is kept: the next session asks once more.
     const auto from = host::requests().size();
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     model.refresh();
     ASSERT_TRUE(settle(model));
     EXPECT_EQ(asked(action_url(""), from), (Asked{true, false}));
@@ -242,7 +243,7 @@ TEST_F(Gzip, M3uGuideAndStreamsNeverAsk)
 {
     host::serve_encoding(kA, host::Encoding::gzip);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     ASSERT_EQ(asked(action_url("get_live_streams")), Asked{true});
     model.refresh_guide();
@@ -252,6 +253,7 @@ TEST_F(Gzip, M3uGuideAndStreamsNeverAsk)
     EXPECT_EQ(guide, Asked(guide.size(), false));
     // A playlist on the server that showed gzip.
     model.use_saved_source(5);
+    ASSERT_TRUE(list_shown(model));
     ASSERT_TRUE(settle(model));
     EXPECT_EQ(asked(m3u_url()), Asked{false});
     // Only the sign-in and the big lists ever asked.
@@ -343,7 +345,7 @@ TEST_F(Gzip, AListThatCannotBeDecodedIsAskedAgainPlainAndBlamesNoAddress)
         host::serve_encoding(action_url("get_live_streams"), encoding);
         auto from = host::requests().size();
         ptv::Model model(dir); // a session of its own
-        ASSERT_TRUE(model.open());
+        ASSERT_TRUE(opened(model));
         ASSERT_TRUE(settle(model));
         ASSERT_EQ(model.channel_count(), 1u);
         EXPECT_EQ(asked(action_url("get_live_streams"), from), (Asked{true, false}));
@@ -368,7 +370,7 @@ TEST_F(Gzip, AListBrokenPartWayFailsOnceAndBlamesNoAddress)
     host::serve_encoding(kA, host::Encoding::gzip);
     host::serve_encoding(action_url("get_live_streams"), host::Encoding::broken, 5);
     ptv::Model model(dir);
-    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(opened(model));
     ASSERT_TRUE(settle(model));
     // What was taken cannot be taken again: this refresh fails, no address is to blame.
     EXPECT_FALSE(model.has_catalog());
