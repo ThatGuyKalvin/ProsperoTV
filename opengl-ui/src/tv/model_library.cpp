@@ -2,7 +2,6 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "tv/i18n.hpp"
 #include "tv/model.hpp"
 #include "tv/usb_playlist.hpp"
 #include "tv/backup.hpp"
@@ -15,7 +14,6 @@
 #include "tv/source_identity.hpp"
 #include "iptv_origin.h"
 #include "iptv_xtream.h"
-#include "iptv_ime.h"
 
 #include <algorithm>
 #include <dirent.h>
@@ -38,6 +36,12 @@ StatusLine<ModelStatus> name_line(const SavedSource &source)
 {
     return say(ModelStatus::saved_source,
                {source.name, std::to_string(source.id), std::to_string(source.kind)});
+}
+// A copy on its way to the library leaves no secret behind.
+void wipe_secrets(SavedSource &source)
+{
+    wipe_text(source.password);
+    wipe_text(source.extra_headers);
 }
 } // namespace
 
@@ -203,6 +207,8 @@ bool Model::save_hosts(std::int64_t id, const std::vector<SourceHost> &hosts)
         return false;
     }
     reload_sources();
+    if (!saving_form_)
+        form_.drop(id); // a draft of the source as it was
     // The next refresh and the slot-3 file start from the new primary; nothing is reloaded.
     if (const auto *source = saved_source(id); source && source->kind == 2)
     {
@@ -230,7 +236,10 @@ bool Model::replace_source_host(std::int64_t id, std::string_view url, std::stri
     std::string normalized;
     if (!iptv::NormalizeXtreamServerUrl(next, &normalized))
     {
-        notify(Level::error, NoticeCode::server_unusable);
+        if (saving_form_)
+            save_refused_ = NoticeCode::field_bad_address;
+        else
+            notify(Level::error, NoticeCode::server_unusable);
         return false;
     }
     const auto at = url.empty() ? live.end() : find_host(live, url);
@@ -239,12 +248,12 @@ bool Model::replace_source_host(std::int64_t id, std::string_view url, std::stri
     for (auto host = live.begin(); host != live.end(); ++host)
         if (host != at && same_address(2, host->url, normalized))
         {
-            notify(Level::warning, NoticeCode::address_listed);
+            refuse_save(Level::warning, NoticeCode::address_listed);
             return false;
         }
     if (at == live.end() && live.size() >= kMaxHosts)
     {
-        notify(Level::warning, NoticeCode::addresses_full);
+        refuse_save(Level::warning, NoticeCode::addresses_full);
         return false;
     }
     // A removed copy of the new address gives way; the replaced one stays as a hidden alias.
@@ -345,25 +354,14 @@ bool Model::prompt_source_host(std::int64_t id, std::string url)
         notify(Level::warning, NoticeCode::keyboard_unavailable);
         return false;
     }
-    if (iptv_ime_busy() || account_step_ != AccountStep::none)
+    if (text_busy() || form_.open())
     {
         notify(Level::warning, NoticeCode::finish_form);
         return false;
     }
-    host_edit_source_ = id;
-    host_edit_url_ = std::move(url);
-    iptv_ime_request_prompt(host_edit_url_.c_str(), tr("Server address"),
-                            "http(s)://provider.example:port", IPTV_IME_BUFFER_CHARACTERS,
-                            &Model::on_source_host, this);
+    std::string target = url;
+    start_form(FormKind::server_address, id, {std::move(url)}, std::move(target));
     return true;
-}
-
-void Model::on_source_host(const char *text, void *self)
-{
-    if (!self || !text)
-        return;
-    auto &model = *static_cast<Model *>(self);
-    (void)model.replace_source_host(model.host_edit_source_, model.host_edit_url_, text);
 }
 
 // Stored URLs name the address of their day: they are moved to the one in use.
@@ -485,7 +483,7 @@ bool Model::source_change_allowed()
         notify(Level::warning, NoticeCode::update_running_edit);
         return false;
     }
-    if (iptv_ime_busy() || account_step_ != AccountStep::none)
+    if (text_busy() || form_.open())
     {
         notify(Level::warning, NoticeCode::finish_form);
         return false;
@@ -512,15 +510,14 @@ bool Model::edit_source_http(std::int64_t id)
     const auto *source = saved_source(id);
     if (!source || source->kind == 0)
         return false;
-    if (source->user_agent.size() > IPTV_IME_BUFFER_CHARACTERS ||
-        source->referrer.size() > IPTV_IME_BUFFER_CHARACTERS)
+    if (source->user_agent.size() > kKeyboardTextUnits ||
+        source->referrer.size() > kKeyboardTextUnits)
     {
         notify(Level::warning, NoticeCode::long_http_settings);
         return false;
     }
     http_form_ = *source;
-    account_step_ = AccountStep::http_user_agent;
-    account_prompt_pending_ = true;
+    start_form(FormKind::http, id, {source->user_agent, source->referrer, source->extra_headers});
     return true;
 }
 
@@ -536,82 +533,111 @@ bool Model::set_source_user_agent(std::int64_t id, const std::string &user_agent
     return commit_source(std::move(updated), false);
 }
 
-void Model::on_http_user_agent(const char *text, void *self)
+bool Model::save_http_header(const std::string &line)
 {
-    if (!self)
-        return;
-    auto &model = *static_cast<Model *>(self);
-    if (!text)
+    std::vector<iptv::http::NamedHeader> incoming, existing;
+    bool valid = line == "-";
+    std::string updated;
+    if (!valid && line.find('\n') == line.npos && iptv::http::ParseExtraHeaders(line, &incoming) &&
+        incoming.size() == 1 && iptv::http::ParseExtraHeaders(form_.value(form_.step()), &existing))
     {
-        model.account_step_ = AccountStep::none;
-        model.http_form_ = {};
-        return;
-    }
-    model.http_form_.user_agent = text;
-    model.account_step_ = AccountStep::http_referrer;
-    model.account_prompt_pending_ = true;
-}
-
-void Model::on_http_referrer(const char *text, void *self)
-{
-    if (!self)
-        return;
-    auto &model = *static_cast<Model *>(self);
-    if (!text)
-    {
-        model.account_step_ = AccountStep::none;
-        model.http_form_ = {};
-        return;
-    }
-    model.http_form_.referrer = text;
-    model.account_step_ = AccountStep::http_extra;
-    model.account_prompt_pending_ = true;
-}
-
-void Model::on_http_extra(const char *text, void *self)
-{
-    if (!self)
-        return;
-    auto &model = *static_cast<Model *>(self);
-    if (!text)
-    {
-        model.account_step_ = AccountStep::none;
-        model.http_form_ = {};
-        return;
-    }
-    const std::string line(text);
-    if (!line.empty())
-    {
-        std::vector<iptv::http::NamedHeader> incoming, existing;
-        bool valid = line == "-";
-        std::string updated;
-        if (!valid && line.find('\n') == line.npos &&
-            iptv::http::ParseExtraHeaders(line, &incoming) && incoming.size() == 1 &&
-            iptv::http::ParseExtraHeaders(model.http_form_.extra_headers, &existing))
+        const auto lower = [](std::string value)
         {
-            const auto lower = [](std::string value)
-            {
-                for (char &c : value)
-                    if (c >= 'A' && c <= 'Z')
-                        c += 'a' - 'A';
-                return value;
-            };
-            for (const auto &field : existing)
-                if (lower(field.name) != lower(incoming[0].name))
-                    updated += field.name + ": " + field.value + "\n";
-            updated += incoming[0].name + ": " + incoming[0].value;
-            valid = iptv::http::ParseExtraHeaders(updated);
-        }
-        if (valid)
-            model.http_form_.extra_headers = std::move(updated);
-        else
-            model.notify(Level::warning, NoticeCode::invalid_header);
-        model.account_prompt_pending_ = true;
-        return;
+            for (char &c : value)
+                if (c >= 'A' && c <= 'Z')
+                    c += 'a' - 'A';
+            return value;
+        };
+        for (const auto &field : existing)
+            if (lower(field.name) != lower(incoming[0].name))
+                updated += field.name + ": " + field.value + "\n";
+        updated += incoming[0].name + ": " + incoming[0].value;
+        valid = iptv::http::ParseExtraHeaders(updated);
     }
-    model.account_step_ = AccountStep::none;
-    model.commit_source(model.http_form_);
-    model.http_form_ = {};
+    for (auto *fields : {&incoming, &existing})
+        for (auto &field : *fields)
+            wipe_text(field.value);
+    if (!valid)
+    {
+        wipe_text(updated);
+        form_.refuse(line, NoticeCode::field_bad_header);
+        return false;
+    }
+    form_.set(updated);
+    wipe_text(updated);
+    return true;
+}
+
+bool Model::save_form()
+{
+    const auto value = [&](unsigned step) -> const std::string & { return form_.value(step); };
+    switch (form_.kind())
+    {
+    case FormKind::playlist:
+        if (!save_source_form(value(0), nullptr))
+            return false;
+        if (editing_source_id_ == 2)
+            (void)iptv::SaveCustomSourceUrl(path("iptv-custom-source-v1.txt"), value(0));
+        return true;
+    case FormKind::xtream:
+    {
+        iptv::XtreamCredentials account{value(0), value(1), value(2)};
+        const bool saved = save_source_form(account.server_url, &account);
+        if (saved && editing_source_id_ == 3)
+            (void)iptv::SaveXtreamCredentials(path("prosperotv-xtream-v1.txt"), account);
+        wipe_text(account.password);
+        return saved;
+    }
+    case FormKind::portal:
+    {
+        SavedSource source;
+        if (const auto *previous = saved_source(editing_source_id_))
+            source = *previous;
+        source.id = editing_source_id_;
+        source.kind = 3;
+        source.url = value(0);
+        source.mac = value(1);
+        const bool saved = commit_source(std::move(source));
+        wipe_secrets(source);
+        return saved;
+    }
+    case FormKind::hdhomerun:
+    case FormKind::tvheadend:
+    {
+        SavedSource source = local_form_;
+        source.id = editing_source_id_;
+        source.url = value(0);
+        if (form_.kind() == FormKind::tvheadend)
+        {
+            source.username = value(1);
+            source.password = source.username.empty() ? std::string() : value(2);
+        }
+        const bool valid = valid_source(source, true);
+        if (!valid)
+        {
+            if (saving_form_)
+                save_refused_ = NoticeCode::field_check_details;
+            else
+                notify(Level::error, NoticeCode::tv_server_not_saved);
+        }
+        const bool saved = valid && commit_source(source);
+        wipe_text(source.password);
+        return saved;
+    }
+    case FormKind::http:
+    {
+        SavedSource source = http_form_;
+        source.user_agent = value(0);
+        source.referrer = value(1);
+        source.extra_headers = value(2);
+        const bool saved = commit_source(std::move(source));
+        wipe_secrets(source);
+        return saved;
+    }
+    case FormKind::server_address:
+        break;
+    }
+    return replace_source_host(form_.source(), form_.target(), value(0));
 }
 
 void Model::warn_account_expiry()
@@ -675,7 +701,7 @@ void Model::use_saved_source(std::int64_t id)
 
 void Model::add_source(iptv::SourceKind kind)
 {
-    if (!require_parent() || iptv_ime_busy())
+    if (!require_parent() || text_busy())
         return;
     if (refreshing())
     {
@@ -684,26 +710,14 @@ void Model::add_source(iptv::SourceKind kind)
     }
     if (kind == iptv::SourceKind::BuiltIn || !keyboard_ready_)
         return;
-    if (kind == iptv::SourceKind::Custom)
-        iptv_ime_request_prompt("", tr("Playlist address"), "http(s)://host/playlist.m3u",
-                                IPTV_IME_BUFFER_CHARACTERS, &Model::on_custom_url, this);
-    else
-        edit_source(kind);
-    editing_source_id_ = 0;
-    if (kind == iptv::SourceKind::Xtream)
-        account_form_ = {};
-    if (kind == iptv::SourceKind::Portal)
-        portal_form_ = {};
-    if (kind == iptv::SourceKind::HDHomeRun || kind == iptv::SourceKind::Tvheadend)
-    {
-        local_form_ = {};
-        local_form_.kind = static_cast<int>(kind);
-    }
+    SavedSource added;
+    added.kind = static_cast<int>(kind);
+    open_source_form(added);
 }
 
 void Model::edit_saved_source(std::int64_t id)
 {
-    if (!require_parent() || iptv_ime_busy())
+    if (!require_parent() || text_busy())
         return;
     const auto *source = saved_source(id);
     if (source != nullptr && refreshing())
@@ -713,82 +727,28 @@ void Model::edit_saved_source(std::int64_t id)
     }
     if (source == nullptr || source->kind == 0 || source->kind > 5 || !keyboard_ready_)
         return;
-    const auto copy = *source;
-    if (copy.kind == 1)
-        iptv_ime_request_prompt(copy.url.c_str(), tr("Playlist address"),
-                                "http(s)://host/playlist.m3u", IPTV_IME_BUFFER_CHARACTERS,
-                                &Model::on_custom_url, this);
-    else
-        edit_source(static_cast<iptv::SourceKind>(source->kind));
-    editing_source_id_ = id;
-    if (copy.kind == 2)
-        account_form_ = {copy.url, copy.username, copy.password};
-    if (copy.kind == 3)
-        portal_form_ = {copy.url, copy.mac};
-    if (copy.kind >= 4)
-        local_form_ = copy;
+    open_source_form(*source);
 }
 
-void Model::on_local_address(const char *text, void *self)
+void Model::open_source_form(const SavedSource &source)
 {
-    auto &model = *static_cast<Model *>(self);
-    if (!text || !local_tv_address(text, &model.local_form_.url))
+    switch (source.kind)
     {
-        model.account_step_ = AccountStep::none;
-        model.notify(Level::error, NoticeCode::tv_server_unusable);
-        return;
+    case 1:
+        start_form(FormKind::playlist, source.id, {source.url});
+        break;
+    case 2:
+        start_form(FormKind::xtream, source.id, {source.url, source.username});
+        break;
+    case 3:
+        start_form(FormKind::portal, source.id, {source.url, source.mac});
+        break;
+    default:
+        local_form_ = source;
+        start_form(source.kind == 4 ? FormKind::hdhomerun : FormKind::tvheadend, source.id,
+                   {source.url, source.username});
+        break;
     }
-    if (model.local_form_.kind == 4)
-        model.commit_local_form();
-    else
-    {
-        model.account_step_ = AccountStep::local_username;
-        model.account_prompt_pending_ = true;
-    }
-}
-
-void Model::on_local_username(const char *text, void *self)
-{
-    auto &model = *static_cast<Model *>(self);
-    if (!text)
-    {
-        model.account_step_ = AccountStep::none;
-        return;
-    }
-    model.local_form_.username = text;
-    if (model.local_form_.username.empty())
-    {
-        model.local_form_.password.clear();
-        model.commit_local_form();
-    }
-    else
-    {
-        model.account_step_ = AccountStep::local_password;
-        model.account_prompt_pending_ = true;
-    }
-}
-
-void Model::on_local_password(const char *text, void *self)
-{
-    auto &model = *static_cast<Model *>(self);
-    if (!text)
-    {
-        model.account_step_ = AccountStep::none;
-        return;
-    }
-    model.local_form_.password = text;
-    model.commit_local_form();
-}
-
-void Model::commit_local_form()
-{
-    account_step_ = AccountStep::none;
-    local_form_.id = editing_source_id_;
-    if (!valid_source(local_form_, true))
-        notify(Level::error, NoticeCode::tv_server_not_saved);
-    else
-        (void)commit_source(local_form_);
-    local_form_ = {};
 }
 
 bool Model::save_source_form(std::string_view url, const iptv::XtreamCredentials *account)
@@ -804,23 +764,53 @@ bool Model::save_source_form(std::string_view url, const iptv::XtreamCredentials
         source.username = account->username;
         source.password = account->password;
     }
-    return commit_source(std::move(source));
+    const bool saved = commit_source(std::move(source));
+    wipe_secrets(source); // what the move left behind
+    return saved;
+}
+
+void Model::refuse_save(Level level, NoticeCode code)
+{
+    if (!saving_form_)
+        notify(level, code);
+    else // said on the step, after the field's name: the short form
+        save_refused_ = code == NoticeCode::address_listed   ? NoticeCode::field_listed
+                        : code == NoticeCode::addresses_full ? NoticeCode::field_full
+                                                             : code;
 }
 
 bool Model::commit_source(SavedSource source, bool activate)
 {
+    struct Wipe
+    {
+        SavedSource &source;
+        ~Wipe()
+        {
+            wipe_secrets(source);
+        }
+    } wipe{source};
     if (!require_parent())
         return false;
     std::int64_t duplicate = 0;
     if (!library_.save_source(&source, 0, &duplicate))
     {
+        const auto *other = duplicate ? saved_source(duplicate) : nullptr;
+        if (saving_form_)
+        {
+            save_refused_ = other ? NoticeCode::field_already_saved : NoticeCode::field_not_saved;
+            return false;
+        }
         std::vector<StatusLine<ModelStatus>> body;
-        if (const auto *other = duplicate ? saved_source(duplicate) : nullptr)
+        if (other)
             body.push_back(say(ModelStatus::already_saved, {}, {name_line(*other)}));
         notify(Level::error, NoticeCode::source_not_saved, {}, std::move(body));
         return false;
     }
     reload_sources();
+    if (saving_form_)
+        form_saved_ = source.id;
+    else
+        form_.drop(source.id); // a draft of the source as it was
     // Editing the selected source must discard the old source's in-memory catalog.
     if (source.id == selected_source_id_)
     {
@@ -834,43 +824,6 @@ bool Model::commit_source(SavedSource source, bool activate)
     else
         ++revision_;
     return true;
-}
-
-void Model::on_portal_address(const char *text, void *self)
-{
-    if (!self || !text)
-        return;
-    auto &model = *static_cast<Model *>(self);
-    if (!portal_endpoint(text, &model.portal_form_.url))
-    {
-        model.account_step_ = AccountStep::none;
-        model.notify(Level::error, NoticeCode::portal_unusable);
-        return;
-    }
-    model.account_step_ = AccountStep::portal_mac;
-    model.account_prompt_pending_ = true;
-}
-
-void Model::on_portal_mac(const char *text, void *self)
-{
-    if (!self || !text)
-        return;
-    auto &model = *static_cast<Model *>(self);
-    model.account_step_ = AccountStep::none;
-    if (!portal_mac(text, &model.portal_form_.mac))
-    {
-        model.notify(Level::error, NoticeCode::mac_unusable);
-        return;
-    }
-    SavedSource source;
-    if (const auto *previous = model.saved_source(model.editing_source_id_))
-        source = *previous;
-    source.id = model.editing_source_id_;
-    source.kind = 3;
-    source.url = model.portal_form_.url;
-    source.mac = model.portal_form_.mac;
-    (void)model.commit_source(std::move(source));
-    model.portal_form_ = {};
 }
 
 // All that was saved for one added source: its channel list, and every file named after that one.
@@ -975,6 +928,7 @@ bool Model::remove_source(std::int64_t id)
                       [&](const auto &list) { return list.first.starts_with(files); });
     }
     reload_sources();
+    form_.drop(id);
     if (selected_source_id_ == id)
     {
         switch (active_source_)

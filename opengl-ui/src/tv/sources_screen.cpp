@@ -270,6 +270,15 @@ void SourcesScreen::sync()
     server.subtitle = tr("HTTP address and optional account");
     rows.push_back(std::move(server));
     ids_.push_back(-5);
+    // An Add row with a form left half done says so.
+    for (std::size_t at = 0; at < rows.size(); ++at)
+    {
+        constexpr FormKind kinds[] = {FormKind::playlist, FormKind::xtream, FormKind::portal,
+                                      FormKind::hdhomerun, FormKind::tvheadend};
+        if (ids_[at] <= -1 && ids_[at] >= -5 &&
+            model.form().draft(kinds[-ids_[at] - 1], 0) != nullptr)
+            rows[at].value = tr("Draft");
+    }
     ui::ListItem usb;
     usb.title = tr("Find playlists on USB");
     usb.subtitle = tr("Top-level .m3u and .m3u8 files on connected drives");
@@ -515,8 +524,7 @@ void SourcesScreen::run(Act act, std::int64_t id, ui::Feedback &feedback)
             feedback.play(audio::Cue::error);
             return;
         }
-        close_menu();
-        model.edit_saved_source(id);
+        model.edit_saved_source(id); // the menu stays: Back from the form comes back to Edit
         return;
     case Act::addresses:
         open_addresses(id);
@@ -657,6 +665,8 @@ void SourcesScreen::sync_hosts()
     add.title = tr("Add address");
     add.subtitle = tr("Uses the account's user name and password");
     add.disabled = !model.keyboard_ready();
+    if (model.form().draft(FormKind::server_address, hosts_source_))
+        add.value = tr("Draft");
     rows.push_back(std::move(add));
     if (!suggestion_.empty())
     {
@@ -852,8 +862,6 @@ void SourcesScreen::run_host(HostAct act, ui::Feedback &feedback)
     case HostAct::edit:
         // The address only: the account's user name and password stay as they are.
         done = model.prompt_source_host(hosts_source_, url);
-        if (done)
-            host_menu_ = false;
         break;
     case HostAct::up:
     case HostAct::down:
@@ -982,6 +990,19 @@ void SourcesScreen::update(float dt)
                        usb_files_.empty() ? tr("No USB playlists found")
                                           : tr("Choose a playlist below"),
                        tr("Use the root of a USB drive, with .m3u or .m3u8 files."), 4);
+    }
+    // A form saved: its source's row has the focus, the menu it came from closed.
+    if (const auto saved = model.take_form_saved(); saved && in_addresses())
+    {
+        host_menu_ = confirm_remove_ = false;
+        sync_hosts();
+    }
+    else if (saved)
+    {
+        close_menu();
+        sync();
+        if (const auto row = std::ranges::find(ids_, saved); row != ids_.end())
+            list_.set_focus(static_cast<int>(row - ids_.begin()), true);
     }
     if (seen_revision_ != model.revision())
     {
@@ -1220,7 +1241,8 @@ int SourcesScreen::hints(ui::Hint *out, int capacity) const
     }
     if (http_source_)
     {
-        add({ui::Button::cross, tr("Edit")});
+        // A preset applies at once; only the custom row is a form.
+        add({ui::Button::cross, tr(user_agents_.focus() == 0 ? "Edit" : "Choose")});
         add({ui::Button::circle, tr("Back")});
         return count;
     }

@@ -7,6 +7,7 @@
 #include "tv/i18n.hpp"
 #include "tv/model.hpp"
 #include "tv/platform.hpp"
+#include "tv/status_text.hpp"
 #include "iptv_ime.h"
 
 #include <algorithm>
@@ -14,6 +15,10 @@
 
 namespace ptv
 {
+static_assert(kKeyboardTitleUnits == IPTV_IME_TITLE_CHARACTERS);
+static_assert(kKeyboardTextUnits == IPTV_IME_BUFFER_CHARACTERS);
+static_assert(kSearchBytes == IPTV_IME_MAX_TEXT_BYTES);
+
 namespace
 {
 // Busy this long with nothing open: the keyboard is not coming back.
@@ -45,7 +50,18 @@ bool TextInput::start(const TextRequest &request, bool from_model, Reply reply)
     if (!ready_ || open_.id != 0 || iptv_ime_busy() || request.id == 0)
         return false;
     // The console opens nothing past its limits, and cuts a long title or placeholder.
-    const std::string title(utf16_head(tr(request.title_key), IPTV_IME_TITLE_CHARACTERS));
+    // A refusal names the field: "label: reason".
+    std::string said = tr(request.title_key);
+    if (request.problem)
+    {
+        Notice notice;
+        notice.level = Level::error;
+        notice.code = *request.problem;
+        said = notice_text(notice).title;
+        if (request.label_key && *request.label_key)
+            said = tr(request.label_key) + std::string(": ") + said;
+    }
+    const std::string title(utf16_head(said, IPTV_IME_TITLE_CHARACTERS));
     const std::string placeholder(
         utf16_head((request.flags & kLiteralPlaceholder) != 0
                        ? (request.placeholder_key ? request.placeholder_key : "")
@@ -156,7 +172,7 @@ void TextInput::watch_busy()
         asked_ = timing_ = stuck_ = false;
         return;
     }
-    // A form still on the keyboard directly (3g2) is the Model's to time, not this.
+    // Only a keyboard this asked, with nothing open, is timed.
     if (open_.id != 0 || !asked_ || stuck_)
     {
         timing_ = false;
@@ -183,7 +199,7 @@ void TextInput::open_wanted()
         return;
     auto wanted = model_.text_wanted();
     if (wanted && !start(*wanted, true, {}))
-        model_.text_cancelled(wanted->id);
+        model_.text_unavailable(wanted->id);
 }
 
 } // namespace ptv

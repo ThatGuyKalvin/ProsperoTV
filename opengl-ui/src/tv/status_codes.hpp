@@ -209,12 +209,7 @@ enum class NoticeCode : std::uint8_t
     choice_not_saved,
     now_using, // the title is the line
     update_running_edit,
-    address_not_changed,
-    address_unusable,
     server_unusable,
-    user_name_empty,
-    password_empty,
-    account_refused,
     update_not_started,
     list_updated,      // the body is the line
     too_many_channels, // the body is the line
@@ -227,16 +222,12 @@ enum class NoticeCode : std::uint8_t
     keep_one_address,
     finish_form,
     long_http_settings,
-    invalid_header,
     expiry_passed, // the body is the line
     expiry_soon,   // the body is the line
     update_running_choose,
     source_choice_not_saved,
-    tv_server_unusable,
     tv_server_not_saved,
     source_not_saved, // the body is the line, if any
-    portal_unusable,
-    mac_unusable,
     continue_not_saved,
     position_not_saved,
     sleep_finished,
@@ -255,6 +246,20 @@ enum class NoticeCode : std::uint8_t
     saving_channel_list,
     categories_locked,
     pin_mismatch,
+    // Why a form's step was refused: said in its keyboard's title, so each is short.
+    field_needs_scheme,
+    field_bad_address,
+    field_needs_user,
+    field_needs_password,
+    field_check_account,
+    field_bad_mac,
+    field_bad_header,
+    field_already_saved,
+    field_check_details,
+    field_wait_update,
+    field_not_saved,
+    field_listed,
+    field_full,
     count,
 };
 

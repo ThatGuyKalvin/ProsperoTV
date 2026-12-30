@@ -39,10 +39,18 @@ class SourcesScreen
     {
         return menu_source_ != 0;
     }
+    int menu_row() const
+    {
+        return action_;
+    }
     // The focused address's rows as the panel shows them (for tests).
     const widgets::ButtonGroup &host_buttons() const
     {
         return host_buttons_;
+    }
+    bool in_host_menu() const
+    {
+        return host_menu_;
     }
     bool in_addresses() const
     {

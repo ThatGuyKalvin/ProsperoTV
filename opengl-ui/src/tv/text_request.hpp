@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include "tv/status_codes.hpp"
+
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -24,7 +27,27 @@ enum class TextField : std::uint8_t
     channel_name,
     share_address,
     share_fingerprint,
+    // A source's form (FormFlow), one per step.
+    source_url,
+    xtream_server,
+    xtream_user,
+    xtream_password,
+    portal_url,
+    portal_mac,
+    tv_address,
+    tv_user,
+    tv_password,
+    http_user_agent,
+    http_referrer,
+    http_header,
+    server_address,
 };
+
+// The console keyboard's limits (iptv_ime.h, checked in text_input.cpp): UTF-16 units of a
+// title and of an answer, and bytes of a phone's search.
+inline constexpr unsigned kKeyboardTitleUnits = 47u;
+inline constexpr unsigned kKeyboardTextUnits = 255u;
+inline constexpr unsigned kSearchBytes = 39u * 4u + 1u;
 
 // The placeholder is an example to copy (an address), not words: never translated.
 inline constexpr unsigned kLiteralPlaceholder = 1u;
@@ -36,10 +59,13 @@ struct TextRequest
     TextField field = TextField::channel_search;
     const char *title_key = "";
     const char *placeholder_key = "";
+    const char *label_key = ""; // the field's short name, said with a refusal
     std::string initial;
     bool password = false;
     unsigned max_chars = 0;
     unsigned flags = 0;
+    // The last answer was refused: "label: reason" in place of the title.
+    std::optional<NoticeCode> problem;
 };
 
 inline TextRequest text_request(TextField field, const char *title_key, const char *placeholder_key,

@@ -32,8 +32,8 @@ class TextInput
     {
         return ready_;
     }
-    // A request is open, or a form still on the keyboard directly (3g2) has it. False once
-    // the keyboard is given up as stuck, so Back and the PS button reach the menu.
+    // A request is open, or the keyboard is still busy. False once the keyboard is given up
+    // as stuck, so Back and the PS button reach the menu.
     bool text_pending() const;
     // The open request's id, or 0.
     std::uint32_t open_id() const

@@ -41,6 +41,7 @@ constexpr RegisteredKeys kRegisteredKeys[] = {
      "kHostErrors ="},
     {"src/tv/persisted_text.cpp", "kSlots [ id - 1 ]", 1, "src/tv/persisted_text.cpp", "kSlots ="},
     {"src/tv/persisted_text.cpp", "kKinds [ kind ]", 1, "src/tv/persisted_text.cpp", "kKinds ="},
+    {"src/tv/text_input.cpp", "request . label_key", 1, "src/tv/form_flow.cpp", "kLabels ="},
 };
 
 // The same for locale::count() and tr_plural(), given anything but two literals. The wordings must
@@ -68,6 +69,8 @@ struct RequestKeys
 constexpr RequestKeys kRequestKeys[] = {
     {"src/tv/text_input.cpp", "request . title_key", 1},
     {"src/tv/text_input.cpp", "request . placeholder_key", 1},
+    {"src/tv/form_sheet.cpp", "form . request ( step ) . title_key", 1}, // a kept step
+    {"src/tv/form_sheet.cpp", "form . request ( ) . title_key", 1},      // the step left on
 };
 
 // Where English is saved: each takes its texts from persisted_keys.hpp, none written in place.

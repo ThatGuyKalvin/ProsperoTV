@@ -27,6 +27,7 @@
 #include "tv/sleep_timer.hpp"
 #include "tv/status_codes.hpp"
 #include "tv/text_request.hpp"
+#include "tv/form_flow.hpp"
 
 #include <array>
 #include <deque>
@@ -38,6 +39,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ptv
@@ -814,12 +816,38 @@ class Model final : private jobs::Policy
     {
         return text_open_;
     }
+    // A request not taken yet: the keyboard opens at the end of the frame.
+    bool text_asked() const
+    {
+        return text_wanted_.has_value();
+    }
     void text_answered(std::uint32_t id, std::string text);
     void text_cancelled(std::uint32_t id);
+    // The keyboard would not open: said, then as cancelled.
+    void text_unavailable(std::uint32_t id);
+    // The source form open, if any: a step on the keyboard, or resumed and waiting.
+    const FormFlow &form() const
+    {
+        return form_;
+    }
+    // A resumed form: Type goes on at its step; a kept value is asked again to fix it.
+    void type_form();
+    void fix_form(unsigned step);
+    // Back: the form closes and keeps a draft. Cancel: the draft goes too.
+    void leave_form();
+    void cancel_form();
+    // The source a form saved, once: where the list puts its focus.
+    std::int64_t take_form_saved()
+    {
+        return std::exchange(form_saved_, 0);
+    }
+    // Text typed elsewhere (the phone) answers the step; never a password step.
+    bool type_form(std::string text);
     // Makes a source the one in use. A source that is not set up opens its form.
     void use_source(iptv::SourceKind source);
     // Opens the form of a source (the address, or the three account fields).
-    void edit_source(iptv::SourceKind source);
+    // A download asks too (asked false): then a draft is left waiting.
+    void edit_source(iptv::SourceKind source, bool asked = true);
     // Downloads the source in use again.
     void refresh();
     // When the catalog on screen was saved (seconds since 1970; 0: unknown).
@@ -917,21 +945,6 @@ class Model final : private jobs::Policy
     std::uint64_t next_category_read_us_ = 0;
     void read_category_settings();
     std::vector<Facet> protected_categories_;
-    enum class AccountStep : std::uint8_t
-    {
-        none,
-        server,
-        username,
-        password,
-        portal_address,
-        portal_mac,
-        local_address,
-        local_username,
-        local_password,
-        http_user_agent,
-        http_referrer,
-        http_extra,
-    };
 
     std::string path(const char *name) const;
     SourcePaths paths() const; // the selected source's
@@ -950,15 +963,26 @@ class Model final : private jobs::Policy
     void announce(Level level, NoticeCode code, std::vector<std::string> args, float seconds);
     void warn_account_expiry();
     void apply_source_http(PlayRequest &request) const;
-    static void on_http_user_agent(const char *text, void *self);
-    static void on_http_referrer(const char *text, void *self);
-    static void on_http_extra(const char *text, void *self);
-
-    void apply_custom_url(const char *url);
-    void apply_account_server(const char *server);
-    void apply_account_username(const char *username);
-    void apply_account_password(const char *password);
-    void continue_account_form();
+    // ---- the source forms (FormFlow) ----
+    bool text_busy() const
+    {
+        return text_wanted_ || text_open_ != 0;
+    }
+    // Opens a form, unless one is open; a resumed one waits for Type.
+    void start_form(FormKind kind, std::int64_t source, std::vector<std::string> values,
+                    std::string target = {});
+    void answer_form(const std::string &text);
+    // A saved source's form, or an added one's (id 0).
+    void open_source_form(const SavedSource &source);
+    void ask_form();
+    bool save_form();
+    bool save_http_header(const std::string &line);
+    // A notice, or during a form's save the reason its step is asked again with.
+    void refuse_save(Level level, NoticeCode code);
+    void wipe_forms();
+    // The Model's open request goes, a form's draft kept (the phone changed the sources).
+    void give_up_text();
+    void drop_form_text();
     void consume_refresh();
     void prepare_refresh(RefreshJob &job);
     // Lets the download go; close() waits for it with the other workers, then asks whether it
@@ -970,12 +994,6 @@ class Model final : private jobs::Policy
     void load_library();
     bool save_source_form(std::string_view url, const iptv::XtreamCredentials *account);
     bool commit_source(SavedSource source, bool activate = true);
-    static void on_portal_address(const char *text, void *self);
-    static void on_portal_mac(const char *text, void *self);
-    static void on_local_address(const char *text, void *self);
-    static void on_local_username(const char *text, void *self);
-    static void on_local_password(const char *text, void *self);
-    void commit_local_form();
     void select_source_record(const SavedSource &source);
     void reload_sources();
     void sync_routes();
@@ -984,7 +1002,6 @@ class Model final : private jobs::Policy
     // A source's live addresses then its removed ones, or why not (said).
     bool editable_hosts(std::int64_t id, std::vector<SourceHost> *live,
                         std::vector<SourceHost> *removed);
-    static void on_source_host(const char *text, void *self);
     void apply_routes(PlayRequest &request) const;
     void flush_host_health(bool now);
     void poll_probe();
@@ -1043,10 +1060,6 @@ class Model final : private jobs::Policy
     // Gives up a request of this field, asked or open.
     void withdraw_text(TextField field);
     void reload_guide_configuration();
-    static void on_custom_url(const char *text, void *self);
-    static void on_account_server(const char *text, void *self);
-    static void on_account_username(const char *text, void *self);
-    static void on_account_password(const char *text, void *self);
 
     std::string data_dir_;
     std::string cache_dir_;
@@ -1339,18 +1352,17 @@ class Model final : private jobs::Policy
     iptv::SourceKind active_source_ = iptv::SourceKind::BuiltIn;
     std::array<SourceHealth, kSourceCount> health_{};
     std::int64_t guide_edit_source_ = 0;
-    // The address the keyboard is editing; empty adds one.
-    std::int64_t host_edit_source_ = 0;
-    std::string host_edit_url_;
     std::string guide_edit_channel_;
     std::string custom_url_;
     std::string usb_root_ = "/mnt";
     iptv::XtreamCredentials xtream_;
-    iptv::XtreamCredentials account_form_;
-    PortalCredentials portal_, portal_form_;
+    PortalCredentials portal_;
+    // What a local or HTTP form saves over: the source as it was when the form opened.
     SavedSource local_source_, local_form_, http_form_;
-    AccountStep account_step_ = AccountStep::none;
-    bool account_prompt_pending_ = false;
+    FormFlow form_; // its drafts outlive playback, never the process
+    bool saving_form_ = false;
+    std::optional<NoticeCode> save_refused_;
+    std::int64_t form_saved_ = 0;
 
     // ---- the download in progress ----
   public:

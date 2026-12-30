@@ -1387,6 +1387,7 @@ TEST_F(AppTest, SourceMenuHttpPresetSavesAfterACancelledXtreamForm)
     EXPECT_EQ(host::keyboard_title(), "Xtream server (1 of 3)");
     host::cancel_keyboard(); // The system keyboard reports no answer.
     idle();
+    press(Action::back); // the menu Edit came from
     move(Direction::up);
     source_menu(4);
     move(Direction::down);
@@ -1446,6 +1447,10 @@ TEST_F(AppTest, SourceMenuEditIsTheFirstRow)
     EXPECT_EQ(host::keyboard_title(), "Playlist address");
     host::cancel_keyboard();
     idle();
+    // Back from the form is back on Edit.
+    EXPECT_TRUE(app_->sources_screen().in_menu());
+    EXPECT_EQ(app_->sources_screen().menu_row(), 0);
+    press(Action::back); // the menu
     press(Action::back); // nothing open: Circle goes up to the tab bar
     EXPECT_EQ(app_->tab(), 4);
     EXPECT_TRUE(app_->tabs_focused());
@@ -1711,6 +1716,8 @@ TEST_F(AppTest, ServerAddressSheetEditsTheListWithoutReloadingTheChannels)
     host::set_keyboard_text("HTTP://A.Example.invalid:80/");
     press(Action::confirm);
     EXPECT_EQ(live(), (std::vector<std::string>{kA, kB}));
+    EXPECT_EQ(host::keyboard_title(), "Server: Already in the list"); // on the step
+    press(Action::back);
     // The suggestion is added only when chosen.
     EXPECT_EQ(model_->suggested_host(3), kPanel);
     move(Direction::down);
@@ -1723,11 +1730,19 @@ TEST_F(AppTest, ServerAddressSheetEditsTheListWithoutReloadingTheChannels)
         move(Direction::up, 0);
     move(Direction::down); // kB
     const auto prompts = host::keyboard_requests();
-    host::set_keyboard_text(kC);
     press(Action::confirm); // its menu: Edit address first
     press(Action::confirm);
     idle();
-    EXPECT_EQ(host::keyboard_requests(), prompts + 1);
+    // Back comes back to Edit address in its menu.
+    press(Action::back);
+    const auto &screen = app_->sources_screen();
+    EXPECT_TRUE(screen.in_host_menu());
+    EXPECT_EQ(screen.host_buttons().focus(), 0);
+    host::set_keyboard_text(kC);
+    press(Action::confirm);
+    idle();
+    EXPECT_FALSE(screen.in_host_menu()); // saved
+    EXPECT_EQ(host::keyboard_requests(), prompts + 2);
     EXPECT_EQ(host::keyboard_title(), "Server address");
     EXPECT_EQ(live(), (std::vector<std::string>{kA, kC, kPanel}));
     EXPECT_EQ(model_->saved_source(3)->username, account.username);
@@ -4684,4 +4699,635 @@ TEST_F(AppTest, ArtComesBackAfterPlaybackWithoutADownload)
     idle(2);
     EXPECT_EQ(uploads - before, 4u);
     EXPECT_EQ(host::art_connections().urls.size(), fetched);
+}
+
+// ---- the source forms (FormFlow): the App's keyboard, and the sheet a draft resumes on ----
+
+using FormFlow = AppTest;
+
+namespace
+{
+// The keyboard's open request, or a failure.
+host::KeyboardPrompt open_prompt()
+{
+    host::KeyboardPrompt prompt{};
+    EXPECT_TRUE(host::keyboard_prompt(&prompt));
+    return prompt;
+}
+
+const ptv::SavedSource *last_of_kind(const ptv::Model &model, int kind)
+{
+    const ptv::SavedSource *found = nullptr;
+    for (const auto &source : model.saved_sources())
+        if (source.kind == kind)
+            found = &source;
+    return found;
+}
+} // namespace
+
+TEST_F(FormFlow, XtreamAsksServerUserPasswordInOrder)
+{
+    const auto answer = [&](const char *title, const char *text)
+    {
+        EXPECT_EQ(open_prompt().title, title);
+        host::set_keyboard_text(text);
+        idle(2);
+    };
+    model_->add_source(iptv::SourceKind::Xtream);
+    idle(2);
+    // A refused step is asked again with what was typed, saying what to fix.
+    answer("Xtream server (1 of 3)", "form.example.invalid:8080");
+    EXPECT_EQ(model_->form().error(), ptv::NoticeCode::field_needs_scheme);
+    EXPECT_EQ(open_prompt().initial, "form.example.invalid:8080");
+    answer("Server: Start with http:// or https://", "http://form example.invalid");
+    EXPECT_EQ(model_->form().error(), ptv::NoticeCode::field_bad_address);
+    answer("Server: Check the address for typos", "http://form.example.invalid:8080");
+    answer("Xtream user name (2 of 3)", "");
+    EXPECT_EQ(model_->form().error(), ptv::NoticeCode::field_needs_user);
+    answer("User name: Enter a user name", "viewer");
+    EXPECT_FALSE(model_->form().error());
+    EXPECT_TRUE(open_prompt().password);
+    answer("Xtream password (3 of 3)", "secret");
+    EXPECT_FALSE(model_->form().open());
+    EXPECT_FALSE(model_->form().draft(ptv::FormKind::xtream));
+    const auto *saved = last_of_kind(*model_, 2);
+    ASSERT_NE(saved, nullptr);
+    EXPECT_NE(saved->url.find("form.example.invalid"), std::string::npos);
+    EXPECT_EQ(saved->username, "viewer");
+    EXPECT_EQ(saved->password, "secret");
+}
+
+TEST_F(FormFlow, BackKeepsADraftCancelDropsIt)
+{
+    // Untouched, a form leaves nothing.
+    model_->add_source(iptv::SourceKind::Xtream);
+    idle(2);
+    press(Action::back);
+    EXPECT_FALSE(model_->form().open());
+    EXPECT_FALSE(model_->form().draft(ptv::FormKind::xtream));
+
+    model_->add_source(iptv::SourceKind::Xtream);
+    idle(2);
+    host::set_keyboard_text("http://draft.example.invalid:8080");
+    idle(2);
+    host::set_keyboard_text("viewer");
+    idle(2);
+    ASSERT_EQ(open_prompt().title, "Xtream password (3 of 3)");
+
+    // Back on the keyboard leaves at once, with a draft, and shows nothing.
+    press(Action::back);
+    EXPECT_FALSE(model_->form().open());
+    EXPECT_FALSE(app_->form_sheet().is_open());
+    EXPECT_FALSE(app_->text_pending());
+    ASSERT_TRUE(model_->form().draft(ptv::FormKind::xtream));
+    EXPECT_EQ(model_->form().draft(ptv::FormKind::xtream)->step, 2u);
+
+    // The same form again: what is kept, then Type goes on where it was left.
+    cues_ = 0;
+    model_->add_source(iptv::SourceKind::Xtream);
+    idle(2);
+    const auto &sheet = app_->form_sheet();
+    ASSERT_TRUE(sheet.is_open());
+    EXPECT_FALSE(app_->text_pending());
+    EXPECT_EQ(sheet.title(), "Xtream password (3 of 3)");
+    ASSERT_EQ(sheet.rows().size(), 2u);
+    EXPECT_EQ(sheet.rows()[0].label, "Xtream server (1 of 3)");
+    EXPECT_EQ(sheet.rows()[0].value, "http://draft.example.invalid:8080"); // redact_address()
+    EXPECT_EQ(sheet.rows()[1].value, "viewer");
+    EXPECT_EQ(sheet.focus(), 2); // Type
+    EXPECT_GT(cues_, 0);
+    press(Action::confirm);
+    EXPECT_FALSE(sheet.is_open());
+    EXPECT_EQ(open_prompt().title, "Xtream password (3 of 3)");
+    EXPECT_EQ(model_->form().value(1), "viewer");
+
+    // Back again keeps it; Cancel, on the sheet, throws it away.
+    press(Action::back);
+    ASSERT_TRUE(model_->form().draft(ptv::FormKind::xtream));
+    model_->add_source(iptv::SourceKind::Xtream);
+    idle(2);
+    ASSERT_TRUE(sheet.is_open());
+    move(Direction::right);
+    EXPECT_EQ(sheet.focus(), 3);
+    press(Action::confirm);
+    EXPECT_FALSE(model_->form().open());
+    EXPECT_FALSE(model_->form().draft(ptv::FormKind::xtream));
+    model_->add_source(iptv::SourceKind::Xtream);
+    idle(2);
+    EXPECT_FALSE(sheet.is_open());
+    const auto fresh = open_prompt();
+    EXPECT_EQ(fresh.title, "Xtream server (1 of 3)");
+    EXPECT_TRUE(fresh.initial.empty());
+    press(Action::back);
+}
+
+TEST_F(FormFlow, AKeptValueIsAskedAgainToFixIt)
+{
+    model_->add_source(iptv::SourceKind::Xtream);
+    idle(2);
+    host::set_keyboard_text("http://typo.example.invalid:8080");
+    idle(2);
+    host::set_keyboard_text("viewer");
+    idle(2);
+    press(Action::back);
+    model_->add_source(iptv::SourceKind::Xtream);
+    idle(2);
+    const auto &sheet = app_->form_sheet();
+    ASSERT_TRUE(sheet.is_open());
+    move(Direction::up);
+    move(Direction::up);
+    EXPECT_EQ(sheet.focus(), 0);
+    press(Action::confirm);
+    const auto asked = open_prompt();
+    EXPECT_EQ(asked.title, "Xtream server (1 of 3)");
+    EXPECT_EQ(asked.initial, "http://typo.example.invalid:8080");
+    host::set_keyboard_text("http://fixed.example.invalid:8080");
+    idle(2);
+    // Back on the sheet, with the fixed value; Type goes on at the password.
+    ASSERT_TRUE(sheet.is_open());
+    EXPECT_NE(sheet.rows()[0].value.find("fixed.example.invalid"), std::string::npos);
+    EXPECT_EQ(sheet.focus(), 2);
+    press(Action::confirm);
+    EXPECT_EQ(open_prompt().title, "Xtream password (3 of 3)");
+    host::set_keyboard_text("secret");
+    idle(2);
+    const auto *saved = last_of_kind(*model_, 2);
+    ASSERT_NE(saved, nullptr);
+    EXPECT_NE(saved->url.find("fixed.example.invalid"), std::string::npos);
+}
+
+TEST_F(FormFlow, NothingShowsBetweenSteps)
+{
+    hui::InputFrame input;
+    input.connected = true;
+    const auto watch = [&](int frames)
+    {
+        for (int i = 0; i < frames; ++i)
+        {
+            frame(input);
+            EXPECT_FALSE(app_->form_sheet().is_open());
+            for (const auto &cue : feedback_.cues)
+                EXPECT_NE(cue.cue, hui::audio::Cue::open);
+        }
+    };
+    model_->add_source(iptv::SourceKind::Tvheadend);
+    watch(3);
+    for (const char *text : {"not an address", "http://192.0.2.20:9981", "viewer", "secret"})
+    {
+        ASSERT_TRUE(app_->text_pending());
+        host::set_keyboard_text(text);
+        watch(3);
+    }
+    EXPECT_FALSE(model_->form().open());
+    ASSERT_NE(last_of_kind(*model_, 5), nullptr);
+}
+
+TEST_F(FormFlow, ARefusedHeaderKeepsTheSavedOnes)
+{
+    const auto answer = [&](const char *title, const char *text)
+    {
+        EXPECT_EQ(open_prompt().title, title);
+        host::set_keyboard_text(text);
+        idle(2);
+    };
+    ASSERT_TRUE(model_->edit_source_http(2));
+    idle(2);
+    answer("Source user agent (1 of 3)", "");
+    answer("Source referrer (2 of 3)", "");
+    answer("Custom HTTP header", "X-Token: kept");
+    answer("Custom HTTP header", "");
+    EXPECT_FALSE(model_->form().open());
+    EXPECT_EQ(model_->saved_source(2)->extra_headers, "X-Token: kept");
+
+    ASSERT_TRUE(model_->edit_source_http(2));
+    idle(2);
+    answer("Source user agent (1 of 3)", "");
+    answer("Source referrer (2 of 3)", "");
+    answer("Custom HTTP header", "not a header");
+    EXPECT_EQ(open_prompt().title, "Header: Write it as Name: value");
+    EXPECT_EQ(open_prompt().initial, "not a header"); // offered again until Back
+    press(Action::back);
+    const auto &draft = model_->form().draft(ptv::FormKind::http);
+    ASSERT_TRUE(draft);
+    EXPECT_EQ(draft->values[2], "X-Token: kept");
+    EXPECT_EQ(draft->error, ptv::NoticeCode::field_bad_header);
+
+    // The reason is kept across Back and the resume.
+    ASSERT_TRUE(model_->edit_source_http(2));
+    idle(2);
+    const auto &sheet = app_->form_sheet();
+    ASSERT_TRUE(sheet.is_open());
+    EXPECT_EQ(sheet.title(), "Custom HTTP header");
+    EXPECT_EQ(sheet.error(), "Write it as Name: value");
+    press(Action::confirm);
+    answer("Header: Write it as Name: value", "X-Other: 1");
+    answer("Custom HTTP header", "");
+    EXPECT_FALSE(model_->form().open());
+    EXPECT_EQ(model_->saved_source(2)->extra_headers, "X-Token: kept\nX-Other: 1");
+}
+
+TEST_F(FormFlow, APasswordIsNeverInADraft)
+{
+    static std::vector<std::string> wiped;
+    wiped.clear();
+    ptv::watch_wipes([](const std::string &text) { wiped.push_back(text); });
+    {
+        ptv::FormFlow flow;
+        flow.set_profile("profile");
+        // A saved password is never handed to the form.
+        flow.start(ptv::FormKind::tvheadend, 7, {"http://192.0.2.20:9981", "viewer", "saved-pw"});
+        EXPECT_TRUE(flow.value(2).empty());
+        ASSERT_TRUE(flow.next("http://192.0.2.20:9981"));
+        ASSERT_TRUE(flow.next("viewer"));
+        ASSERT_EQ(flow.field(), ptv::TextField::tv_password);
+        // A refused password is not offered again.
+        flow.refuse("typed-pw", ptv::NoticeCode::field_needs_password);
+        EXPECT_TRUE(flow.request().password);
+        EXPECT_TRUE(flow.request().initial.empty());
+        // An answered one that could not be saved goes with Back.
+        EXPECT_FALSE(flow.next("answered-pw"));
+        flow.leave();
+        ASSERT_TRUE(flow.draft(ptv::FormKind::tvheadend));
+        EXPECT_EQ(flow.draft(ptv::FormKind::tvheadend)->step, 2u);
+        EXPECT_EQ(flow.draft(ptv::FormKind::tvheadend)->values[1], "viewer");
+        EXPECT_TRUE(flow.draft(ptv::FormKind::tvheadend)->values[2].empty());
+        // A save refused at the address goes back there, the password asked again.
+        flow.start(ptv::FormKind::tvheadend, 7, {});
+        flow.resume();
+        EXPECT_FALSE(flow.next("second-pw"));
+        flow.refuse_at(0, ptv::NoticeCode::field_check_details);
+        EXPECT_EQ(flow.step(), 0u);
+        EXPECT_TRUE(flow.value(2).empty());
+        // Cancel wipes what was kept, user names too.
+        flow.cancel();
+    }
+    ptv::watch_wipes(nullptr);
+    for (const char *secret : {"saved-pw", "typed-pw", "answered-pw", "second-pw"})
+        EXPECT_NE(std::ranges::find(wiped, secret), wiped.end()) << secret;
+    EXPECT_NE(std::ranges::find(wiped, "viewer"), wiped.end());
+}
+
+TEST_F(FormFlow, OneDraftPerKindPerProfile)
+{
+    ptv::FormFlow flow;
+    flow.set_profile("first");
+    flow.start(ptv::FormKind::portal, 0, {});
+    ASSERT_TRUE(flow.next("http://portal.example.invalid/c/"));
+    flow.leave();
+    // Another kind's draft does not replace it.
+    flow.start(ptv::FormKind::xtream, 0, {});
+    ASSERT_TRUE(flow.next("http://second.example.invalid"));
+    flow.leave();
+    ASSERT_TRUE(flow.draft(ptv::FormKind::portal));
+    ASSERT_TRUE(flow.draft(ptv::FormKind::xtream));
+    // A source saved another way, or removed, takes its drafts.
+    flow.drop(0);
+    EXPECT_FALSE(flow.draft(ptv::FormKind::portal));
+    EXPECT_FALSE(flow.draft(ptv::FormKind::xtream));
+    flow.start(ptv::FormKind::portal, 0, {});
+    ASSERT_TRUE(flow.next("http://portal.example.invalid/c/"));
+    flow.leave();
+    flow.set_profile("first");
+    EXPECT_TRUE(flow.draft(ptv::FormKind::portal));
+    flow.set_profile("second");
+    EXPECT_FALSE(flow.draft(ptv::FormKind::portal));
+    flow.start(ptv::FormKind::portal, 0, {});
+    EXPECT_FALSE(flow.resuming());
+    EXPECT_EQ(flow.step(), 0u);
+    EXPECT_TRUE(flow.value(0).empty());
+
+    // Never written down: the profile opened again has none.
+    model_->add_source(iptv::SourceKind::Portal);
+    idle(2);
+    host::set_keyboard_text("http://portal.example.invalid/c/");
+    idle(2);
+    press(Action::back);
+    ASSERT_TRUE(model_->form().draft(ptv::FormKind::portal));
+    reopen([] {});
+    EXPECT_FALSE(model_->form().draft(ptv::FormKind::portal));
+}
+
+TEST_F(FormFlow, ADraftGoesWhenItsSourceIsSavedElsewhere)
+{
+    ASSERT_TRUE(model_->edit_source_http(2));
+    idle(2);
+    host::set_keyboard_text("Custom agent");
+    idle(2);
+    press(Action::back);
+    ASSERT_TRUE(model_->form().draft(ptv::FormKind::http));
+    ASSERT_TRUE(model_->set_source_user_agent(2, "VLC/3.0.21 LibVLC/3.0.21")); // a preset
+    EXPECT_FALSE(model_->form().draft(ptv::FormKind::http));
+
+    // And when it is removed.
+    const auto id = add_test_playlist(1);
+    ASSERT_NE(id, 0);
+    model_->edit_saved_source(id);
+    idle(2);
+    host::set_keyboard_text("not an address");
+    idle(2);
+    press(Action::back);
+    ASSERT_TRUE(model_->form().draft(ptv::FormKind::playlist));
+    EXPECT_EQ(model_->form().draft(ptv::FormKind::playlist)->values[0], "not an address");
+    ASSERT_TRUE(model_->remove_source(id));
+    EXPECT_FALSE(model_->form().draft(ptv::FormKind::playlist));
+}
+
+TEST_F(FormFlow, SaveErrorsStayOnTheStep)
+{
+    // Answered without a frame, so any notice would still be in the Model.
+    const auto answer = [&](const std::string &text)
+    {
+        auto asked = model_->text_wanted();
+        ASSERT_TRUE(asked);
+        model_->text_answered(asked->id, text);
+    };
+    const auto id = add_test_playlist(2);
+    ASSERT_NE(id, 0);
+    (void)model_->take_notices();
+    model_->add_source(iptv::SourceKind::Custom);
+    answer("https://lists.example.invalid/2.m3u");
+    EXPECT_TRUE(model_->form().open());
+    EXPECT_EQ(model_->form().error(), ptv::NoticeCode::field_already_saved);
+    EXPECT_TRUE(model_->take_notices().empty());
+    const auto again = model_->text_wanted();
+    ASSERT_TRUE(again);
+    EXPECT_EQ(again->initial, "https://lists.example.invalid/2.m3u");
+    EXPECT_EQ(again->problem, ptv::NoticeCode::field_already_saved);
+    model_->text_cancelled(again->id);
+    EXPECT_FALSE(model_->form().open());
+    EXPECT_TRUE(model_->form().draft(ptv::FormKind::playlist));
+}
+
+TEST_F(FormFlow, TheServerAddressForm)
+{
+    constexpr char kA[] = "http://a.example.invalid";
+    constexpr char kB[] = "http://b.example.invalid:8080";
+    app_.reset();
+    model_->close();
+    model_.reset();
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir_ + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source{3, 2, "Account", kA, "viewer", "secret", {}};
+        ASSERT_TRUE(library.save_source(&source));
+    }
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    make_app();
+    ASSERT_TRUE(model_->add_source_host(3, kB));
+    const auto answer = [&](const std::string &text)
+    {
+        auto asked = model_->text_wanted();
+        ASSERT_TRUE(asked);
+        EXPECT_EQ(asked->field, ptv::TextField::server_address);
+        model_->text_answered(asked->id, text);
+    };
+    (void)model_->take_notices();
+    ASSERT_TRUE(model_->prompt_source_host(3, kA));
+    // Already in the list: said on the step, no notice.
+    answer(kB);
+    EXPECT_EQ(model_->form().error(), ptv::NoticeCode::field_listed);
+    EXPECT_TRUE(model_->take_notices().empty());
+    answer("http://c.example.invalid");
+    EXPECT_FALSE(model_->form().open());
+    std::vector<std::string> urls;
+    for (const auto &host : model_->source_hosts(3))
+        if (!(host.flags & ptv::kHostRemoved))
+            urls.push_back(host.url);
+    EXPECT_EQ(urls, (std::vector<std::string>{"http://c.example.invalid", kB}));
+}
+
+TEST_F(FormFlow, AStaleAnswerDoesNothing)
+{
+    model_->add_source(iptv::SourceKind::Custom);
+    auto asked = model_->text_wanted();
+    ASSERT_TRUE(asked);
+    model_->cancel_form();
+    model_->text_answered(asked->id, "https://stale.example.invalid/a.m3u");
+    EXPECT_FALSE(model_->form().open());
+    EXPECT_FALSE(model_->text_wanted());
+
+    // Back on the keyboard: the same. The phone waits while a form is open.
+    model_->add_source(iptv::SourceKind::Custom);
+    asked = model_->text_wanted();
+    ASSERT_TRUE(asked);
+    std::string response;
+    EXPECT_EQ(model_->remote_sources(R"({"operation":"select","id":2})", response), 409);
+    model_->text_cancelled(asked->id);
+    model_->text_answered(asked->id, "https://stale.example.invalid/b.m3u");
+    EXPECT_FALSE(model_->form().open());
+    EXPECT_FALSE(model_->form().draft(ptv::FormKind::playlist));
+    for (const auto &source : model_->saved_sources())
+        EXPECT_EQ(source.url.find("stale.example.invalid"), std::string::npos);
+}
+
+TEST_F(FormFlow, DraftSurvivesPlayback)
+{
+    model_->add_source(iptv::SourceKind::Xtream);
+    idle(2);
+    host::set_keyboard_text("http://play.example.invalid:8080");
+    idle(2);
+    host::set_keyboard_text("viewer");
+    idle(2);
+    ASSERT_EQ(open_prompt().title, "Xtream password (3 of 3)");
+    // A channel plays: the App goes with its keyboard, the menu closes, and both come back.
+    app_.reset();
+    model_->close();
+    ASSERT_TRUE(model_->open());
+    make_app();
+    EXPECT_FALSE(model_->form().open());
+    ASSERT_TRUE(model_->form().draft(ptv::FormKind::xtream));
+    model_->add_source(iptv::SourceKind::Xtream);
+    idle(2);
+    ASSERT_TRUE(app_->form_sheet().is_open());
+    press(Action::confirm);
+    EXPECT_EQ(open_prompt().title, "Xtream password (3 of 3)");
+    EXPECT_EQ(model_->form().value(1), "viewer");
+}
+
+TEST_F(FormFlow, PortalAndTvheadendSteps)
+{
+    const auto answer = [&](const char *title, const char *text)
+    {
+        EXPECT_EQ(open_prompt().title, title);
+        host::set_keyboard_text(text);
+        idle(2);
+    };
+    model_->add_source(iptv::SourceKind::Portal);
+    idle(2);
+    answer("Portal address (1 of 2)", "http://portal.example.invalid/stalker_portal/c/");
+    EXPECT_EQ(open_prompt().max_characters, 17u);
+    answer("Portal MAC code (2 of 2)", "not a code");
+    answer("MAC code: Use six pairs, like 00:1A:79:12:34:56", "00:1A:79:00:00:01");
+    const auto *portal = last_of_kind(*model_, 3);
+    ASSERT_NE(portal, nullptr);
+    EXPECT_EQ(portal->mac, "00:1A:79:00:00:01");
+    EXPECT_FALSE(model_->form().open());
+    ASSERT_TRUE(poll_until([&] { return !model_->refreshing(); })); // no form during a refresh
+
+    model_->add_source(iptv::SourceKind::Tvheadend);
+    idle(2);
+    answer("Tvheadend address (1 of 3)", "http://192.0.2.20:9981");
+    answer("Tvheadend user name (2 of 3)", "viewer");
+    EXPECT_TRUE(open_prompt().password);
+    answer("Tvheadend password, optional (3 of 3)", "secret");
+    const auto *tv = last_of_kind(*model_, 5);
+    ASSERT_NE(tv, nullptr);
+    EXPECT_EQ(tv->username, "viewer");
+    EXPECT_EQ(tv->password, "secret");
+
+    // No user name: no password is asked.
+    ASSERT_TRUE(poll_until([&] { return !model_->refreshing(); }));
+    model_->edit_saved_source(tv->id);
+    idle(2);
+    answer("Tvheadend address (1 of 3)", "http://192.0.2.21:9981");
+    answer("Tvheadend user name (2 of 3)", "");
+    EXPECT_FALSE(model_->form().open());
+    EXPECT_TRUE(last_of_kind(*model_, 5)->username.empty());
+    EXPECT_TRUE(last_of_kind(*model_, 5)->password.empty());
+}
+
+TEST_F(FormFlow, RemoteTypingFillsTheCurrentStep)
+{
+    const int tab = app_->tab();
+    model_->add_source(iptv::SourceKind::Xtream);
+    idle(2);
+    ASSERT_TRUE(app_->accepts_remote_search());
+    EXPECT_TRUE(app_->remote_search("http://phone.example.invalid:8080"));
+    idle(2);
+    EXPECT_EQ(open_prompt().title, "Xtream user name (2 of 3)");
+    EXPECT_NE(model_->form().value(0).find("phone.example.invalid"), std::string::npos);
+    EXPECT_TRUE(app_->remote_search("viewer"));
+    idle(2);
+    EXPECT_EQ(open_prompt().title, "Xtream password (3 of 3)");
+    // Never a password: the phone's text is not masked.
+    EXPECT_FALSE(app_->accepts_remote_search());
+    EXPECT_FALSE(app_->remote_search("secret"));
+    EXPECT_EQ(model_->form().step(), 2u);
+    EXPECT_EQ(app_->tab(), tab);
+    press(Action::back);
+
+    // A refused MAC longer than the step takes is offered cut to fit.
+    model_->add_source(iptv::SourceKind::Portal);
+    idle(2);
+    EXPECT_TRUE(app_->remote_search("http://portal.example.invalid/c/"));
+    idle(2);
+    EXPECT_TRUE(app_->remote_search("00:1A:79:00:00:01:99:99"));
+    idle(2);
+    const auto asked = open_prompt();
+    EXPECT_EQ(asked.title, "MAC code: Use six pairs, like 00:1A:79:12:34:56");
+    EXPECT_EQ(asked.initial, "00:1A:79:00:00:01");
+    press(Action::back);
+}
+
+TEST_F(FormFlow, BackFromAFixIsBackOnTheSheet)
+{
+    model_->add_source(iptv::SourceKind::Portal);
+    idle(2);
+    host::set_keyboard_text("http://portal.example.invalid/c/");
+    idle(2);
+    host::set_keyboard_text("00:1A:79:00:00:0G");
+    idle(2);
+    ASSERT_EQ(model_->form().error(), ptv::NoticeCode::field_bad_mac);
+    press(Action::back);
+    model_->add_source(iptv::SourceKind::Portal);
+    idle(2);
+    const auto &sheet = app_->form_sheet();
+    ASSERT_TRUE(sheet.is_open());
+    // The refused text beside why, a MAC code to its last two pairs.
+    const std::string why = "Use six pairs, like 00:1A:79:12:34:56 \xc2\xb7 "
+                            "\xe2\x80\xa2\xe2\x80\xa2:\xe2\x80\xa2\xe2\x80\xa2:"
+                            "\xe2\x80\xa2\xe2\x80\xa2:\xe2\x80\xa2\xe2\x80\xa2:00:0G";
+    EXPECT_EQ(sheet.error(), why);
+    move(Direction::up);
+    press(Action::confirm);
+    EXPECT_EQ(open_prompt().title, "Portal address (1 of 2)");
+    // Back on that keyboard: the sheet again, the draft and its reason kept.
+    press(Action::back);
+    ASSERT_TRUE(sheet.is_open());
+    EXPECT_TRUE(model_->form().open());
+    EXPECT_EQ(sheet.title(), "Portal MAC code (2 of 2)");
+    EXPECT_EQ(sheet.error(), why);
+    // A fixed row: back on the sheet, still saying why the step was refused.
+    move(Direction::up);
+    press(Action::confirm);
+    host::set_keyboard_text("http://fixed.example.invalid/c/");
+    idle(2);
+    ASSERT_TRUE(sheet.is_open());
+    EXPECT_EQ(sheet.error(), why);
+    press(Action::confirm);
+    EXPECT_EQ(open_prompt().title, "MAC code: Use six pairs, like 00:1A:79:12:34:56");
+    EXPECT_EQ(open_prompt().initial, "00:1A:79:00:00:0G");
+    press(Action::back);
+}
+
+TEST_F(FormFlow, DraftsAreKeptPerFormAndFew)
+{
+    ptv::FormFlow flow;
+    flow.set_profile("profile");
+    const auto keep = [&](ptv::FormKind kind, std::int64_t source, const char *text)
+    {
+        flow.start(kind, source, {});
+        flow.resume();
+        flow.refuse(text, ptv::NoticeCode::field_needs_scheme);
+        flow.leave();
+    };
+    // Adding a playlist and changing one are two drafts.
+    keep(ptv::FormKind::playlist, 0, "added");
+    keep(ptv::FormKind::playlist, 5, "edited");
+    ASSERT_TRUE(flow.draft(ptv::FormKind::playlist, 0));
+    ASSERT_TRUE(flow.draft(ptv::FormKind::playlist, 5));
+    EXPECT_EQ(flow.draft(ptv::FormKind::playlist, 0)->values[0], "added");
+    EXPECT_EQ(flow.draft(ptv::FormKind::playlist, 5)->values[0], "edited");
+    // At most four: the oldest goes.
+    keep(ptv::FormKind::xtream, 0, "third");
+    keep(ptv::FormKind::portal, 0, "fourth");
+    keep(ptv::FormKind::tvheadend, 0, "fifth");
+    EXPECT_FALSE(flow.draft(ptv::FormKind::playlist, 0));
+    EXPECT_TRUE(flow.draft(ptv::FormKind::playlist, 5));
+    EXPECT_TRUE(flow.draft(ptv::FormKind::tvheadend, 0));
+    flow.cancel();
+}
+
+TEST_F(FormFlow, AKeyboardThatWillNotOpenSaysSo)
+{
+    (void)model_->take_notices();
+    model_->add_source(iptv::SourceKind::Custom);
+    const auto asked = model_->text_wanted();
+    ASSERT_TRUE(asked);
+    model_->text_unavailable(asked->id);
+    EXPECT_FALSE(model_->form().open());
+    EXPECT_FALSE(model_->text_wanted());
+    EXPECT_FALSE(model_->form().draft(ptv::FormKind::playlist));
+    bool said = false;
+    for (const auto &notice : model_->take_notices())
+        said = said || notice.code == ptv::NoticeCode::keyboard_unavailable;
+    EXPECT_TRUE(said);
+}
+
+TEST_F(FormFlow, AnAddRowWithADraftSaysSo)
+{
+    for (int tab = 0; tab < 3; ++tab)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 4);
+    const auto shows = [&](std::string_view text)
+    {
+        idle(2);
+        return drawn(frame_.scene, font_set().fonts.regular, text) ||
+               drawn(frame_.scene, font_set().fonts.semibold, text);
+    };
+    EXPECT_FALSE(shows("Draft"));
+    model_->add_source(iptv::SourceKind::Custom);
+    idle(2);
+    host::set_keyboard_text("not an address");
+    idle(2);
+    press(Action::back);
+    ASSERT_TRUE(model_->form().draft(ptv::FormKind::playlist, 0));
+    EXPECT_TRUE(shows("Draft"));
+    // An address refused for its scheme is shown as typed, without a user or path.
+    model_->add_source(iptv::SourceKind::Custom);
+    idle(2);
+    ASSERT_TRUE(app_->form_sheet().is_open());
+    EXPECT_EQ(app_->form_sheet().error(), "Start with http:// or https:// \xc2\xb7 not an address");
+    press(Action::back);
 }

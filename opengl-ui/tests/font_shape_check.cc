@@ -4,6 +4,7 @@
 #include "gfx/font.hpp"
 #include "gfx/draw_list.hpp"
 #include <hb.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -79,6 +80,25 @@ int main(int argc, char **argv)
             "provider text work is bounded");
     require(std::isfinite(font.measure("\xff\xed\xa0\x80\xf4\x90\x80\x80", 48)),
             "malformed UTF8 bounded");
+    // A scheme isolated in a right-to-left sentence keeps its own order (status text's FSI/PDI).
+    const auto reads = [&](std::string_view text, std::string_view latin)
+    {
+        auto line = glyphs(font, text);
+        std::sort(line.begin(), line.end(), [](auto &a, auto &b) { return a.x0 < b.x0; });
+        const auto word = glyphs(font, latin);
+        return std::search(line.begin(), line.end(), word.begin(), word.end(), same_uv) !=
+               line.end();
+    };
+    for (const std::string sentence :
+         {"\xd8\xa7\xd8\xa8\xd8\xaf\xd8\xa3 \xd8\xa8\xd9\x80 \xe2\x81\xa8http://\xe2\x81\xa9 "
+          "\xd8\xa3\xd9\x88 \xe2\x81\xa8https://\xe2\x81\xa9",
+          "\xd7\x94\xd7\xaa\xd7\x97\xd7\x9c \xd7\x91-\xe2\x81\xa8http://\xe2\x81\xa9 "
+          "\xd7\x90\xd7\x95 \xd7\x91-\xe2\x81\xa8https://\xe2\x81\xa9"})
+    {
+        require(reads(sentence, "http://") && reads(sentence, "https://"), "isolated scheme order");
+        const std::string label = "\xd8\xae\xd8\xa7\xd8\xaf\xd9\x85: " + sentence;
+        require(reads(label, "https://"), "isolated scheme order after a label");
+    }
     auto malformed = data;
     malformed.pop_back();
     Font bad;

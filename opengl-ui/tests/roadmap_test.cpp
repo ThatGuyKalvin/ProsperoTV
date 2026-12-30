@@ -284,6 +284,7 @@ TEST_F(RoadmapTest, SeveralPlaylistsHaveIndependentCachesSelectionsAndSchedules)
         ptv::TextInput keys(model);
         load(model);
         model.add_source(iptv::SourceKind::Custom);
+        test::typing_frame(keys, model);
         host::set_keyboard_text("https://one.example.invalid/list.m3u");
         test::typing_frame(keys, model);
         ASSERT_TRUE(settle(model));
@@ -292,6 +293,7 @@ TEST_F(RoadmapTest, SeveralPlaylistsHaveIndependentCachesSelectionsAndSchedules)
         channel = model.channel(0).id;
         ASSERT_TRUE(model.set_schedule(first, ptv::RefreshSchedule::manual));
         model.add_source(iptv::SourceKind::Custom);
+        test::typing_frame(keys, model);
         host::set_keyboard_text("https://two.example.invalid/list.m3u");
         test::typing_frame(keys, model);
         ASSERT_TRUE(settle(model));
@@ -357,6 +359,7 @@ TEST_F(RoadmapTest, RefusedLibraryChangesKeepSourcesAndFavorites)
     EXPECT_FALSE(model.is_favorite(model.channel(0)));
 
     model.edit_saved_source(2);
+    test::typing_frame(keys, model);
     host::set_keyboard_text("https://before.invalid/list.m3u");
     test::typing_frame(keys, model);
     ASSERT_TRUE(settle(model));
@@ -365,6 +368,7 @@ TEST_F(RoadmapTest, RefusedLibraryChangesKeepSourcesAndFavorites)
     ASSERT_EQ(sqlite3_open((dir + "/prosperotv-library.sqlite3").c_str(), &blocker), SQLITE_OK);
     ASSERT_EQ(sqlite3_exec(blocker, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
     model.edit_saved_source(2);
+    test::typing_frame(keys, model);
     host::set_keyboard_text("https://after.invalid/list.m3u");
     test::typing_frame(keys, model);
     EXPECT_EQ(model.saved_source(2)->url, "https://before.invalid/list.m3u");
@@ -457,6 +461,7 @@ TEST_F(RoadmapTest, StartupReturnsToTheSourceOfTheLastWatchedChannel)
         ptv::TextInput keys(model);
         load(model);
         model.add_source(iptv::SourceKind::Custom);
+        test::typing_frame(keys, model);
         host::set_keyboard_text("https://one.example.invalid/list.m3u");
         test::typing_frame(keys, model);
         ASSERT_TRUE(settle(model));

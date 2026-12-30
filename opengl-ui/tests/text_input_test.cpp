@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "tv/diag.hpp"
+#include "tv/form_flow.hpp"
+#include "tv/status_text.hpp"
 #include "tv/i18n.hpp"
 #include "tv/model.hpp"
 #include "tv/share_sheet.hpp"
@@ -328,6 +330,48 @@ TEST_F(TextInputTest, EveryPromptTitleFitsTheConsoleInEveryLanguage)
             EXPECT_LE(utf16_units(ptv::tr(title)), IPTV_IME_TITLE_CHARACTERS)
                 << ptv::interface_language() << ": " << ptv::tr(title);
     }
+}
+
+// A form's step titles, and each field's name with every reason it can be refused with.
+TEST_F(TextInputTest, EveryFormTitleAndRefusalFitsTheConsoleInEveryLanguage)
+{
+    struct ResetLanguage
+    {
+        ~ResetLanguage()
+        {
+            ptv::set_interface_language(0);
+        }
+    } reset;
+    std::vector<ptv::TextRequest> steps;
+    for (unsigned kind = 0; kind < ptv::FormFlow::kKinds; ++kind)
+    {
+        ptv::FormFlow flow;
+        flow.start(static_cast<ptv::FormKind>(kind), 0, {});
+        for (unsigned step = 0; step < flow.steps(); ++step)
+            steps.push_back(flow.request(step));
+    }
+    unsigned refusals = 0;
+    for (unsigned language = 1; language <= 9; ++language)
+    {
+        ptv::set_interface_language(language);
+        for (const auto &step : steps)
+        {
+            EXPECT_LE(utf16_units(ptv::tr(step.title_key)), IPTV_IME_TITLE_CHARACTERS)
+                << ptv::interface_language() << ": " << ptv::tr(step.title_key);
+            ASSERT_NE(*step.label_key, '\0') << step.title_key;
+            for (const auto code : ptv::FormFlow::reasons(step.field))
+            {
+                ptv::Notice notice;
+                notice.code = code;
+                const auto said =
+                    std::string(ptv::tr(step.label_key)) + ": " + ptv::notice_text(notice).title;
+                EXPECT_LE(utf16_units(said), IPTV_IME_TITLE_CHARACTERS)
+                    << ptv::interface_language() << ": " << said;
+                ++refusals;
+            }
+        }
+    }
+    EXPECT_GT(refusals, 200u);
 }
 
 TEST_F(TextInputTest, ALongSearchIsCutBetweenLetters)
