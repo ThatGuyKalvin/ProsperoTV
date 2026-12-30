@@ -4,11 +4,9 @@
 
 #include "tv/i18n.hpp"
 #include "tv/sources_screen.hpp"
-#include "tv/usb_playlist.hpp"
 #include "tv/draw.hpp"
 #include "tv/stream_sniff.hpp"
 #include "tv/platform.hpp"
-#include "tv/workers.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -159,6 +157,7 @@ SourcesScreen::SourcesScreen(Shared &shared) : shared_(shared)
     user_agents_.set_bounds(kList);
     addresses_.style = list_.style;
     addresses_.set_bounds(kList);
+    scan_usb();
     sync();
     list_.set_focus(
         std::clamp(shared.model.view.focused_source, 0, static_cast<int>(ids_.size()) - 1), true);
@@ -285,11 +284,7 @@ void SourcesScreen::sync()
     usb.subtitle = tr("Top-level .m3u and .m3u8 files on connected drives");
     rows.push_back(std::move(usb));
     ids_.push_back(-6);
-    if (!model.checking_source())
-    {
-        const jobs::KnownStall known("usb_playlists list");
-        usb_files_ = usb_playlists(model.usb_root());
-    }
+    usb_files_ = model.usb_playlists(); // the last scan's
     for (std::size_t i = 0; i < usb_files_.size(); ++i)
     {
         ui::ListItem row;
@@ -359,8 +354,15 @@ void SourcesScreen::enter()
     http_source_ = timing_source_ = hosts_source_ = 0;
     host_menu_ = confirm_remove_ = false;
     close_menu();
+    scan_usb();
     sync();
     list_.enter();
+}
+// The playlist rows follow once it is taken in; not while a check holds the menu's resources.
+void SourcesScreen::scan_usb()
+{
+    if (!shared_.model.checking_source())
+        (void)shared_.model.scan_usb();
 }
 
 void SourcesScreen::sync_timing()
@@ -494,15 +496,7 @@ void SourcesScreen::handle(const InputFrame &input, ui::Feedback &feedback)
         }
         else if (id == -6)
         {
-            {
-                const jobs::KnownStall known("usb_playlists find");
-                usb_files_ = usb_playlists(model.usb_root());
-            }
-            sync();
-            model.announce(Level::ready,
-                           usb_files_.empty() ? tr("No USB playlists found")
-                                              : tr("Choose a playlist below"),
-                           tr("Use the root of a USB drive, with .m3u or .m3u8 files."), 4);
+            find_scan_ = model.scan_usb(); // said once it is taken in (update)
         }
         else if (id <= -100)
         {
@@ -944,6 +938,15 @@ void SourcesScreen::update(float dt)
 {
     auto &model = shared_.model;
     host_clock_ += dt;
+    if (find_scan_ != 0 && model.usb_scanned(find_scan_))
+    {
+        find_scan_ = 0;
+        sync();
+        model.announce(Level::ready,
+                       usb_files_.empty() ? tr("No USB playlists found")
+                                          : tr("Choose a playlist below"),
+                       tr("Use the root of a USB drive, with .m3u or .m3u8 files."), 4);
+    }
     if (seen_revision_ != model.revision())
     {
         sync();

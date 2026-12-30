@@ -374,14 +374,19 @@ void App::phone_connected()
         remote_notice(tr("Phone connected"));
 }
 
-void App::open_storage(StorageAction action, ui::Feedback &feedback)
+// The drives are scanned on a job; the question opens once it is taken in (step).
+void App::open_storage(StorageAction action)
 {
     if (action != StorageAction::report && !shared_.model.require_parent())
         return;
-    {
-        const jobs::KnownStall known("usb_drives storage");
-        usb_drives_ = usb_drives(usb_root_);
-    }
+    storage_wanted_ = action;
+    storage_closes_ = shared_.model.closes();
+    storage_scan_ = shared_.model.scan_usb(usb_root_);
+}
+
+void App::storage_found(StorageAction action, ui::Feedback &feedback)
+{
+    usb_drives_ = shared_.model.usb_drives();
     if (usb_drives_.empty())
     {
         remote_notice(tr("Connect a readable USB drive, then try again."));
@@ -509,6 +514,7 @@ void App::show_tab(int index, bool glide)
 
 void App::tab_changed()
 {
+    storage_wanted_ = StorageAction::none; // its screen was left
     static_assert(kVod == ViewState::on_demand_tab);
     if (tabs_.active() != kVod)
         shared_.model.set_vod_overview(false);
@@ -895,11 +901,11 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
             shared_.model.parental_action(actions[form_.changed_id() - kRowParentPin]);
         }
         else if (event == ui::Event::activated && form_.changed_id() == kRowBackup)
-            open_storage(StorageAction::backup, feedback);
+            open_storage(StorageAction::backup);
         else if (event == ui::Event::activated && form_.changed_id() == kRowRestore)
-            open_storage(StorageAction::restore, feedback);
+            open_storage(StorageAction::restore);
         else if (event == ui::Event::activated && form_.changed_id() == kRowReport)
-            open_storage(StorageAction::report, feedback);
+            open_storage(StorageAction::report);
         else if (event == ui::Event::activated && form_.changed_id() == kRowShare)
         {
             stop_preview();
@@ -1007,6 +1013,14 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
         input.held = swap(input.held);
         input.stick_x = -input.stick_x;
     }
+    // Looking for the drives: Back gives it up, and nothing else is taken meanwhile.
+    if (storage_wanted_ != StorageAction::none)
+    {
+        if (input.is_pressed(Action::back) || input.is_pressed(Action::menu) ||
+            shared_.model.closes() != storage_closes_)
+            storage_wanted_ = StorageAction::none;
+        input = {};
+    }
     if (storage_busy_)
     {
         shared_.clock += dt;
@@ -1048,6 +1062,13 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     {
         const diag::FramePart timed(diag::FramePhase::poll);
         model.poll();
+    }
+    if (storage_wanted_ != StorageAction::none && model.usb_scanned(storage_scan_))
+    {
+        if (model.usb_scanned_root() != usb_root_) // another root's since: again
+            storage_scan_ = model.scan_usb(usb_root_);
+        else
+            storage_found(std::exchange(storage_wanted_, StorageAction::none), feedback);
     }
     for (const Notice &notice : model.take_notices())
     {
@@ -1774,6 +1795,15 @@ void App::draw(Frame &frame, bool themed) const
     update_.draw(over);
     storage_dialog_.draw(over);
     share_sheet_.draw(over);
+    if (storage_wanted_ != StorageAction::none)
+    {
+        over.list.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::night.with_alpha(0.94f));
+        ui::text(over.list, over.fonts.semibold, tr("Looking for USB drives…"), kWidth / 2, 490, 40,
+                 shared_.theme.text, gfx::Align::center);
+        ui::text(over.list, over.fonts.regular, tr("Press Circle to cancel."), kWidth / 2, 555, 26,
+                 shared_.theme.text_muted, gfx::Align::center);
+        over.list.arc(kWidth / 2, 635, 22, 4, shared_.clock * 4, 2.2f, tone::accent);
+    }
     if (storage_busy_)
     {
         over.list.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::night.with_alpha(0.94f));

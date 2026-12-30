@@ -111,6 +111,11 @@ jobs::Admit Model::admit(const jobs::Job &job, const jobs::View &view)
         return network_free() && view.stopping(JobClass::guide) == 0 && guide_retired_.empty()
                    ? Admit::start
                    : Admit::wait;
+    case JobClass::guide_load:
+        // M1: the saved guide is read from its file once no list or search is wanted.
+        return home_waiting_ || vod_.busy() || vod_.requested() || search_busy() || search_pending()
+                   ? Admit::wait
+                   : Admit::start;
     case JobClass::address_check:
         // poll_probe's gate before the scheduler: a queued check holds nothing back. One let go
         // is reported first (reap_probe), or next_probe() could hand out its address again.

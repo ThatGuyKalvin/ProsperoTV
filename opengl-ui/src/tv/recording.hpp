@@ -25,6 +25,7 @@ class ProgrammeJobs
     ~ProgrammeJobs();
     bool open(const std::string &path);
     bool close();
+    // From memory: the file is read again only after a write of this object's.
     std::vector<ProgrammeJob> list() const;
     bool save(ProgrammeJob &job);
     bool finish(std::int64_t id, int state, const std::string &result);
@@ -33,7 +34,11 @@ class ProgrammeJobs
     bool remove(std::int64_t id);
 
   private:
+    // False when the read did not go through to the end (BUSY): nothing of it is kept.
+    bool read(std::vector<ProgrammeJob> *rows) const;
     sqlite3 *db_ = nullptr;
+    mutable std::vector<ProgrammeJob> rows_;
+    mutable bool read_ = false;
 };
 struct RecordingInput
 {

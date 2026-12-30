@@ -69,6 +69,7 @@ enum class ModelStatus : std::uint8_t
     guide_not_saved,
     guide_failed_saved,
     guide_failed,
+    guide_unreadable, // the saved guide's read did not start, three times
     guide_none,
     guide_downloading,
     // The source check.
@@ -250,6 +251,8 @@ enum class NoticeCode : std::uint8_t
     pin_saved,
     pin_refused,
     picture_closing,
+    saving_channel_list,
+    categories_locked,
     count,
 };
 

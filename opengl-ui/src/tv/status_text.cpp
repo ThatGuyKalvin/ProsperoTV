@@ -63,6 +63,7 @@ const Key<ModelStatus> kModel[] = {
     {ModelStatus::guide_not_saved, "Guide loaded, but could not be saved."},
     {ModelStatus::guide_failed_saved, "Guide update failed. Showing the saved programmes."},
     {ModelStatus::guide_failed, "The programme guide could not be downloaded."},
+    {ModelStatus::guide_unreadable, "Couldn't read the saved programmes."},
     {ModelStatus::guide_none, "This source has not supplied a programme guide."},
     {ModelStatus::guide_downloading, "Downloading the programme guide"},
     {ModelStatus::check_idle, "Checks visible live channels only"},
@@ -323,6 +324,9 @@ const NoticeKey kNotice[] = {
      "Check the PIN and available storage. Five failed attempts require a 30-second wait."},
     {NoticeCode::picture_closing, "The previous picture is still closing",
      "Choose the channel again in a moment."},
+    {NoticeCode::saving_channel_list, "Saving the channel list…", nullptr},
+    {NoticeCode::categories_locked, "Category settings could not be read",
+     "Locked categories stay locked until they can be read."},
 };
 
 template <class Code, std::size_t N> const char *find(const Key<Code> (&table)[N], Code code)

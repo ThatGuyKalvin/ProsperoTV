@@ -3,9 +3,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "host_platform.hpp"
 #include "iptv_catalog.h"
+#include "iptv_store.h"
+#include "iptv_xtream.h"
+#include "host_preview.hpp"
 #include "tv/diag.hpp"
 #include "tv/guide.hpp"
 #include "tv/model.hpp"
+#include "tv/recording.hpp"
+#include "tv/source_check.hpp"
 #include "tv/platform.hpp"
 #include "tv/workers.hpp"
 #include "ui_thread_check.hpp"
@@ -16,6 +21,9 @@
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -180,6 +188,129 @@ TEST_F(UiThread, AViolationInAMemberDestructorFailsTheTest)
     for (const auto &violation : earlier)
         ADD_FAILURE() << "the UI thread waited: " << ptv::jobs::name(violation.what) << " at "
                       << violation.site;
+}
+
+// O1: of the menu's disk work only the source switch's reads are left on the UI thread (L4):
+// a source chosen, a refresh taken in, back from playback, and the channel history (§6, pinned
+// until L4's single library writer). The guide, the counts, another source's recording, the USB
+// scan and the check results are jobs'.
+TEST_F(UiThread, OnlyTheSourceSwitchStallsAreLeft)
+{
+    host::reset();
+    char pattern[] = "/tmp/prosperotv-stalls-XXXXXX";
+    const std::string dir = mkdtemp(pattern);
+    host::set_network(true, "");
+    const iptv::XtreamCredentials first{"https://provider.invalid", "user", "pass"};
+    const iptv::XtreamCredentials second{"https://second.invalid", "user", "pass"};
+    int number = 0;
+    const auto respond =
+        [&](const iptv::XtreamCredentials &account, std::string_view action, std::string_view body)
+    {
+        std::string url;
+        ASSERT_TRUE(iptv::BuildXtreamApiUrl(account, action, &url));
+        const auto path = dir + "/response" + std::to_string(number++);
+        std::ofstream(path, std::ios::binary) << body;
+        host::set_network_response(url, path);
+    };
+    const auto kind = iptv::SourceKind::Xtream;
+    std::string channel;
+    for (const auto &[row, account] : {std::pair{3, first}, std::pair{6, second}})
+    {
+        respond(account, "", R"({"user_info":{"auth":1}})");
+        respond(account, "get_live_categories", "[]");
+        respond(account, "get_live_streams", R"([{"stream_id":1,"name":"Channel one"}])");
+        respond(account, "get_vod_categories", "[]");
+        respond(account, "get_vod_streams", "[]");
+        respond(account, "get_series_categories", "[]");
+        respond(account, "get_series", "[]");
+        const auto live =
+            iptv::ParseExtendedM3u("#EXTM3U\n#EXTINF:-1,Channel one\nhttps://stream.invalid/1.ts\n",
+                                   iptv::XtreamSourceId(account));
+        ASSERT_EQ(iptv::SaveCatalog(ptv::SourcePaths::of(dir, row, kind).catalog, live),
+                  iptv::StoreStatus::ok);
+        if (row == 6)
+            channel = live[0].id;
+    }
+    {
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource one{3,
+                             2,
+                             "One",
+                             first.server_url,
+                             first.username,
+                             first.password,
+                             {},
+                             ptv::RefreshSchedule::manual};
+        ptv::SavedSource two{6,
+                             2,
+                             "Two",
+                             second.server_url,
+                             second.username,
+                             second.password,
+                             {},
+                             ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&one));
+        ASSERT_TRUE(library.save_source(&two));
+        ASSERT_TRUE(library.select_source(3));
+    }
+    // A recording of the other source's channel, on a drive that is not there.
+    const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+    host::set_unix_time(now);
+    {
+        ptv::ProgrammeJobs jobs;
+        ASSERT_TRUE(jobs.open(dir + "/prosperotv-programmes.sqlite3"));
+        ptv::ProgrammeJob job;
+        job.source = 6;
+        job.channel = channel;
+        job.title = "Programme";
+        job.start = static_cast<std::int64_t>(now) + 100;
+        job.end = job.start + 60;
+        job.recording = true;
+        job.drive = dir + "/mnt/usb0";
+        ASSERT_TRUE(jobs.save(job));
+    }
+    host::set_preview_probe(static_cast<int>(ptv::ProbeOutcome::missing), 404);
+    std::vector<std::string> sites;
+    ptv::jobs::watch_known_stalls(&sites);
+    {
+        ptv::Model model(dir);
+        model.set_usb_root(dir + "/mnt");
+        const auto until = [&](const std::function<bool()> &done)
+        {
+            return soon(
+                [&]
+                {
+                    model.poll();
+                    return done();
+                },
+                std::chrono::seconds(10));
+        };
+        const auto idle = [&]
+        { return !model.refreshing() && !model.guide_refreshing() && !model.reading(); };
+        ASSERT_TRUE(model.open()); // the list chosen: load_cache
+        ASSERT_TRUE(until(idle));
+        model.toggle_source_check();
+        ASSERT_TRUE(until([&] { return !model.checking_source() && idle(); }));
+        host::set_unix_time(now + 101);
+        ASSERT_TRUE(until([&] { return model.programme_jobs().front().state != 0 && idle(); }));
+        model.close();
+        ASSERT_TRUE(soon([&] { return model.settle(); }));
+        ASSERT_TRUE(model.open()); // back from playback: Model::open reads
+        ASSERT_TRUE(until(idle));
+        model.refresh(); // taken in: refresh adopt reads
+        ASSERT_TRUE(until(idle));
+        model.use_saved_source(6); // load_cache
+        ASSERT_TRUE(until(idle));
+        model.close();
+        ASSERT_TRUE(soon([&] { return model.settle(); }));
+    }
+    ptv::jobs::watch_known_stalls(nullptr);
+    std::sort(sites.begin(), sites.end());
+    EXPECT_EQ(sites, (std::vector<std::string>{"Model::open reads", "load_cache",
+                                               "observe_channels", "refresh adopt reads"}));
+    host::reset();
+    std::filesystem::remove_all(dir);
 }
 
 TEST(UiThreadDeathTest, AnAbortWritesItsLineAndRunsTheHookFirst)
@@ -537,6 +668,17 @@ TEST_F(Scheduler, ACancelledQueuedJobEndsUnrun)
     EXPECT_FALSE(job->ran());
     EXPECT_FALSE(job->queued());
     EXPECT_EQ(jobs.stats().queued, 0u);
+    EXPECT_EQ(jobs.alive(), 0u);
+    EXPECT_TRUE(host::started_threads().empty());
+}
+
+TEST_F(Scheduler, RunNowAfterShutdownEndsUnrun)
+{
+    jobs.shutdown();
+    auto job = std::make_shared<Fake>();
+    jobs.run_now(job);
+    EXPECT_TRUE(job->ended());
+    EXPECT_FALSE(job->ran());
     EXPECT_EQ(jobs.alive(), 0u);
     EXPECT_TRUE(host::started_threads().empty());
 }

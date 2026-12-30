@@ -235,7 +235,8 @@ class App
     void draw_hints(ui::Canvas &canvas) const;
     void draw_intro(ui::Canvas &canvas) const;
     void step(const InputFrame &input, float dt, ui::Feedback &feedback);
-    void open_storage(StorageAction action, ui::Feedback &feedback);
+    void open_storage(StorageAction action);
+    void storage_found(StorageAction action, ui::Feedback &feedback);
     void storage_question(ui::Feedback &feedback);
 
     float idle_seconds_ = 0;
@@ -256,6 +257,8 @@ class App
     ui::Dialog storage_dialog_;
     std::string usb_root_ = "/mnt";
     std::vector<std::string> usb_drives_;
+    StorageAction storage_wanted_ = StorageAction::none;  // asked for; its scan runs
+    std::uint64_t storage_scan_ = 0, storage_closes_ = 0; // its scan; Model::closes() then
     std::size_t usb_choice_ = 0;
     StorageAction storage_action_ = StorageAction::none;
     StorageRequest storage_request_;

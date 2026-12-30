@@ -98,7 +98,8 @@ class VodTest : public UiThreadChecked
         for (int i = 0; i < 500; ++i)
         {
             model.poll();
-            if (!model.vod().busy() && !model.vod().requested() && !model.refreshing())
+            if (!model.vod().busy() && !model.vod().requested() && !model.refreshing() &&
+                !model.reading())
                 return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -504,13 +505,14 @@ TEST_F(VodTest, SourceCountsCoverChannelsFilmsAndShows)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     ASSERT_FALSE(model.search_loading()) << model.search_status();
-    model.poll();
+    ASSERT_TRUE(settle(model));
     EXPECT_EQ(model.counts().movies, 2u);
     EXPECT_EQ(model.counts().shows, 1u);
     model.close();
     // The saved lists count on the next start, without being read in full.
     ptv::Model again(dir);
     ASSERT_TRUE(again.open());
+    ASSERT_TRUE(settle(again));
     EXPECT_EQ(again.counts().movies, 2u);
     EXPECT_EQ(again.counts().shows, 1u);
     again.close();

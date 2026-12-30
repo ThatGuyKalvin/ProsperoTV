@@ -129,7 +129,10 @@ void Model::refresh_counts(bool inspect)
         if (channel.media_kind == iptv::MediaKind::live)
             ++counts_.channels;
     if (!vod_.available() || active_source_ == iptv::SourceKind::Custom)
-        counts_due_ = {}; // no list files: nothing to count later
+    {
+        drop_count(VodKind::movies); // no list files: nothing to count later
+        drop_count(VodKind::series);
+    }
     if (!vod_.available())
     {
         counts_.movies.reset();
@@ -149,33 +152,71 @@ void Model::refresh_counts(bool inspect)
     count_saved(VodKind::movies);
     count_saved(VodKind::series);
 }
-// Xtream lists are counted from their saved files, so a long list is never read for it. One in
-// use is asked again by poll(), once a second at most.
+// A saved list's title count, without reading its rows, once no save holds the file.
+struct Model::CountJob final : jobs::Job
+{
+    CountJob() : Job(jobs::JobClass::counts)
+    {
+    }
+    std::string file;
+    std::uint64_t source = 0;
+    CacheGate *gate = nullptr;
+    // The answer, read once ended. Not finished: cut short (a close, an interrupt), asked again.
+    std::optional<unsigned> count;
+    bool finished = false;
+    void run() override
+    {
+        const Resource turn(*this);
+        const CacheTurn held(gate, file, [this] { return cancelled() || interrupted(); });
+        if (!held || !checkpoint(jobs::point::read_open) || interrupted())
+            return;
+        iptv::StoreReport report;
+        std::uint64_t saved = 0;
+        if (iptv::InspectCatalog(file, &report, &saved) == iptv::StoreStatus::ok &&
+            report.catalog_version >= 5 && saved == source)
+            count = static_cast<unsigned>(report.records);
+        finished = true;
+    }
+};
+// Xtream lists are counted from their saved files, so a long list is never read for it. Unknown
+// until its job has ended.
 void Model::count_saved(VodKind kind)
 {
-    auto &due = counts_due_[static_cast<std::size_t>(kind)];
-    auto &count = kind == VodKind::movies ? counts_.movies : counts_.shows;
-    const auto file = vod_.cache_file(kind);
-    due = !cache_gate_.try_acquire(file);
-    if (due)
+    drop_count(kind);
+    (kind == VodKind::movies ? counts_.movies : counts_.shows).reset();
+    auto job = std::make_shared<CountJob>();
+    job->file = vod_.cache_file(kind);
+    job->source = source_id(active_source_);
+    job->gate = &cache_gate_;
+    count_jobs_[static_cast<std::size_t>(kind)] = job;
+    jobs_.submit(std::move(job), {vod_.cache_file(kind)});
+}
+void Model::drop_count(VodKind kind)
+{
+    put_away(std::exchange(count_jobs_[static_cast<std::size_t>(kind)], {}));
+}
+// Only a count of the list chosen now.
+void Model::take_counts()
+{
+    for (const auto kind : {VodKind::movies, VodKind::series})
     {
-        count.reset();
-        counts_retry_us_ = platform::monotonic_us() + 1000000u;
-        return;
+        auto &job = count_jobs_[static_cast<std::size_t>(kind)];
+        if (!job || !job->ended())
+            continue;
+        const bool current =
+            job->file == vod_.cache_file(kind) && job->source == source_id(active_source_);
+        if (current && (!job->ran() || !job->finished))
+        {
+            count_saved(kind); // cut short: not a count
+            continue;
+        }
+        if (current)
+        {
+            (kind == VodKind::movies ? counts_.movies : counts_.shows) = job->count;
+            ++revision_;
+        }
+        put_away(std::exchange(job, {}));
     }
-    iptv::StoreReport report;
-    std::uint64_t source = 0;
-    const auto status = [&]
-    {
-        const jobs::KnownStall known("count_saved");
-        const jobs::DiskScope disk(jobs::Disk::bulk, "count_saved");
-        return iptv::InspectCatalog(file, &report, &source);
-    }();
-    cache_gate_.release(file);
-    count = status == iptv::StoreStatus::ok && report.catalog_version >= 5 &&
-                    source == source_id(active_source_)
-                ? std::optional<unsigned>(static_cast<unsigned>(report.records))
-                : std::nullopt;
 }
 // A list one library saved is counted, and old in every other that holds it.
 void Model::take_saved_lists()
@@ -189,7 +230,7 @@ void Model::take_saved_lists()
                 list.source_id != source_id(active_source_))
                 continue;
             (list.kind == VodKind::movies ? counts_.movies : counts_.shows) = list.titles;
-            counts_due_[static_cast<std::size_t>(list.kind)] = false;
+            drop_count(list.kind); // newer than what it reads
             saved_closing_[static_cast<std::size_t>(list.kind)] = true;
             for (auto *other : libraries)
                 if (other != library)
@@ -227,7 +268,7 @@ ModelStatus Model::search_empty() const
         return ModelStatus::search_wait_shows;
     if (search_loading())
         return ModelStatus::search_wait_sources;
-    if (guide_refreshing() || guide_load_due_)
+    if (guide_refreshing() || guide_load_)
         return ModelStatus::search_wait_guide;
     return ModelStatus::search_no_matches;
 }
@@ -305,11 +346,12 @@ void Model::poll_discovery()
         saved.kind = source.kind;
         saved.name = source.name;
         saved.fingerprint = saved_fingerprint(source);
-        saved.hidden = library_.hidden_categories(saved.fingerprint);
+        // A category read that fails shows none of the source (fail closed).
+        const bool read = library_.read_hidden_categories(saved.fingerprint, &saved.hidden) &&
+                          library_.read_category_rules(saved.fingerprint, &saved.rules);
         saved.hidden_channels = library_.hidden_channels(saved.fingerprint);
-        saved.rules = library_.category_rules(saved.fingerprint);
         saved.names = library_.channel_names(saved.fingerprint);
-        saved.valid = parental_.valid() && library_.ready();
+        saved.valid = parental_.valid() && library_.ready() && read;
         saved.parental = parental_.enabled();
         saved.kids = parental_.kids_only();
         saved.unlocked = parental_.unlocked();
@@ -484,9 +526,9 @@ void Model::DiscoveryJob::run()
 Model::DiscoverySource Model::discovery_policy(std::uint64_t source) const
 {
     DiscoverySource policy;
-    policy.hidden = library_.hidden_categories(source);
+    policy.valid = library_.read_hidden_categories(source, &policy.hidden) &&
+                   library_.read_category_rules(source, &policy.rules);
     policy.hidden_channels = library_.hidden_channels(source);
-    policy.rules = library_.category_rules(source);
     return policy;
 }
 
@@ -521,7 +563,7 @@ bool Model::discovery_allowed(const DiscoveryMatch &match, const DiscoverySource
     category(match.item.group_title);
     for (const auto &group : match.item.alternate_group_titles)
         category(group);
-    return visible && !policy->hidden_channels.contains(match.item.id) &&
+    return policy->valid && visible && !policy->hidden_channels.contains(match.item.id) &&
            (!parental_.enabled() ||
             (parental_.kids_only() ? kids && !adult : !adult || parental_.unlocked()));
 }
@@ -568,9 +610,11 @@ bool Model::activate_search_result(const SearchResult &result)
     {
         const auto at = catalog_.Find(result.id);
         const auto programmes = guide().programmes(result.id);
+        // Its guide is still being read: the match was found in that file.
         return at != iptv::Catalog::npos && channel_visible(at) &&
-               std::any_of(programmes.begin(), programmes.end(),
-                           [&](const Programme &p) { return p.start == result.programme_start; });
+               (guide_load_ != nullptr ||
+                std::any_of(programmes.begin(), programmes.end(),
+                            [&](const Programme &p) { return p.start == result.programme_start; }));
     }
     if (!search_vod_allowed(item))
         return false;

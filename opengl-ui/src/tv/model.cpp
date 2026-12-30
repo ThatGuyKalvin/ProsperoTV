@@ -163,10 +163,11 @@ Model::Model(std::string data_dir, std::string cache_dir)
 Model::~Model()
 {
     const jobs::AllowBlocking teardown("~Model");
-    source_check_.stop();
+    cancel_source_check();
     recorder_.cancel();
     release_workers();
     jobs_.shutdown();
+    write_check_batches();
     // Every job has ended. What this puts away goes to the free worker, which ~Scheduler waits
     // for.
     (void)settle_closing();
@@ -175,6 +176,7 @@ Model::~Model()
 void Model::shutdown()
 {
     jobs_.shutdown();
+    write_check_batches(); // what the check had not handed to a job yet
 }
 
 std::string Model::path(const char *name) const
@@ -377,12 +379,15 @@ bool Model::open()
         // The catalog is still in memory: only what the last channel changed
         // is read again.
         {
+            // Back from playback, until L4 gives it a loading state.
             const jobs::KnownStall known("Model::open reads");
-            const jobs::DiskScope disk(jobs::Disk::bulk, "LoadPlaybackResults");
-            (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"),
-                                            catalog_.source_id, &catalog_);
+            {
+                const jobs::DiskScope disk(jobs::Disk::bulk, "LoadPlaybackResults");
+                (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"),
+                                                catalog_.source_id, &catalog_);
+            }
+            load_source_checks("Model::open reads");
         }
-        load_source_checks();
         mark_visibility();
         mark_lists();
         recount_groups();
@@ -421,6 +426,8 @@ bool Model::open()
 
 void Model::close()
 {
+    ++closes_;
+    clear_usb_waits(); // no import or source switch in playback
     cancel_source_check();
     (void)viewing_tick(false);
     clear_pin();
@@ -463,6 +470,7 @@ void Model::close()
 bool Model::settle()
 {
     jobs_.poll();
+    pump_check_flushes(); // the closing check's results, written on through playback
     return settle_closing();
 }
 // Once what close() cut has ended: a refresh that saved is read at the next open, and the lists
@@ -570,7 +578,10 @@ void Model::begin_storage()
 bool Model::poll_storage()
 {
     (void)settle();
-    if (jobs_.alive() == 0 && !removing_files()) // a removal still queued counts
+    // A removal still queued counts, and check results not yet written. A USB scan let go for a
+    // drive that does not answer does not: it reads no file of the app's.
+    const unsigned slow = usb_slow_alive() ? 1u : 0u;
+    if (jobs_.alive() == slow && !removing_files() && !check_flush_ && check_batches_.empty())
         return true;
     if (const auto now = platform::monotonic_us(); now - storage_logged_us_ >= 5000000u)
     {
@@ -588,8 +599,8 @@ void Model::cancel_storage()
             restart_recording_ = cut;
         else if (programme_on(cut))
             (void)programme_jobs_.restart(cut);
-        next_job_check_ = 0;
     }
+    next_job_check_ = 0; // and what came due meanwhile is looked at now
     storage_wait_ = false;
     jobs_.hold_admission(false);
     (void)open();
@@ -621,6 +632,18 @@ bool Model::close_for_storage()
 void Model::poll()
 {
     const diag::Section timed("frame: model poll");
+    if (observe_due_) // a frame has said "Saving the channel list…"
+    {
+        observe_history();
+        recount_groups();
+        rebuild_visible();
+    }
+    if (categories_unread_ && platform::monotonic_us() >= next_category_read_us_)
+    {
+        read_category_settings(); // locked until it reads
+        if (!categories_unread_)
+            parental_changed();
+    }
     poll_programme_jobs();
     poll_source_check();
     check_sleep_timer();
@@ -646,20 +669,9 @@ void Model::poll()
     poll_discovery();
     poll_refetch();
     poll_libraries();
+    poll_reads(); // before poll_guide, which waits for the saved guide
     if (!home_waiting_ && !vod_.busy() && !vod_.requested() && !search_busy() && !search_pending())
         poll_guide();
-    // As poll_guide: not while a list or a search is wanted or read.
-    if (guide_load_due_ && !home_waiting_ && !vod_.busy() && !vod_.requested() && !search_busy() &&
-        !search_pending())
-    {
-        load_guide();
-        if (!guide_load_due_)
-            rebuild_visible();
-    }
-    if ((counts_due_[0] || counts_due_[1]) && platform::monotonic_us() >= counts_retry_us_)
-        for (const auto kind : {VodKind::movies, VodKind::series})
-            if (counts_due_[static_cast<std::size_t>(kind)])
-                count_saved(kind);
     const auto now = platform::unix_time();
     if (catalog_loaded_ && !home_waiting_ && !refreshing() && !vod_.busy() && !searching_ &&
         now >= next_schedule_check_)
@@ -856,36 +868,42 @@ void Model::poll_refetch()
 void Model::load_cache()
 {
     const diag::Section timed("frame: saved channel list read");
-    const jobs::KnownStall known("load_cache");
     stop_guide();
     drop_unsaved_guide();
     guide_ = {};
     guide_status_ = ModelStatus::none; // until this source's saved guide is read
-    guide_load_due_ = false;
+    drop_guide_load();
+    guide_reread_us_ = guide_unrun_ = 0;
+    guide_read_after_save_ = false;
     guide_status_due_ = true;
     next_guide_check_ = 0;
     const std::uint64_t wanted = source_id(active_source_);
-    iptv::Catalog cached;
-    iptv::StoreReport report;
-    const iptv::StoreStatus status = [&]
     {
-        const jobs::DiskScope disk(jobs::Disk::bulk, "LoadCatalog");
-        return iptv::LoadCatalog(paths().catalog, &cached, {}, &report);
-    }();
-    catalog_loaded_ = status == iptv::StoreStatus::ok && report.catalog_version >= 5 &&
-                      cached.source_id == wanted && !cached.empty() &&
-                      active_source_ != iptv::SourceKind::BuiltIn;
-    playlist_cache_needs_refresh_ =
-        catalog_loaded_ && active_source_ == iptv::SourceKind::Custom && report.catalog_version < 6;
-    catalog_ = catalog_loaded_ ? std::move(cached) : iptv::Catalog{};
-    saved_unix_ = catalog_loaded_ ? report.saved_unix : 0;
-    if (catalog_loaded_)
-    {
-        const jobs::DiskScope disk(jobs::Disk::bulk, "LoadPlaybackResults");
-        (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"), wanted,
-                                        &catalog_);
+        // The source switch's reads, until L4 gives it a loading state.
+        const jobs::KnownStall known("load_cache");
+        iptv::Catalog cached;
+        iptv::StoreReport report;
+        const iptv::StoreStatus status = [&]
+        {
+            const jobs::DiskScope disk(jobs::Disk::bulk, "LoadCatalog");
+            return iptv::LoadCatalog(paths().catalog, &cached, {}, &report);
+        }();
+        catalog_loaded_ = status == iptv::StoreStatus::ok && report.catalog_version >= 5 &&
+                          cached.source_id == wanted && !cached.empty() &&
+                          active_source_ != iptv::SourceKind::BuiltIn;
+        playlist_cache_needs_refresh_ = catalog_loaded_ &&
+                                        active_source_ == iptv::SourceKind::Custom &&
+                                        report.catalog_version < 6;
+        catalog_ = catalog_loaded_ ? std::move(cached) : iptv::Catalog{};
+        saved_unix_ = catalog_loaded_ ? report.saved_unix : 0;
+        if (catalog_loaded_)
+        {
+            const jobs::DiskScope disk(jobs::Disk::bulk, "LoadPlaybackResults");
+            (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"), wanted,
+                                            &catalog_);
+        }
+        load_source_checks("load_cache");
     }
-    load_source_checks();
     const bool own = active_source_ != iptv::SourceKind::BuiltIn;
     health_[static_cast<unsigned>(active_source_)] = catalog_loaded_ ? SourceHealth::cached
                                                      : own           ? SourceHealth::saved
@@ -896,6 +914,79 @@ void Model::load_cache()
         load_guide();
     }
     adopt_catalog(true);
+}
+
+// Takes in what the disk jobs read, each once it has ended.
+void Model::poll_reads()
+{
+    take_guide_load();
+    take_counts();
+    take_usb_scan();
+}
+bool Model::reading() const
+{
+    return observe_due_ || guide_load_ || guide_read_frames_ > 0 || count_jobs_[0] ||
+           count_jobs_[1] || lookup_ || usb_scan_ || check_flush_ || !check_batches_.empty();
+}
+
+// New live channels noted as seen, then the history read by catalog position; only when the
+// channel set or order changed. Pinned on the UI thread (§6): its exit is L4's single library
+// writer (4e2).
+void Model::observe_history()
+{
+    const auto mix = [](std::uint64_t value)
+    {
+        value += 0x9e3779b97f4a7c15ull;
+        value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ull;
+        value = (value ^ (value >> 27)) * 0x94d049bb133111ebull;
+        return value ^ (value >> 31);
+    };
+    std::uint64_t set = 0, order = 1469598103934665603ull, live = 0;
+    for (std::size_t i = 0; i < catalog_.size(); ++i)
+    {
+        const auto channel = catalog_[i];
+        std::uint64_t id = 1469598103934665603ull;
+        for (const char c : channel.id)
+            id = (id ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+        order = mix(order ^ id);
+        if (channel.media_kind == iptv::MediaKind::live)
+        {
+            set += mix(id); // the same in any order
+            ++live;
+        }
+    }
+    const auto source = static_cast<std::uint64_t>(selected_source_id_);
+    set = mix(set ^ mix(live) ^ mix(source + 1)) | 1;
+    order = mix(order ^ mix(source + 1)) | 1;
+    if (set == observed_set_ && order == observed_order_)
+    {
+        observe_due_ = false;
+        return;
+    }
+    if (set != observed_set_ && live >= kSlowObserve && !observe_due_)
+    {
+        // A long write: one frame says so first (poll() does it next).
+        observe_due_ = true;
+        announce(Level::busy, NoticeCode::saving_channel_list, {}, 2);
+        if (!channel_history_.empty()) // by the old catalog's positions
+            jobs_.dispose(
+                std::make_shared<const std::vector<ChannelHistory>>(std::move(channel_history_)));
+        channel_history_.clear();
+        ++revision_;
+        return;
+    }
+    observe_due_ = false;
+    const jobs::KnownStall known("observe_channels");
+    bool noted = set == observed_set_;
+    if (!noted)
+        noted = catalog_.empty() ||
+                library_.observe_channels(selected_source_id_, catalog_, platform::unix_time());
+    if (!channel_history_.empty())
+        jobs_.dispose(
+            std::make_shared<const std::vector<ChannelHistory>>(std::move(channel_history_)));
+    channel_history_ = library_.channel_history(selected_source_id_, catalog_);
+    observed_set_ = noted && library_.ready() ? set : 0;
+    observed_order_ = observed_set_ != 0 ? order : 0;
 }
 
 // The catalog and its index are new: everything counted from them follows.
@@ -912,14 +1003,8 @@ void Model::adopt_catalog(bool inspect)
     search_movies_.playlist_updated();
     search_shows_.playlist_updated();
     refresh_counts(inspect);
-    {
-        const jobs::KnownStall known("observe_channels");
-        if (!catalog_.empty())
-            (void)library_.observe_channels(selected_source_id_, catalog_, platform::unix_time());
-        channel_history_ = library_.channel_history(selected_source_id_, catalog_);
-    }
-    hidden_categories_ = library_.hidden_categories(source_id(active_source_));
-    category_rules_ = library_.category_rules(source_id(active_source_));
+    observe_history();
+    read_category_settings();
     folder_channels_ = library_.folder_channels(folder_);
     if (!provider_category_.empty() &&
         std::none_of(index_.provider_categories.begin(), index_.provider_categories.end(),
@@ -1465,10 +1550,10 @@ void Model::report_watch(std::string_view channel_id)
         return;
     if (library_.record_watch(selected_source_id_, channel_id))
     {
-        {
-            const jobs::KnownStall known("channel_history");
-            channel_history_ = library_.channel_history(selected_source_id_, catalog_);
-        }
+        // As the row now reads (record_watch's UPDATE), without reading it again.
+        if (index < channel_history_.size())
+            channel_history_[index].watches =
+                std::min<std::int64_t>(channel_history_[index].watches + 1, 2147483647);
         recount_groups();
         rebuild_visible();
     }
@@ -2320,12 +2405,15 @@ void Model::consume_refresh()
         catalog_error_ = {};
         saved_unix_ = job.saved ? platform::unix_time() : 0;
         {
-            const jobs::KnownStall known("consume_refresh reads");
-            const jobs::DiskScope disk(jobs::Disk::bulk, "LoadPlaybackResults");
-            (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"),
-                                            catalog_.source_id, &catalog_);
+            // Taking in a refresh, until L4 gives it a loading state.
+            const jobs::KnownStall known("refresh adopt reads");
+            {
+                const jobs::DiskScope disk(jobs::Disk::bulk, "LoadPlaybackResults");
+                (void)iptv::LoadPlaybackResults(path("prosperotv-playback-history.sqlite3"),
+                                                catalog_.source_id, &catalog_);
+            }
+            load_source_checks("refresh adopt reads");
         }
-        load_source_checks();
         adopt_catalog(false);
         next_guide_check_ = 0;
         if (has_failure_)

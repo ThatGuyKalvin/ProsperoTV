@@ -61,6 +61,32 @@ int Model::category_rule(std::string_view category, bool inherited) const
     }
     return result;
 }
+// An error keeps what was read for this source before. With nothing read for it yet, every
+// category counts as locked until a read succeeds, and that is said once.
+void Model::read_category_settings()
+{
+    const auto source = source_id(active_source_);
+    auto rules = source == category_source_ ? category_rules_ : std::map<std::string, int>{};
+    auto hidden =
+        source == category_source_ ? hidden_categories_ : std::unordered_set<std::string>{};
+    if (library_.read_category_rules(source, &rules) &&
+        library_.read_hidden_categories(source, &hidden))
+    {
+        category_rules_ = std::move(rules);
+        hidden_categories_ = std::move(hidden);
+        category_source_ = source;
+        categories_unread_ = categories_told_ = false;
+        return;
+    }
+    next_category_read_us_ = platform::monotonic_us() + 1000000u;
+    if (source == category_source_)
+        return; // the last good settings stand
+    category_rules_.clear();
+    hidden_categories_.clear();
+    categories_unread_ = true;
+    if (!std::exchange(categories_told_, true))
+        announce(Level::warning, NoticeCode::categories_locked, {}, 6);
+}
 bool Model::content_allowed(const iptv::ChannelView &channel) const
 {
     const std::lock_guard lock(viewing_mutex_);
@@ -68,6 +94,8 @@ bool Model::content_allowed(const iptv::ChannelView &channel) const
         return false;
     if (!parental_.enabled())
         return true;
+    if (categories_unread_) // every category locked (read_category_settings)
+        return !parental_.kids_only() && parental_.unlocked();
     bool adult = channel.adult;
     bool kids = false;
     const auto category = [&](std::string_view name)
@@ -96,10 +124,18 @@ bool Model::vod_allowed(unsigned index) const
 }
 bool Model::set_category_rule(std::string_view category, int rule)
 {
+    const auto source = source_id(active_source_);
     if (!parental_.enabled() || !require_parent() ||
-        !library_.set_category_rule(source_id(active_source_), category, rule))
+        !library_.set_category_rule(source, category, rule))
         return false;
-    category_rules_ = library_.category_rules(source_id(active_source_));
+    if (source == category_source_) // written: it stands even if the read back fails
+    {
+        if (rule == 0)
+            category_rules_.erase(std::string(category));
+        else
+            category_rules_[std::string(category)] = rule;
+    }
+    read_category_settings();
     parental_changed();
     return true;
 }

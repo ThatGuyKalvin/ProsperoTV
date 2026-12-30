@@ -142,6 +142,8 @@ void BrowseScreen::show(bool favorites)
     const int position = model.position_of(model.view.focused_channel);
     grid_.set_count(static_cast<int>(model.visible_count()));
     grid_.set_focus(std::max(position, 0), true);
+    // Kept when the list changes before the first frame (a history read taken in).
+    focused_id_ = position >= 0 ? model.view.focused_channel : std::string();
     seen_revision_ = model.revision();
     has_previous_ = false;
     swap_.running = false;

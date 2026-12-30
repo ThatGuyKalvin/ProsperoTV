@@ -104,6 +104,8 @@ struct Violation
 std::vector<Violation> take_violations();
 // Every KnownStall site met on the UI thread so far, once each, in order.
 std::vector<std::string> known_stalls_seen();
+// Tests: each KnownStall site met from now on, once each, is added to `sites`; nullptr stops.
+void watch_known_stalls(std::vector<std::string> *sites);
 
 // A point a worker passes, for tests to hold it at. No hook (the console): one relaxed load.
 using CheckpointHook = void (*)(const char *job, const char *point, std::uint64_t id,
@@ -347,8 +349,8 @@ class Scheduler
     Scheduler(const Scheduler &) = delete;
     Scheduler &operator=(const Scheduler &) = delete;
     std::uint64_t submit(std::shared_ptr<Job> job, std::vector<std::string> files = {});
-    // Starts at once: no admission, close() ignored.
-    void run_now(std::shared_ptr<Job> job);
+    // Starts at once: no admission, close() or a hold ignored. After shutdown() it ends unrun.
+    void run_now(std::shared_ptr<Job> job, std::vector<std::string> files = {});
     // Never waits. Queued: ended unrun. Running: let go, its requests cancelled. Ended: handed
     // to the free worker.
     void cancel(const std::shared_ptr<Job> &job);

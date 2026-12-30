@@ -7,6 +7,7 @@
 #include "iptv_store.h"
 #include "iptv_xtream.h"
 #include <gtest/gtest.h>
+#include <sqlite3.h>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -163,6 +164,31 @@ TEST_F(RecordingTest, PersistsSchedulesRejectsConflictsAndMarksInterruptedJobs)
     ASSERT_TRUE(jobs.remove(rows[0].id));
     EXPECT_EQ(jobs.list().size(), 1u);
 }
+// A read that another connection holds up is not kept: the next one finds the schedule.
+TEST_F(RecordingTest, ABusyReadDoesNotHideTheSchedule)
+{
+    const auto database = dir + "/jobs.sqlite3";
+    {
+        ptv::ProgrammeJobs jobs;
+        ASSERT_TRUE(jobs.open(database));
+        ptv::ProgrammeJob job;
+        job.source = 1;
+        job.channel = "a";
+        job.title = "Programme";
+        job.start = 1100;
+        job.end = 1200;
+        ASSERT_TRUE(jobs.save(job));
+    }
+    ptv::ProgrammeJobs jobs;
+    ASSERT_TRUE(jobs.open(database));
+    sqlite3 *other = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(database.c_str(), &other, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(other, "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr), SQLITE_OK);
+    EXPECT_TRUE(jobs.list().empty()); // BUSY
+    ASSERT_EQ(sqlite3_exec(other, "COMMIT", nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(other);
+    EXPECT_EQ(jobs.list().size(), 1u);
+}
 TEST_F(RecordingTest, ReminderFiresOnceAfterReopeningProfile)
 {
     std::ofstream(dir + "/list.m3u")
@@ -296,7 +322,14 @@ TEST_F(RecordingTest, AnAccountsNewAddressStillRecordsButANewPasswordDoesNot)
     {
         ptv::Model model(dir);
         EXPECT_TRUE(model.open());
-        model.poll_programme_jobs();
+        // The other source's list is read, and the drives scanned, on jobs.
+        for (int i = 0; i < 2000 && (model.programme_jobs().empty() ||
+                                     model.programme_jobs().back().state == 0);
+             ++i)
+        {
+            model.poll_programme_jobs();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         const auto jobs = model.programme_jobs();
         model.close();
         return jobs.empty() ? std::string() : jobs.back().result;

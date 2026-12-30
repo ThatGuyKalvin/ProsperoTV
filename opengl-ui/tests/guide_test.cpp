@@ -94,11 +94,20 @@ class GuideTest : public ::testing::Test
         for (int i = 0; i < 600; ++i)
         {
             model.poll();
-            if (!model.refreshing() && !model.guide_refreshing())
+            if (!model.refreshing() && !model.guide_refreshing() && !model.reading())
                 return;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         FAIL() << "Guide worker did not finish";
+    }
+    // Until the saved guide's job has been taken in; a download may follow.
+    static void read_saved(ptv::Model &model)
+    {
+        for (int i = 0; i < 600 && model.guide().count() == 0; ++i)
+        {
+            model.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
     }
     iptv::Catalog catalog;
     std::string dir;
@@ -328,6 +337,44 @@ TEST_F(GuideTest, GzipAndCacheRoundTripKeepTheLastGoodCopy)
     EXPECT_FALSE(wrong.finish());
 }
 
+// A read interrupted part way returns false and leaves the guide it had.
+TEST_F(GuideTest, AnInterruptedReadKeepsTheGuideItHad)
+{
+    std::string xml = "<tv><channel id=\"news\"><display-name>News Two</display-name></channel>";
+    for (int i = 0; i < 3000; ++i)
+    {
+        const auto at = static_cast<std::time_t>(now - 3600 + i * 60);
+        char start[32]{}, stop[32]{};
+        std::tm parts{};
+        gmtime_r(&at, &parts);
+        std::strftime(start, sizeof(start), "%Y%m%d%H%M%S +0000", &parts);
+        const auto end = at + 60;
+        gmtime_r(&end, &parts);
+        std::strftime(stop, sizeof(stop), "%Y%m%d%H%M%S +0000", &parts);
+        xml += std::string("<programme channel=\"news\" start=\"") + start + "\" stop=\"" + stop +
+               "\"><title>Item</title></programme>";
+    }
+    ptv::Guide big;
+    parse(big, xml + "</tv>");
+    ASSERT_GT(big.count(), 1000u);
+    ASSERT_TRUE(big.save(dir + "/cache.db"));
+    ptv::Guide kept;
+    parse(kept);
+    const auto had = kept.count();
+    struct Count
+    {
+        int calls = 0;
+    } count;
+    iptv::StoreControl control;
+    control.context = &count;
+    control.cancelled = [](void *context) { return ++static_cast<Count *>(context)->calls > 3; };
+    EXPECT_FALSE(kept.load(dir + "/cache.db", 42, &control));
+    EXPECT_GT(count.calls, 3); // stopped part way through the rows
+    EXPECT_EQ(kept.count(), had);
+    EXPECT_TRUE(kept.load(dir + "/cache.db", 42));
+    EXPECT_EQ(kept.count(), big.count());
+}
+
 TEST_F(GuideTest, PlaylistAndXtreamMetadataSurviveCatalogStorage)
 {
     ASSERT_EQ(catalog.guide_urls.size(), 1u);
@@ -482,15 +529,58 @@ TEST_F(GuideTest, AStaleSavedGuideIsShownAsSaved)
     {
         ptv::Model fresh(dir);
         ASSERT_TRUE(fresh.open());
+        settle(fresh); // read on a job
         EXPECT_EQ(fresh.guide_status(), ptv::status_text(ptv::ModelStatus::guide_up_to_date));
         fresh.close();
     }
     host::set_unix_time(static_cast<std::uint64_t>(now));
+    const auto download = host::hold({"iptv-guide", "start"}); // it would fail
     ptv::Model stale(dir);
     ASSERT_TRUE(stale.open());
+    read_saved(stale);
     EXPECT_EQ(stale.guide().count(), 5u);
     EXPECT_EQ(stale.guide_status(), ptv::status_text(ptv::ModelStatus::guide_saved));
+    host::release(download);
     stale.close();
+}
+
+// A source with no saved guide says nothing of it until a download does.
+TEST_F(GuideTest, NoSavedGuideHasNoStatusUntilADownload)
+{
+    const auto playlist = dir + "/list.m3u", xml = dir + "/guide.xml";
+    std::ofstream(playlist) << kPlaylist;
+    std::ofstream(xml) << kXml;
+    host::set_network(true, playlist);
+    host::add_playlist_source(dir);
+    host::set_network_response("https://guide.invalid/guide.xml.gz", xml);
+    {
+        ptv::Model model(dir);
+        ASSERT_TRUE(model.open());
+        settle(model);
+        ASSERT_EQ(model.guide().count(), 5u);
+        model.close();
+    }
+    int removed = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(dir))
+        if (entry.path().filename().string().find("guide") != std::string::npos &&
+            entry.path().extension() != ".xml")
+            removed += std::filesystem::remove(entry.path()) ? 1 : 0;
+    ASSERT_GT(removed, 0);
+    const auto list = host::hold({"iptv-catalog", "start"}); // the network stays the list's
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.refresh();
+    for (int i = 0; i < 600 && model.reading(); ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_FALSE(model.reading());
+    EXPECT_TRUE(model.refreshing());
+    EXPECT_EQ(model.guide().count(), 0u);
+    EXPECT_EQ(model.guide_status(), "");
+    host::release(list);
+    model.close();
 }
 
 // Once a download has said how the guide stands, reading its file again says nothing new.
@@ -536,6 +626,8 @@ TEST_F(GuideTest, ARereadAfterADownloadKeepsTheDownloadsStatus)
     model.vod().select(ptv::VodKind::movies); // holds back the guide download that follows
     ASSERT_TRUE(model.vod().busy() || model.vod().requested());
     ASSERT_TRUE(model.set_guide_url(model.selected_source_id(), "")); // re-reads the file
+    EXPECT_FALSE(model.guide_refreshing());
+    read_saved(model); // on a job
     EXPECT_FALSE(model.guide_refreshing());
     EXPECT_GT(model.guide().count(), 0u);
     EXPECT_EQ(model.guide_status(), downloaded);
@@ -910,6 +1002,7 @@ TEST_F(GuideTest, SavedSourceSearchAppliesInactiveProvidersOwnTiming)
     EXPECT_EQ(model.selected_source_id(), active);
     ASSERT_TRUE(model.activate_search_result(results[0]));
     EXPECT_EQ(model.selected_source_id(), 10);
+    settle(model); // its guide is read on a job
     ASSERT_EQ(model.guide().programmes(cached[0].id).size(), 1u);
     EXPECT_EQ(model.guide().programmes(cached[0].id)[0].start, now - 7200);
     model.close();

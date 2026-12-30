@@ -97,7 +97,7 @@ class ModelTest : public UiThreadChecked
         for (int i = 0; i < 400; ++i)
         {
             model.poll();
-            if (!model.refreshing())
+            if (!model.refreshing() && !model.reading())
                 return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -111,7 +111,7 @@ class ModelTest : public UiThreadChecked
         for (int i = 0; i < 36000; ++i)
         {
             model.poll();
-            if (!model.refreshing())
+            if (!model.refreshing() && !model.reading())
                 return true;
             if (most != nullptr && model.refresh_progress() > *most)
                 *most = model.refresh_progress();
@@ -746,7 +746,11 @@ TEST_F(ModelTest, AListOfMoreThanAHundredThousandChannelsIsBrowsedLikeAnyOther)
         EXPECT_EQ(model.refresh_progress(), 0u);
         EXPECT_EQ(host::delivered_bytes(), file_bytes);
         EXPECT_EQ(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::ready);
-        const std::vector<ptv::Notice> notices = model.take_notices();
+        std::vector<ptv::Notice> notices = model.take_notices();
+        // A list this long says it saves the channel history first, once.
+        EXPECT_EQ(std::erase_if(notices, [](const ptv::Notice &notice)
+                                { return notice.code == ptv::NoticeCode::saving_channel_list; }),
+                  1u);
         ASSERT_EQ(notices.size(), 1u);
         EXPECT_EQ(notices[0].body, "120,000 channels");
 
@@ -855,7 +859,10 @@ TEST_F(ModelTest, ASourceWithMoreChannelsThanTheAppHoldsKeepsItsFirstOnesAndSays
     EXPECT_EQ(model.health(iptv::SourceKind::Custom), ptv::SourceHealth::ready);
     // The download stopped where the catalog was full.
     EXPECT_LT(host::delivered_bytes(), fs::file_size(playlist_));
-    const std::vector<ptv::Notice> notices = model.take_notices();
+    std::vector<ptv::Notice> notices = model.take_notices();
+    EXPECT_EQ(std::erase_if(notices, [](const ptv::Notice &notice)
+                            { return notice.code == ptv::NoticeCode::saving_channel_list; }),
+              1u);
     ASSERT_EQ(notices.size(), 2u);
     EXPECT_EQ(notices[0].body, "250,000 channels");
     EXPECT_EQ(notices[1].level, ptv::Level::warning);

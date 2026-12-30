@@ -138,7 +138,6 @@ shared_io  -> common
 allow app.hpp -> backup.hpp x1  # USB backup dialog reads usb_drives() (audit 1.4)
 allow share_sheet.hpp -> backup.hpp x1  # share sheet builds the bundle itself (audit 1.4)
 allow share_sheet.hpp -> share_tls.hpp x1  # share sheet owns the TLS server thread (audit 1.4)
-allow sources_screen.cpp -> usb_playlist.hpp x1  # USB scan while building rows (audit 1.4)
 
 allow model.cpp -> i18n.hpp x1  # keyboard prompts; the IME leaves Model in L3/L5
 allow model_guide.cpp -> i18n.hpp x1  # keyboard prompts; the IME leaves Model in L3/L5
