@@ -94,6 +94,9 @@ source_identity     domain
 source_record       domain  # SavedSource and its plain records: no store or net includes
 status_codes        domain  # VodStatus, ModelStatus, NoticeCode, StatusLine
 guide               domain  # whole file: programmes, with their SQLite file for now
+title_keys          domain  # folding, words, norm_title, match_words, TMDB ids
+version_groups      domain  # the version guard and assign_groups()
+channel_copy        domain  # a live channel's copy key
 
 platform            infra
 workers             infra   # jobs, CacheGate
