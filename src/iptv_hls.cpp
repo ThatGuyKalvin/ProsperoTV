@@ -829,6 +829,32 @@ static iptv_hls_result_t fail(iptv_hls_playlist_t *playlist, iptv_hls_result_t r
 
 } // namespace
 
+iptv_hls_codec_t iptv::VideoCodec(std::string_view codec, uint32_t width, uint32_t height)
+{
+    if (codec.empty())
+        return IPTV_HLS_CODEC_UNKNOWN;
+    iptv_hls_variant_t variant{};
+    variant.compatible = 1;
+    variant.width = width;
+    variant.height = height;
+    const auto kind = parse_codecs({codec.data(), codec.size()}, &variant);
+    return variant.compatible ? kind : IPTV_HLS_CODEC_UNSUPPORTED;
+}
+
+bool iptv::QualityFits(const iptv_hls_quality_t &v, const iptv_hls_quality_t &preference)
+{
+    return !preference.bandwidth ||
+           (v.bandwidth <= preference.bandwidth &&
+            (!preference.width || (v.width && v.width <= preference.width)) &&
+            (!preference.height || (v.height && v.height <= preference.height)));
+}
+
+bool iptv::SameQuality(const iptv_hls_quality_t &a, const iptv_hls_quality_t &b)
+{
+    return a.bandwidth == b.bandwidth && a.width == b.width && a.height == b.height &&
+           a.codec == b.codec && a.video_range == b.video_range;
+}
+
 extern "C" void iptv_hls_default_limits(iptv_hls_limits_t *limits)
 {
     if (!limits)
@@ -1367,17 +1393,13 @@ extern "C" uint32_t iptv_hls_select_quality(const iptv_hls_playlist_t *playlist,
     for (uint32_t i = 0; i < playlist->variant_count; ++i)
     {
         const auto &v = playlist->variants[i];
-        if (v.bandwidth > quality->bandwidth ||
-            (quality->width && (!v.width || v.width > quality->width)) ||
-            (quality->height && (!v.height || v.height > quality->height)))
+        if (!iptv::QualityFits(iptv_hls_quality(&v), *quality))
             excluded |= UINT32_C(1) << i;
     }
     for (uint32_t i = 0; i < playlist->variant_count; ++i)
     {
         const auto &v = playlist->variants[i];
-        if (!(excluded & (UINT32_C(1) << i)) && v.bandwidth == quality->bandwidth &&
-            v.width == quality->width && v.height == quality->height && v.codec == quality->codec &&
-            v.video_range == quality->video_range &&
+        if (!(excluded & (UINT32_C(1) << i)) && iptv::SameQuality(iptv_hls_quality(&v), *quality) &&
             iptv_hls_select_variant(playlist, limits, ~(UINT32_C(1) << i)) == i)
             return i;
     }

@@ -20,7 +20,8 @@ enum class SubtitleCodec
     webvtt,
     dvb,
     dvd,
-    pgs
+    pgs,
+    ttml
 };
 enum class SubtitleError
 {
@@ -77,6 +78,17 @@ class Subtitles
     // Thread-safe. Provider updates preserve a selection only while its ID exists.
     void set_tracks(std::vector<SubtitleTrack> tracks);
     SubtitleState state() const;
+    // A text reader can watch for changes without copying the track list.
+    struct Selection
+    {
+        std::uint32_t id;
+        std::uint64_t revision;
+        bool operator==(const Selection &) const = default;
+    };
+    Selection selection() const;
+    void report_error(Selection request, SubtitleError error);
+    // Timed text that has already been parsed can go directly to presentation.
+    bool push_cue(Selection request, SubtitleCue cue);
     bool select(std::uint32_t id);
     // Packet timestamps and durations use the same microsecond timeline as video.
     // Bad subtitles are isolated: false never requires stopping video playback.

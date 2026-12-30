@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -310,7 +311,9 @@ void StreamServer::Answer(Client &client)
                          "\r\nConnection: close\r\n" + range;
     if (!reply.location.empty())
         answer += "Location: " + reply.location + "\r\n";
-    if (reply.sized)
+    if (reply.chunked)
+        answer += "Transfer-Encoding: chunked\r\n";
+    else if (reply.sized)
         answer += "Content-Length: " + std::to_string(end - begin) + "\r\n";
     if (!Send(client, (answer + "\r\n").data(), answer.size() + 2u))
         return;
@@ -321,8 +324,20 @@ void StreamServer::Answer(Client &client)
     if (reply.stall_at >= 0)
         stop = std::min(stop, std::max(begin, reply.stall_at));
     const auto started = console::Now();
-    for (auto at = begin; at < stop;)
+    for (auto at = begin; at < end;)
     {
+        if (at == stop)
+        {
+            if (!reply.release || stop != reply.stall_at)
+                break;
+            while (!reply.release->load())
+            {
+                if (stopping_ || client.broken)
+                    return;
+                poll(nullptr, 0, kPollMilliseconds);
+            }
+            stop = reply.drop_at > at ? std::min(end, reply.drop_at) : end;
+        }
         auto allowed = stop - at;
         if (reply.bytes_per_second > 0)
         {
@@ -338,11 +353,22 @@ void StreamServer::Answer(Client &client)
                 continue;
             }
         }
-        const auto chunk = std::min<std::int64_t>(allowed, 64 * 1024);
+        const auto chunk = std::min<std::int64_t>(allowed, reply.chunked ? 4093 : 64 * 1024);
+        if (reply.chunked)
+        {
+            char count[16];
+            const auto last = std::to_chars(count, count + sizeof(count), chunk, 16);
+            if (!Send(client, count, last.ptr - count) || !Send(client, "\r\n", 2))
+                return;
+        }
         if (!Send(client, body.data() + at, static_cast<std::size_t>(chunk)))
+            return;
+        if (reply.chunked && !Send(client, "\r\n", 2))
             return;
         at += chunk;
     }
+    if (reply.chunked && stop == end && !Send(client, "0\r\n\r\n", 5))
+        return;
     if (stop < end && reply.stall_at >= 0 && stop == std::max(begin, reply.stall_at))
         return Hold(client);
     // The end, or a break: the socket closes when this returns. What was sent still arrives.

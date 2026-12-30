@@ -15,7 +15,8 @@
 
 namespace iptv::http
 {
-bool ParseStreamRange(std::string_view headers, int status, std::int64_t offset, std::int64_t *size)
+bool ParseStreamRange(std::string_view headers, int status, std::int64_t offset, std::int64_t *size,
+                      std::int64_t last_byte)
 {
     if (!size || headers.size() > 65536 || offset < -1)
         return false;
@@ -63,6 +64,8 @@ bool ParseStreamRange(std::string_view headers, int status, std::int64_t offset,
             range = value;
         }
     }
+    if (last_byte >= 0 && (offset < 0 || last_byte < offset || status != 206))
+        return false;
     if (status == 200 && offset <= 0 && !have_range)
     {
         *size = length;
@@ -86,6 +89,8 @@ bool ParseStreamRange(std::string_view headers, int status, std::int64_t offset,
     // Some providers redundantly describe the entire file in a 200 response.
     // This is usable at the start, but cannot satisfy a seek into the file.
     if (status == 200 && (offset > 0 || first != 0 || total <= 0 || last != total - 1))
+        return false;
+    if (last_byte >= 0 && (last != last_byte || total < 0))
         return false;
     *size = total;
     return true;
@@ -572,26 +577,28 @@ bool ExtraHeadersForRequest(const RequestHeaders &headers, std::vector<NamedHead
     return true;
 }
 
+std::string RequestOrigin(const char *url)
+{
+    if (!IsSupportedUrl(url))
+        return {};
+    const std::string_view value(url);
+    const auto start = value.find("://") + 3;
+    auto authority = std::string(value.substr(0, value.find_first_of("/?#", start)));
+    for (char &c : authority)
+        c = LowerAscii(c);
+    const std::string_view port = authority.starts_with("https:") ? ":443" : ":80";
+    if (authority.ends_with(port))
+        authority.resize(authority.size() - port.size());
+    return authority;
+}
+
 RequestHeaders HeadersForUrl(const char *original, const char *target,
                              const RequestHeaders &headers)
 {
-    const auto origin = [](const char *url) -> std::string
-    {
-        if (!IsSupportedUrl(url))
-            return {};
-        const std::string_view value(url);
-        const auto start = value.find("://") + 3;
-        auto authority = std::string(value.substr(0, value.find_first_of("/?#", start)));
-        for (char &c : authority)
-            c = LowerAscii(c);
-        const std::string_view port = authority.starts_with("https:") ? ":443" : ":80";
-        if (authority.ends_with(port))
-            authority.resize(authority.size() - port.size());
-        return authority;
-    };
     RequestHeaders result = headers;
-    const auto from = origin(headers.credential_origin ? headers.credential_origin : original);
-    if (from.empty() || from != origin(target))
+    const auto from =
+        RequestOrigin(headers.credential_origin ? headers.credential_origin : original);
+    if (from.empty() || from != RequestOrigin(target))
     {
         result.cookie = nullptr;
         result.authorization = nullptr;
@@ -1064,7 +1071,17 @@ int ConfigureRequest(int request, const char *accept, std::uint32_t receive_time
     }
     if (result >= 0 && headers && headers->byte_offset >= 0)
     {
-        const std::string range = "bytes=" + std::to_string(headers->byte_offset) + "-";
+        std::string range = "bytes=" + std::to_string(headers->byte_offset) + "-";
+        if (headers->byte_end >= 0)
+        {
+            if (headers->byte_end < headers->byte_offset)
+                return -1;
+            range += std::to_string(headers->byte_end);
+            result =
+                sceHttpAddRequestHeader(request, "Accept-Encoding", "identity", kHeaderOverwrite);
+            if (result < 0)
+                return result;
+        }
         result = sceHttpAddRequestHeader(request, "Range", range.c_str(), kHeaderOverwrite);
     }
     return result;
@@ -1459,9 +1476,9 @@ Status OpenStream(const char *url, const char *accept, StreamRequest *stream,
             const bool have_headers =
                 sceHttpGetAllResponseHeaders(stream->request, &response, &response_bytes) >= 0 &&
                 response;
-            if (!ParseStreamRange(have_headers ? std::string_view(response, response_bytes)
-                                               : std::string_view{},
-                                  stream->http_status, scoped.byte_offset, &stream->size))
+            if (!ParseStreamRange(
+                    have_headers ? std::string_view(response, response_bytes) : std::string_view{},
+                    stream->http_status, scoped.byte_offset, &stream->size, scoped.byte_end))
             {
                 CloseStream(stream);
                 return Status::http_status_error;

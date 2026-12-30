@@ -30,6 +30,7 @@ for command in python3 sha256sum; do
 done
 bash "$root/tools/setup-native-dependencies.sh" >/dev/null
 bash "$root/tools/setup-audio-dependencies.sh"
+bash "$root/tools/setup-guide-dependencies.sh" ps5 >/dev/null
 
 param="$root/sce_sys/param.json"
 read -r title_id content_version < <(python3 - "$param" <<'PY'
@@ -370,6 +371,8 @@ for asset in icon0.png pic0.dds pic1.dds snd0.at9; do
     [[ -f $root/sce_sys/$asset ]] && cp "$root/sce_sys/$asset" "$app/sce_sys/$asset"
 done
 [[ ! -d $root/assets ]] || cp -a "$root/assets" "$app/assets"
+mkdir -p "$app/assets/licenses"
+cp "$root/.deps/expat/ps5/EXPAT-LICENSE.txt" "$app/assets/licenses/Expat-MIT.txt"
 [[ ! -d $root/ui ]] || cp -a "$root/ui" "$app/ui"
 if [[ -f $app/ui/main.rml ]]; then
     python3 - "$app/ui/main.rml" "$content_version" <<'PY'

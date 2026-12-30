@@ -33,6 +33,7 @@ fi
 ffmpeg_root="$root/.deps/ffmpeg-host/root"
 gtest=$(bash tools/setup-test-dependencies.sh | tail -1)
 
+expat=$(bash tools/setup-guide-dependencies.sh host | tail -1)
 curl_root="$root/.deps/curl-host"
 if ! BUILD_JOBS="${BUILD_JOBS:-4}" bash tools/setup-curl-host.sh > "$build/curl.log" 2>&1; then
     tail -60 "$build/curl.log" >&2
@@ -45,7 +46,7 @@ python3 tests/player/patch_player_tree.py "$root" "$tree" > "$build/tree.log"
 # ---- build ----
 cache=$(command -v ccache || true)
 sanitize="-O1 -g -ffile-prefix-map=$root=. -fsanitize=address,undefined -fno-omit-frame-pointer"
-includes="-I$tree/src -I$tree/include -I$ffmpeg_root/include -I$curl_root/root/include"
+includes="-I$tree/src -I$tree/include -I$ffmpeg_root/include -I$curl_root/root/include -I$expat/include"
 strict='-Wall -Wextra -Wpedantic -Werror'
 {
     echo "builddir = $build"
@@ -68,7 +69,7 @@ strict='-Wall -Wextra -Wpedantic -Werror'
         echo "  flags = $2"
         objects+=("$object")
     }
-    for name in player media stream subtitles fields audio_tempo hls timeshift webm origin catalog color; do
+    for name in player dash dash_index dash_buffer dash_history dash_cmaf dash_media dash_selection dash_player dash_subtitles dash_ttml media stream subtitles fields audio_tempo hls timeshift webm origin catalog color; do
         edge "$tree/src/iptv_$name.cpp" '-Wall -Wextra'
     done
     # The console's branch: every request through the released app's libcurl code.
@@ -87,7 +88,7 @@ strict='-Wall -Wextra -Wpedantic -Werror'
         libraries+=" $ffmpeg_root/lib/lib$name.a"
     done
     echo "build $build/player_tests: link ${objects[*]}"
-    echo "  libraries = $libraries $curl_root/root/lib/libcurl.a -lssl -lcrypto -lm"
+    echo "  libraries = $libraries $curl_root/root/lib/libcurl.a $expat/lib/libexpat.a -lssl -lcrypto -lpng -lz -lm"
     echo "default $build/player_tests"
 } > "$build/build.ninja"
 if ! ninja -j "${BUILD_JOBS:-4}" -f "$build/build.ninja" > "$build/build.log" 2>&1; then

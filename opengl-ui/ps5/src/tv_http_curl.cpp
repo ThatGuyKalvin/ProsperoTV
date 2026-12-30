@@ -80,13 +80,17 @@ struct Request
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// One thread (the player's) may ask to be consulted while it waits on the
-// network: a channel that never answers must not hold the buttons for the
-// length of its timeouts. Other threads' requests are not concerned.
-bool (*g_interrupt)(void *) = nullptr;
-void *g_interrupt_context = nullptr;
-pthread_t g_interrupt_thread;
-std::int64_t g_interrupt_asked_ms = 0;
+// The foreground, media reader and optional subtitle reader have independent
+// cancellation conditions. Only the thread doing a wait may run its callback.
+struct Interrupt
+{
+    pthread_t thread{};
+    bool (*asked)(void *) = nullptr;
+    void *context = nullptr;
+    std::int64_t checked_ms = 0;
+};
+Interrupt g_interrupts[kSlots];
+
 Template *g_templates[kSlots];
 Connection *g_connections[kSlots];
 Request *g_requests[kSlots];
@@ -230,13 +234,22 @@ void drive(Request *request, int wait_ms)
 // every 10 ms, so a waiting seek ends the read quickly.
 bool interrupted()
 {
-    if (g_interrupt == nullptr || !pthread_equal(pthread_self(), g_interrupt_thread))
-        return false;
-    const std::int64_t now = now_ms();
-    if (now - g_interrupt_asked_ms < 10)
-        return false;
-    g_interrupt_asked_ms = now;
-    return g_interrupt(g_interrupt_context);
+    Interrupt callback;
+    {
+        Guard guard;
+        for (auto &slot : g_interrupts)
+        {
+            if (!slot.asked || !pthread_equal(pthread_self(), slot.thread))
+                continue;
+            const auto now = now_ms();
+            if (now - slot.checked_ms < 10)
+                return false;
+            slot.checked_ms = now;
+            callback = slot;
+            break;
+        }
+    }
+    return callback.asked && callback.asked(callback.context);
 }
 
 // The console gives a socket a 64 KB receive buffer. A sender may have that
@@ -574,11 +587,21 @@ int tv_http_read(int id, void *data, std::size_t size)
 // The calling thread's network waits ask `asked` whether to stop (nullptr: no longer).
 void tv_http_set_interrupt(bool (*asked)(void *), void *context)
 {
-    g_interrupt = nullptr;
-    g_interrupt_context = context;
-    g_interrupt_thread = pthread_self();
-    g_interrupt_asked_ms = 0;
-    g_interrupt = asked;
+    Guard guard;
+    const auto self = pthread_self();
+    Interrupt *available = nullptr;
+    for (auto &slot : g_interrupts)
+    {
+        if (slot.asked && pthread_equal(self, slot.thread))
+        {
+            slot = {self, asked, context, 0};
+            return;
+        }
+        if (!slot.asked && !available)
+            available = &slot;
+    }
+    if (available && asked)
+        *available = {self, asked, context, 0};
 }
 
 int tv_http_abort(int id)

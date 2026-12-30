@@ -16,6 +16,7 @@ fi
 
 bash "$root/tools/setup-native-dependencies.sh" >/dev/null
 bash "$root/tools/setup-audio-dependencies.sh" >/dev/null
+bash "$root/tools/setup-guide-dependencies.sh" ps5 >/dev/null
 bash "$root/tools/setup-pacbrew-dependencies.sh" --all >/dev/null
 sdk="$root/.deps/native/ps5-payload-sdk"
 zlib="$root/.deps/native/zlib/root/usr/include"
@@ -25,6 +26,7 @@ app_includes=(
     -DRMLUI_STATIC_LIB -DITLIB_FLAT_MAP_NO_THROW
     -I"$root/include" -I"$root/src"
     -isystem "$root/.deps/ffmpeg-audio/root/include"
+    -isystem "$root/.deps/expat/ps5/include"
     -I"$root/vendor/ps5/sdl/include"
     -I"$root/vendor/ps5/sdl/include/SDL2"
     -I"$root/vendor/ps5/rmlui/include"

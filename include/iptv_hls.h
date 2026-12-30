@@ -174,8 +174,13 @@ const char *iptv_hls_result_name(iptv_hls_result_t result);
 #ifdef __cplusplus
 }
 #include <string>
+#include <string_view>
 namespace iptv
 {
+// Shared decoder limits for RFC 6381 video codec strings.
+iptv_hls_codec_t VideoCodec(std::string_view codec, uint32_t width, uint32_t height);
+bool QualityFits(const iptv_hls_quality_t &candidate, const iptv_hls_quality_t &preference);
+bool SameQuality(const iptv_hls_quality_t &a, const iptv_hls_quality_t &b);
 // One already-selected variant and its matching rendition groups, with resolved
 // URLs. Empty output means no external renditions and keeps the ordinary TS path.
 bool HlsVariantManifest(const iptv_hls_playlist_t &master, uint32_t index, std::string &text);
