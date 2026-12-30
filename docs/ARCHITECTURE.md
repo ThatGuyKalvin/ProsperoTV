@@ -58,6 +58,11 @@ the native 4K presentation path.
 
 VP9 joins this design through a bounded incremental WebM demuxer that emits
 Profile 0 coded blocks directly to the native packet/Videodec2 boundary.
+The [DASH path](DASH.md) delivers video access units and audio frames from
+fragmented MP4 to the same native backend. For live channels, it also
+retains compressed samples in an anonymous ring. A sequence number links
+each queued batch to its retained copy. The reader can follow the live MPD
+while the decoder replays an earlier part of the presentation.
 
 ## Catalog and persistence
 
@@ -130,6 +135,7 @@ The media path currently accepts:
 
 - direct MPEG-TS streams;
 - HLS media playlists whose segments contain MPEG-TS;
+- experimental clear MPEG-DASH over fragmented MP4
 - direct video-only WebM streams carrying VP9 Profile 0;
 - H.264 stream type `0x1b` or HEVC stream type `0x24`;
 - optional AAC ADTS audio.
@@ -138,9 +144,7 @@ The MPEG-TS layer discovers PAT/PMT state, assembles bounded PES payloads,
 extracts codec configuration from SPS data, emits complete Annex-B access
 units, and preserves presentation timestamps for native pacing.
 
-It does not currently accept fragmented MP4, DASH, WebM audio, or general
-Matroska features. MPEG-TS remains limited to H.264/HEVC plus optional AAC;
-VP9 Profile 0 uses the direct WebM path.
+The direct WebM path supports VP9 Profile 0 video only.
 
 ## Native video backend
 

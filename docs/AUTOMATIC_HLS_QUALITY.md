@@ -1,5 +1,8 @@
 # Automatic HLS quality reduction
 
+[MPEG-DASH](DASH.md) uses the same menu and reduction policy. It samples
+the selected video Representation's media transfers separately from audio.
+
 The playback Quality menu keeps **Best available** and manual renditions, and adds
 **Auto (reduce on buffering)**. Auto is explicit and lasts only for this video or
 channel, including its quality restarts. It never increases quality. A new channel

@@ -90,6 +90,8 @@ __asm__(".weak ZSTD_trace_decompress_begin\n"
         ".set ZSTD_trace_decompress_end, 0\n");
 #endif
 
+#include "iptv_dash_player.h"
+#include "iptv_dash_history.h"
 #include "iptv_hls.h"
 #include "iptv_http.h"
 #include "iptv_input.h"
@@ -804,6 +806,7 @@ struct NativeAdapter
     bool initialized = false;
     bool opened = false;
     bool preserve_subtitles = false;
+    bool direct_samples = false;
     void (*poll_controls)(void *) = nullptr;
     void *controls_context = nullptr;
     std::atomic<std::uint64_t> first_video_pts_us{UINT64_MAX};
@@ -846,7 +849,8 @@ int AdapterOpen(void *context, const iptv_stream_format_t *format)
     config.poll_controls = adapter->poll_controls;
     config.controls_context = adapter->controls_context;
     config.speed_percent = gMediaSession ? gPlaybackSpeed.load() : 100;
-    config.poll_during_submit = gMediaSession && format->video_codec == IPTV_STREAM_VIDEO_VP9;
+    config.poll_during_submit =
+        adapter->direct_samples || (gMediaSession && format->video_codec == IPTV_STREAM_VIDEO_VP9);
     iptv_native_agc_loading_stop();
     const int handoff = iptv_native_agc_present_shutdown();
     if (handoff != 0)
@@ -927,6 +931,7 @@ enum class RunnerMode
 {
     none,
     transport_stream,
+    dash,
     webm
 };
 
@@ -1050,6 +1055,17 @@ class StreamRunner
 
     bool StartWebm(bool keep_history = false)
     {
+        return StartDirect(RunnerMode::webm, keep_history);
+    }
+
+    bool StartDirect(RunnerMode mode, bool keep_history = false)
+    {
+        // An extensionless MPD can be identified after the TS reader starts.
+        // Finish that idle reader without asking the backend to stop, since
+        // the controls would interpret the stop as the viewer leaving.
+        if (mode == RunnerMode::dash && mode_ == RunnerMode::transport_stream &&
+            StopReadAhead(true) != IPTV_STREAM_OK)
+            return false;
         if (Close(keep_history) != 0 ||
             (keep_history && (!history_ || !history_reopen_ || PlaybackStopRequested())))
             return false;
@@ -1066,19 +1082,185 @@ class StreamRunner
         session_.telemetry.state = IPTV_STREAM_STATE_OPEN;
         session_.telemetry.last_result = IPTV_STREAM_OK;
         active_ = true;
-        mode_ = RunnerMode::webm;
-        webm_finished_ = false;
+        mode_ = mode;
+        adapter_.direct_samples = mode == RunnerMode::dash;
+        direct_finished_ = false;
         if (keep_history)
         {
             if (!history_request_)
                 history_request_ = history_reopen_;
             history_reopen_.reset();
         }
-        if (live_ && !StartReadAhead())
+        if (mode == RunnerMode::webm && live_ && !StartReadAhead())
         {
             Close();
             return false;
         }
+        return true;
+    }
+
+    const std::atomic<iptv::dash::Time> &DashClock() const
+    {
+        return dash_clock_;
+    }
+
+    iptv::dash::History *StartDashHistory()
+    {
+        if (live_)
+        {
+            dash_history_.reset(new (std::nothrow) iptv::dash::History());
+            if (dash_history_ && !dash_history_->available())
+                dash_history_.reset();
+        }
+        return dash_history_.get();
+    }
+
+    bool RepositionDash(iptv::dash::Time target)
+    {
+        dash_clock_.store(-1, std::memory_order_relaxed);
+        dash_audio_change_ = false;
+        if (!adapter_.opened)
+            return true;
+        return AdapterDiscontinuity(&adapter_) == 0 &&
+               iptv_native_backend_seek_hint(&adapter_.backend, target, 0) == 0;
+    }
+
+    iptv::dash::Time DashPosition() const
+    {
+        if (!adapter_.opened)
+            return -1;
+        const auto pts = iptv_native_backend_presented_pts(&adapter_.backend);
+        return pts == UINT64_MAX ? -1 : static_cast<iptv::dash::Time>(pts);
+    }
+
+    void PublishDash(const iptv::dash::Choices &menu, std::uint32_t pid, int result)
+    {
+        if (result > 0)
+            dash_audio_change_ = pid != session_.telemetry.format.audio_pid;
+        {
+            std::lock_guard lock(gQualityMutex);
+            const auto &quality = menu.video[menu.selected].quality;
+            if (gQualityState.selected >= gQualityState.count ||
+                !iptv::SameQuality(gQualityState.variants[gQualityState.selected], quality))
+                gAutoQuality.reset_samples();
+            gQualityState.count = menu.video.size();
+            gQualityState.selected = menu.selected;
+            for (unsigned i = 0; i < gQualityState.count; ++i)
+                gQualityState.variants[i] = menu.video[i].quality;
+        }
+        if (!live_ && !menu.dynamic)
+        {
+            std::lock_guard lock(gMediaMutex);
+            gMediaState.available = 1;
+            gMediaState.duration_us = menu.duration_us;
+            gMediaState.seekable = menu.duration_us > 0;
+        }
+        std::lock_guard lock(gAudioMutex);
+        const auto queued = gAudioRequest.load();
+        const bool pending = queued != UINT32_MAX || (gAudioState.pending && !result);
+        const auto pending_pid = queued != UINT32_MAX ? queued : gAudioState.pending_pid;
+        gAudioState = {};
+        gAudioAvailable = !menu.audio.empty();
+        gAudioState.count = menu.audio.size();
+        gAudioState.selected_pid = pid;
+        gAudioState.disabled = !pid;
+        gAudioState.pending = pending;
+        gAudioState.pending_pid = pending ? pending_pid : 0;
+        gAudioState.result = pending ? 0 : std::min(0, result);
+        for (unsigned i = 0; i < gAudioState.count; ++i)
+        {
+            const auto &choice = menu.audio[i];
+            const auto &track = choice.track;
+            auto &row = gAudioState.tracks[i];
+            row.pid = choice.pid;
+            row.stream_type = track.codec == "ac-3" ? 0x81 : track.codec == "ec-3" ? 0x87 : 0x0f;
+            row.audio_type = track.description ? 3 : track.hearing_impaired ? 2 : 0;
+            std::snprintf(row.language, sizeof(row.language), "%.3s", track.language.c_str());
+            std::snprintf(gAudioState.languages[i], sizeof(gAudioState.languages[i]), "%s",
+                          track.language.c_str());
+            const char *title = track.label.empty() && track.commentary && !track.description
+                                    ? "Commentary"
+                                    : track.label.c_str();
+            std::snprintf(gAudioState.titles[i], sizeof(gAudioState.titles[i]), "%s", title);
+        }
+        if (gAudioAvailable && !pending)
+        {
+            const auto restore = gMediaRestoreAudio.exchange(UINT32_MAX);
+            if (restore != UINT32_MAX && restore != pid)
+                gAudioRequest.store(restore);
+        }
+    }
+
+    bool SubmitDash(const iptv_stream_format_t &format, const iptv::dash::Sample &sample)
+    {
+        auto &stats = session_.telemetry;
+        const auto &old = stats.format;
+        const bool audio_format_changed = old.audio_stream_type != format.audio_stream_type ||
+                                          old.audio_sample_rate != format.audio_sample_rate ||
+                                          old.audio_channels != format.audio_channels;
+        // Only a viewer-initiated switch carries replacement sound back to
+        // the displayed frame. At a normal Period cut, let queued audio drain.
+        if (adapter_.opened &&
+            (old.video_codec != format.video_codec || old.video_profile != format.video_profile ||
+             old.video_level != format.video_level || old.coded_width != format.coded_width ||
+             old.coded_height != format.coded_height || old.visible_width != format.visible_width ||
+             old.visible_height != format.visible_height ||
+             old.video_bit_depth != format.video_bit_depth ||
+             (audio_format_changed && !dash_audio_change_)))
+        {
+            if (AdapterDrain(&adapter_) != 0)
+                return false;
+            presented_before_reopen_ = PresentedFrames();
+            AdapterClose(&adapter_);
+            if (iptv_native_backend_init(&adapter_.backend) != 0)
+                return false;
+            adapter_.initialized = true;
+            adapter_.first_video_pts_us = UINT64_MAX;
+        }
+        if (!adapter_.opened)
+        {
+            if (AdapterOpen(&adapter_, &format) != 0)
+                return false;
+            if (gMediaSession && !stats.video_access_units && gMediaStartPosition.load())
+            {
+                // Seek hints take effect on the first packet of a new
+                // generation. Decode the GOP head but hide its preroll.
+                if (AdapterDiscontinuity(&adapter_) != 0 ||
+                    iptv_native_backend_seek_hint(&adapter_.backend, gMediaStartPosition.load(),
+                                                  0) != 0)
+                    return false;
+            }
+            stats.format = format;
+            stats.backend_open = 1;
+            stats.audio_disabled = !format.audio_pid;
+        }
+        else if (dash_audio_change_)
+        {
+            const int switched = AdapterSelectAudio(&adapter_, format.audio_stream_type);
+            stats.format = format;
+            stats.audio_disabled = !format.audio_pid || switched != 0;
+            if (switched)
+            {
+                std::lock_guard lock(gAudioMutex);
+                gAudioState.disabled = 1;
+                gAudioState.selected_pid = 0;
+                gAudioState.result = IPTV_STREAM_NATIVE_ERROR;
+            }
+        }
+        dash_audio_change_ = false;
+        stats.format.audio_pid = format.audio_pid;
+        if (!sample.video && stats.audio_disabled)
+            return true;
+        const auto submit = sample.video ? AdapterVideo : AdapterAudio;
+        if (submit(&adapter_, sample.data.data(), sample.data.size(), sample.pts_us) != 0)
+        {
+            ++(sample.video ? stats.video_submit_errors : stats.audio_submit_errors);
+            return false;
+        }
+        ++(sample.video ? stats.video_access_units : stats.audio_frames);
+        (sample.video ? stats.video_bytes : stats.audio_bytes) += sample.data.size();
+        (sample.video ? stats.last_video_pts_us : stats.last_audio_pts_us) = sample.pts_us;
+        stats.state = IPTV_STREAM_STATE_PLAYING;
         return true;
     }
 
@@ -1339,7 +1521,8 @@ class StreamRunner
             const std::uint32_t level =
                 Vp9LevelForDimensions(video.pixel_width, video.pixel_height);
             if (!level)
-                return FailWebm(IPTV_STREAM_UNSUPPORTED_FORMAT, "unsupported VP9 WebM dimensions");
+                return FailDirect(IPTV_STREAM_UNSUPPORTED_FORMAT,
+                                  "unsupported VP9 WebM dimensions");
 
             iptv_stream_format_t format{};
             format.video_codec = IPTV_STREAM_VIDEO_VP9;
@@ -1354,7 +1537,7 @@ class StreamRunner
             format.video_chroma_format = IPTV_STREAM_CHROMA_420;
             const int opened = AdapterOpen(&adapter_, &format);
             if (opened != 0)
-                return FailWebm(IPTV_STREAM_NATIVE_UNAVAILABLE, "native VP9 backend open failed");
+                return FailDirect(IPTV_STREAM_NATIVE_UNAVAILABLE, "native VP9 backend open failed");
             session_.telemetry.format = format;
             session_.telemetry.backend_open = 1u;
             session_.telemetry.state = IPTV_STREAM_STATE_READY;
@@ -1364,7 +1547,7 @@ class StreamRunner
         if (submitted != 0)
         {
             ++session_.telemetry.video_submit_errors;
-            return FailWebm(IPTV_STREAM_NATIVE_ERROR, "native VP9 submit failed");
+            return FailDirect(IPTV_STREAM_NATIVE_ERROR, "native VP9 submit failed");
         }
         ++session_.telemetry.video_access_units;
         session_.telemetry.video_bytes += block.bytes;
@@ -1380,7 +1563,7 @@ class StreamRunner
         char message[IPTV_STREAM_ERROR_TEXT_BYTES]{};
         std::snprintf(message, sizeof(message), "WebM: %s",
                       iptv_webm_result_name(static_cast<iptv_webm_result_t>(result)));
-        FailWebm(IPTV_STREAM_UNSUPPORTED_FORMAT, message);
+        FailDirect(IPTV_STREAM_UNSUPPORTED_FORMAT, message);
     }
 
     bool StopRequested()
@@ -1398,6 +1581,12 @@ class StreamRunner
         if (controls_asked_usec_ && asked_usec - controls_asked_usec_ < kControlsPollUsec)
             return false;
         controls_asked_usec_ = asked_usec;
+        if (mode_ == RunnerMode::dash)
+        {
+            const auto position = DashPosition();
+            if (position >= 0)
+                dash_clock_.store(position, std::memory_order_relaxed);
+        }
         if (adapter_.initialized)
             iptv_native_backend_set_audio_delay(&adapter_.backend, gAudioDelayMs.load());
         UpdateLiveControls();
@@ -1567,7 +1756,7 @@ class StreamRunner
                 return IPTV_STREAM_OK;
             return stop_result;
         }
-        if (mode_ != RunnerMode::webm)
+        if (mode_ != RunnerMode::webm && mode_ != RunnerMode::dash)
             return IPTV_STREAM_INVALID_STATE;
         if (read_ahead_thread_)
         {
@@ -1577,20 +1766,20 @@ class StreamRunner
             if (result != IPTV_STREAM_OK)
                 return result;
         }
-        if (webm_finished_)
+        if (direct_finished_)
             return session_.telemetry.last_result;
         if (session_.telemetry.state == IPTV_STREAM_STATE_ERROR)
         {
             ++session_.telemetry.stop_count;
-            webm_finished_ = true;
+            direct_finished_ = true;
             return session_.telemetry.last_result;
         }
 
         const int drained = adapter_.opened ? AdapterDrain(&adapter_) : -1;
         ++session_.telemetry.stop_count;
-        webm_finished_ = true;
+        direct_finished_ = true;
         if (drained != 0 || !HasPresentedVideo())
-            return FailWebm(IPTV_STREAM_NATIVE_ERROR, "native VP9 drain failed");
+            return FailDirect(IPTV_STREAM_NATIVE_ERROR, "native decoder drain failed");
         session_.telemetry.last_result = IPTV_STREAM_OK;
         session_.telemetry.state = IPTV_STREAM_STATE_STOPPED;
         return IPTV_STREAM_OK;
@@ -1622,10 +1811,10 @@ class StreamRunner
                 (void)stop_result;
                 RecordCleanupResult(cleanup_result);
             }
-            else if (mode_ == RunnerMode::webm)
+            else if (mode_ == RunnerMode::webm || mode_ == RunnerMode::dash)
             {
-                const int stop_result = Finish();
-                (void)stop_result;
+                if (mode_ == RunnerMode::webm)
+                    (void)Finish();
                 if (adapter_.initialized)
                     AdapterClose(&adapter_);
                 iptv_native_telemetry_t native{};
@@ -1770,6 +1959,8 @@ class StreamRunner
 
     void ResetHistory()
     {
+        dash_history_.reset();
+        dash_clock_.store(-1, std::memory_order_relaxed);
         history_.reset();
         std::vector<std::uint8_t>().swap(history_webm_bytes_);
         history_request_.reset();
@@ -1811,9 +2002,12 @@ class StreamRunner
             gMediaPauseRequest = -1;
         }
         const auto presented = iptv_native_backend_presented_pts(&adapter_.backend);
-        if (presented != UINT64_MAX && presented >= 2000000)
+        // DASH uses the MPD's presentation origin. The container-to-TS
+        // path reserves two seconds for decode preroll.
+        const auto origin = mode_ == RunnerMode::dash ? 0u : 2000000u;
+        if (presented != UINT64_MAX && presented >= origin)
         {
-            gMediaState.position_us = presented - 2000000;
+            gMediaState.position_us = presented - origin;
             gMediaState.presented = 1;
             ReportSeek();
         }
@@ -1825,15 +2019,60 @@ class StreamRunner
 
     void UpdateLiveControls()
     {
-        if (!history_)
+        if (!history_ && !dash_history_)
             return;
         int pause = -1;
         std::optional<std::uint64_t> seek;
+        bool go_live = false;
         {
             std::lock_guard lock(gLiveMutex);
             pause = gLivePauseRequest;
             gLivePauseRequest = -1;
             seek = gLiveSeekRequest.take();
+            go_live = seek && !gAutoReplay.load();
+            if (dash_history_ && pause == 1)
+                gAutoReplay.store(true);
+        }
+        if (dash_history_)
+        {
+            auto &history = *dash_history_;
+            const auto window = history.window();
+            const auto presented = DashPosition();
+            if (seek)
+            {
+                history.request = go_live ? INT64_MAX : static_cast<iptv::dash::Time>(*seek);
+                history.expired = false;
+                history.paused = false;
+            }
+            // If the paused picture has aged out, keep displaying it until
+            // resume. The reader then finds the first surviving keyframe.
+            if (history.paused && presented >= 0 && (window.first < 0 || window.first > presented))
+            {
+                history.expired = true;
+                if (pause == 0)
+                    history.request = 0;
+            }
+            if (pause >= 0)
+                history.paused = pause != 0;
+            paused_.store(history.paused, std::memory_order_release);
+            // Polling can happen inside a full native submission. Interrupt
+            // it now, then reset both decoders from the sample loop.
+            if (history.request && (seek || pause == 0))
+                iptv_native_backend_request_reposition(&adapter_.backend);
+            if (pause >= 0)
+                iptv_native_backend_set_paused(&adapter_.backend, pause);
+            std::lock_guard lock(gLiveMutex);
+            if (!history.request && presented >= 0)
+            {
+                gLiveSeekRequest.acknowledge(presented);
+                gLiveState.position_us = presented;
+            }
+            gLiveState.first_us = window.first < 0 ? 0 : window.first;
+            gLiveState.last_us = window.end < 0 ? 0 : window.end;
+            gLiveState.available = (history.paused || window.first >= 0) && HasPresentedVideo();
+            gLiveState.paused = history.paused;
+            gLiveState.expired = history.expired;
+            return;
         }
         const auto range = history_->range();
         if (seek)
@@ -2158,7 +2397,7 @@ class StreamRunner
         return read_ahead_result_.load(std::memory_order_acquire);
     }
 
-    int FailWebm(int result, const char *message)
+    int FailDirect(int result, const char *message)
     {
         if (session_.telemetry.state == IPTV_STREAM_STATE_ERROR)
             return session_.telemetry.last_result;
@@ -2180,7 +2419,10 @@ class StreamRunner
     iptv_stream_session_t session_{};
     bool active_ = false;
     RunnerMode mode_ = RunnerMode::none;
-    bool webm_finished_ = false;
+    bool direct_finished_ = false;
+    bool dash_audio_change_ = false;
+    std::unique_ptr<iptv::dash::History> dash_history_;
+    std::atomic<iptv::dash::Time> dash_clock_{-1};
     std::uint64_t stop_deadline_usec_ = 0;
     std::uint64_t player_cleanup_count_ = 0;
     std::uint64_t presented_before_reopen_ = 0;
@@ -3173,6 +3415,60 @@ struct NetworkWaitsFollowControls
     NetworkWaitsFollowControls &operator=(const NetworkWaitsFollowControls &) = delete;
 };
 
+int RunDash(const char *url, StreamRunner *runner, const iptv::http::RequestHeaders &headers,
+            std::string initial = {})
+{
+    if (!runner->StartDirect(RunnerMode::dash))
+    {
+        SetLastPlaybackError("The hardware decoder session could not be initialized.");
+        return -1;
+    }
+    iptv::dash::Options options;
+    {
+        std::lock_guard lock(gQualityMutex);
+        options.quality = gQualityState.preference;
+        options.automatic = gQualityState.automatic != 0;
+        if (options.automatic)
+            options.ceiling = gAutoQuality.ceiling;
+        gAutoQuality.reset_samples();
+    }
+    if (gMediaSession)
+        options.start_us = gMediaStartPosition.load();
+    iptv::dash::CaptionReader captions(headers, gSubtitles, runner->DashClock(),
+                                       gMediaSession ? gMediaSavedSubtitle.load() : 0);
+    const iptv::dash::Sink sink{
+        runner,
+        [](void *self) { return static_cast<StreamRunner *>(self)->StopRequested(); },
+        [](void *self, const iptv_stream_format_t &format, const iptv::dash::Sample &sample)
+        { return static_cast<StreamRunner *>(self)->SubmitDash(format, sample); },
+        [](void *self, const iptv::dash::Choices &menu, std::uint32_t pid, int result)
+        { static_cast<StreamRunner *>(self)->PublishDash(menu, pid, result); },
+        []() {
+            return gAudioRequest.load() == UINT32_MAX ? UINT32_MAX
+                                                      : gAudioRequest.exchange(UINT32_MAX);
+        },
+        [](void *self) { return static_cast<StreamRunner *>(self)->DashPosition(); },
+        [](void *self, std::uint64_t bytes, iptv::dash::Time elapsed)
+        { static_cast<StreamRunner *>(self)->NetworkSample(bytes, elapsed); },
+        [](std::uint64_t rate)
+        {
+            std::lock_guard lock(gQualityMutex);
+            if (gQualityState.automatic)
+                gAutoQuality.failed(rate);
+        },
+        &captions,
+        runner->StartDashHistory(),
+        [](void *self, iptv::dash::Time target)
+        { return static_cast<StreamRunner *>(self)->RepositionDash(target); }};
+    std::string error;
+    const int result = iptv::dash::Play(url, headers, sink, error, options, std::move(initial));
+    if (result < 0)
+        SetLastPlaybackError("%s", error.c_str());
+    if (result != 0)
+        return result;
+    return runner->Finish() == IPTV_STREAM_OK ? 0 : -1;
+}
+
 int RunDirect(const char *url, StreamRunner *runner, std::uint8_t *read_buffer, char *playlist_data,
               const iptv::http::RequestHeaders *headers, bool reconnect_live)
 {
@@ -3262,6 +3558,26 @@ int RunDirect(const char *url, StreamRunner *runner, std::uint8_t *read_buffer, 
         {
             iptv::http::CloseStream(&request);
             return RunHls(request.effective_url, runner, read_buffer, playlist_data, headers);
+        }
+        const std::string_view probe(reinterpret_cast<const char *>(read_buffer), first);
+        if (iptv::dash::IsManifestUrl(request.effective_url) ||
+            (probe.find_first_not_of(" \r\n\t\xef\xbb\xbf") == probe.find('<') &&
+             (probe.find("<MPD") != probe.npos || probe.find(":MPD") != probe.npos ||
+              probe.find("<?xml") != probe.npos)))
+        {
+            std::string xml(probe);
+            const std::string effective = request.effective_url;
+            int n = 0;
+            while (xml.size() <= iptv::dash::max_manifest_bytes &&
+                   (n = iptv::http::ReadStream(&request, read_buffer, kNetworkReadBytes)) > 0)
+                xml.append(reinterpret_cast<const char *>(read_buffer), n);
+            iptv::http::CloseStream(&request);
+            if (n < 0 || xml.size() > iptv::dash::max_manifest_bytes)
+            {
+                SetLastPlaybackError("The DASH manifest could not be read.");
+                return -1;
+            }
+            return RunDash(effective.c_str(), runner, *headers, std::move(xml));
         }
         if ((!UrlLooksLikeWebm(request.effective_url) || gMediaSession) &&
             ((gMediaSession && UrlLooksLikeWebm(request.effective_url)) ||
@@ -3485,13 +3801,14 @@ static int RunPlayerOnce(const char *url, const char *channel_name, const char *
         runner->SetStopAfter(stop_after_ms);
         runner->SetLive(live);
 #if IPTV_PROBE
-        if (!UrlLooksLikeHls(url) && !UrlLooksLikeWebm(url))
+        if (!UrlLooksLikeHls(url) && !UrlLooksLikeWebm(url) && !iptv::dash::IsManifestUrl(url))
             if (!headers.extra_headers || !*headers.extra_headers)
                 RunCurlDownloadProbe(url, headers, runner);
 #endif
         if (runner->PlaybackStopRequested())
             result = 1;
-        else if (!(live && UrlLooksLikeWebm(url) ? runner->StartWebm() : runner->Start()))
+        else if (!iptv::dash::IsManifestUrl(url) &&
+                 !(live && UrlLooksLikeWebm(url) ? runner->StartWebm() : runner->Start()))
         {
             SetLastPlaybackError("The hardware decoder session could not be initialized.");
             Notify("IPTV: decoder session initialization failed");
@@ -3501,10 +3818,13 @@ static int RunPlayerOnce(const char *url, const char *channel_name, const char *
             (void)iptv_native_agc_loading_start();
             {
                 const NetworkWaitsFollowControls waits(runner);
-                result = UrlLooksLikeHls(url)
-                             ? RunHls(url, runner, read_buffer, playlist_data, &headers)
-                             : RunDirect(url, runner, read_buffer, playlist_data, &headers,
-                                         reconnect_live);
+                if (iptv::dash::IsManifestUrl(url))
+                    result = RunDash(url, runner, headers);
+                else if (UrlLooksLikeHls(url))
+                    result = RunHls(url, runner, read_buffer, playlist_data, &headers);
+                else
+                    result = RunDirect(url, runner, read_buffer, playlist_data, &headers,
+                                       reconnect_live);
             }
             // Leaving is not a failure, whatever the interrupted step reported.
             if (result < 0 && runner->PlaybackStopRequested() && !runner->TestWindowEnded())

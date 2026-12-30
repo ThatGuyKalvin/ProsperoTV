@@ -487,6 +487,20 @@ bool LooksLikeMedia(const std::uint8_t *bytes, std::size_t count)
             return true;
     return false;
 }
+
+void ConfigureMediaDemux()
+{
+    // Library diagnostics can include complete provider URLs. The application
+    // reports bounded errors of its own and keeps URLs out of stderr.
+    static std::once_flag log_policy;
+    std::call_once(log_policy,
+                   []
+                   {
+                       av_log_set_level(AV_LOG_QUIET);
+                       av_max_alloc(64u * 1024u * 1024u);
+                   });
+}
+
 int ReadMedia(const MediaInput &input, const MediaOutput &output, std::string *error,
               std::int64_t start_us)
 {
@@ -501,15 +515,7 @@ int ReadMedia(const MediaInput &input, const MediaOutput &output, std::string *e
     if (!input.read || !output.write || start_us < 0 || start_us > INT64_MAX / 4)
         return fail("The media reader could not start.");
     const bool hls = input.url && input.open_resource;
-    // Library diagnostics can include complete provider URLs. The application
-    // reports bounded errors of its own; do not copy those URLs into stderr.
-    static std::once_flag log_policy;
-    std::call_once(log_policy,
-                   []
-                   {
-                       av_log_set_level(AV_LOG_QUIET);
-                       av_max_alloc(64u * 1024u * 1024u);
-                   });
+    ConfigureMediaDemux();
     Reader r{input, output};
     auto *buffer = static_cast<std::uint8_t *>(av_malloc(kBufferBytes));
     if (!buffer)

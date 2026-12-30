@@ -590,9 +590,16 @@ warning.
 - Public IPTV URLs can disappear, move, become GeoIP-restricted, require
   provider-specific headers, or reject access at any time.
 - DRM and encrypted HLS media are intentionally unsupported.
-- VP9 currently supports direct, video-only WebM Profile 0 streams. DASH,
-  fragmented MP4, WebM audio, VP9 Profile 2, and general Matroska features are
-  outside the supported path.
+- [Experimental MPEG-DASH playback](docs/DASH.md) accepts clear fragmented
+  MP4 with H.264 or HEVC video and optional AAC, AC-3 or E-AC-3 audio.
+  Streams advertising partial CMAF delivery can start playing before
+  the segment finishes downloading. DASH also supports separately
+  addressed `$SubNumber$` parts. On live channels, press **Cross** to
+  pause or resume, **Left/Right** to skip 30 seconds and **R2** to go live.
+  Replay covers up to five minutes from the current session (512 MiB).
+  Choose WebVTT or TTML/IMSC tracks under **Options → Subtitles**.
+- VP9 currently supports direct, video-only WebM Profile 0 streams. WebM
+  audio, VP9 Profile 2, and general Matroska features are outside this path.
 - Interlaced H.264 presents each field separately, preserving broadcast motion
   at 50 or 60 fields per second. Spatial bob reduces vertical detail in each
   field; it does not perform motion-adaptive reconstruction. Interlaced streams

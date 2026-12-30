@@ -32,8 +32,18 @@ remaining UI/cache behavior and long-duration soak remain.
 ### VP9 delivery boundary
 
 Direct video-only WebM Profile 0 playback is complete and hardware-accepted.
-DASH, fragmented MP4, WebM audio, and general Matroska features are not part of
-the current bounded demux contract.
+The WebM demuxer handles video only. General Matroska features remain out of scope.
+
+### MPEG-DASH
+
+[Clear DASH playback](DASH.md) has host coverage for live refresh, Period
+transitions, progressive CMAF and `$SubNumber$` playback, manual and automatic
+quality changes, audio selection, WebVTT, and TTML/IMSC text and image
+subtitles. Live timeshifting tests cover pause, rewind, window expiry
+and returning to live playback. A development build with additional HTTP
+changes passed a playback smoke test on an installed PS5 homebrew title
+running system software 13.60. The standalone build still needs console
+coverage across codecs, bitrates and live transitions.
 
 ### VP9 Profile 2 presentation
 
@@ -101,7 +111,7 @@ possible optimization if measurements show startup latency or memory pressure.
 - Timed cancellation and four consecutive H.264/HEVC session teardowns passed
   with explicit zero cleanup results. A longer soak and a deliberately stalled
   socket remain release-hardening cases.
-- Fragmented MP4 HLS, DASH, WebM audio, general Matroska, DRM, and encrypted
+- Fragmented MP4 HLS, WebM audio, general Matroska, DRM, and encrypted
   media are not supported.
 - HLS and the native backend accept arbitrary valid dimensions that fit a
   decoder capacity class; profile, level, bit depth, and chroma are still
