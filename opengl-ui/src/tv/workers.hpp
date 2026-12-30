@@ -426,12 +426,24 @@ class Scheduler
     };
     // Started and not gone; a job whose last owner was its thread is gone when it ends.
     Started started() const;
+    // What one admission pass decides against: the started jobs, their network flags and the
+    // free worker, read in turn as it begins and fixed from then on; the jobs it starts are
+    // added. A job that ends meanwhile counts until the next poll(): one frame later, on purpose.
+    // Held here, each lives until the pass ends.
+    struct Pass
+    {
+        Started started;
+        std::vector<bool> on_network; // by started.jobs
+        bool freeing = false, freeing_big = false;
+    };
+    // test(job, on_network): started jobs not ended, or the pass's.
     template <class Test> unsigned count_started(Test test) const;
     Policy *policy_;
     std::shared_ptr<Core> core_;
     std::vector<std::shared_ptr<Job>> queue_;
     std::vector<std::weak_ptr<Job>> active_; // weak: ~Job runs on its thread, not here
     std::uint64_t sequence_ = 0;
+    Pass *pass_ = nullptr; // inside poll()'s admission
     bool closed_ = false, held_ = false, shut_ = false;
 };
 } // namespace ptv::jobs

@@ -21,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace
@@ -731,6 +732,218 @@ TEST_F(Scheduler, RefreshesOfSeveralSourcesRunOneAtATimeInSourceOrder)
     EXPECT_EQ(most.load(), 1);
 }
 
+std::uint32_t by_source(const ptv::jobs::Job &job)
+{
+    return static_cast<std::uint32_t>(job.source());
+}
+
+// A job that says on which thread it was freed.
+struct Watched : Fake
+{
+    Watched(JobClass job_class, std::atomic<std::uintptr_t> *where) : Fake(job_class), where(where)
+    {
+    }
+    ~Watched() override
+    {
+        where->store(this_thread());
+    }
+    std::atomic<std::uintptr_t> *where;
+};
+
+// A job that ends while a pass admits frees no slot for a job after one the pass refused: by
+// each count the policy reads. The pass held that job last, so it is freed on the free worker.
+TEST_F(Scheduler, AJobEndingDuringAPassFreesNoSlotForALaterJob)
+{
+    using Gate = std::function<bool(const ptv::jobs::View &)>;
+    struct Case
+    {
+        const char *name;
+        bool let_go, one_at_a_time;
+        Gate free;
+    };
+    const Case cases[] = {
+        {"running", false, true,
+         [](const ptv::jobs::View &view)
+         { return view.running(JobClass::discovery) + view.stopping(JobClass::discovery) == 0; }},
+        {"stopping_with", true, false,
+         [](const ptv::jobs::View &view)
+         { return view.stopping_with(&ptv::jobs::ClassInfo::big_results) == 0; }},
+        {"touching", false, false,
+         [](const ptv::jobs::View &view) { return view.touching("src/") == 0; }},
+    };
+    policy.orders = by_source;
+    for (const auto &each : cases)
+    {
+        SCOPED_TRACE(each.name);
+        static std::atomic<std::uintptr_t> where; // outlives a failed test's job
+        where.store(0);
+        unsigned hold = 0;
+        {
+            auto first = std::make_shared<Watched>(JobClass::discovery, &where);
+            first->body = [](Fake &self) { (void)self.checkpoint("held"); };
+            hold = host::hold({"ptv-search", "held", first->id()});
+            jobs.submit(first, {"src/list"});
+            ASSERT_TRUE(poll_until([&] { return host::held(hold); }));
+            if (each.let_go)
+                jobs.cancel(first);
+        } // its thread has the last of it
+        std::mutex mutex;
+        std::vector<std::int64_t> began;
+        const auto make = [&](std::int64_t source)
+        {
+            auto job = std::make_shared<Fake>(JobClass::discovery, source);
+            job->body = [&](Fake &self)
+            {
+                const std::lock_guard lock(mutex);
+                began.push_back(self.source());
+            };
+            return job;
+        };
+        const auto earlier = make(1), later = make(2);
+        jobs.submit(later);
+        jobs.submit(earlier);
+        bool ended = false;
+        policy.admits = [&](const ptv::jobs::Job &job, const ptv::jobs::View &view)
+        {
+            const bool free = each.free(view);
+            if (&job == earlier.get() && hold != 0)
+            {
+                host::release(std::exchange(hold, 0));
+                ended = soon([&] { return jobs.alive() == 0; }); // past its thread's job.reset()
+            }
+            return free ? Admit::start : Admit::wait;
+        };
+        jobs.poll();
+        EXPECT_TRUE(ended);
+        EXPECT_TRUE(earlier->queued());
+        EXPECT_TRUE(later->queued());
+        ASSERT_TRUE(soon([&] { return where.load() != 0; }));
+        EXPECT_NE(where.load(), this_thread());
+        EXPECT_TRUE(poll_until([&] { return earlier->ended() && later->ended(); }));
+        if (each.one_at_a_time)
+            EXPECT_EQ(began, (std::vector<std::int64_t>{1, 2}));
+        policy.admits = nullptr;
+        EXPECT_TRUE(soon([&] { return !jobs.freeing() && jobs.alive() == 0; }));
+    }
+}
+
+// A job a pass starts and that ends before the pass does: the pass held it last, so it is freed
+// on the free worker, never the UI thread.
+TEST_F(Scheduler, AJobStartedAndEndedInOnePassIsFreedOnTheFreeWorker)
+{
+    static std::atomic<std::uintptr_t> where; // outlives a failed test's job
+    where.store(0);
+    policy.orders = by_source;
+    jobs.submit(std::make_shared<Watched>(JobClass::counts, &where));
+    const auto after = std::make_shared<Fake>(JobClass::counts, 1);
+    jobs.submit(after);
+    bool asked = false, ended = false;
+    policy.admits = [&](const ptv::jobs::Job &job, const ptv::jobs::View &view)
+    {
+        if (&job == after.get() && !asked)
+        {
+            asked = true;
+            EXPECT_EQ(view.running(JobClass::counts), 1u);
+            ended = soon([&] { return jobs.alive() == 0; }); // past its thread's job.reset()
+            EXPECT_EQ(where.load(), 0u); // the pass holds it still
+            return Admit::wait;
+        }
+        return Admit::start;
+    };
+    jobs.poll();
+    EXPECT_TRUE(asked);
+    EXPECT_TRUE(ended);
+    ASSERT_TRUE(soon([&] { return where.load() != 0; }));
+    EXPECT_NE(where.load(), this_thread());
+    EXPECT_TRUE(poll_until([&] { return after->ended(); }));
+}
+
+// A job that leaves the network during a pass leaves it to no job after one the pass refused;
+// one the pass starts holds it for the rest of the pass.
+TEST_F(Scheduler, AJobLeavingTheNetworkDuringAPassFreesItForNoLaterJob)
+{
+    policy.orders = by_source;
+    auto first = std::make_shared<Fake>(JobClass::address_check, 0);
+    first->body = [](Fake &self)
+    {
+        (void)self.checkpoint("on");
+        self.leave_network();
+        (void)self.checkpoint("off");
+    };
+    const auto on = host::hold({"iptv-probe", "on", first->id()});
+    const auto off = host::hold({"iptv-probe", "off", first->id()});
+    jobs.submit(first);
+    ASSERT_TRUE(poll_until([&] { return host::held(on); }));
+    const auto earlier = std::make_shared<Fake>(JobClass::address_check, 1);
+    const auto later = std::make_shared<Fake>(JobClass::address_check, 2);
+    jobs.submit(later);
+    jobs.submit(earlier);
+    bool asked = false, left = false;
+    policy.admits = [&](const ptv::jobs::Job &job, const ptv::jobs::View &)
+    {
+        if (&job == later.get() && !asked)
+        {
+            asked = true;
+            host::release(on);
+            left = soon([&] { return host::held(off); });
+        }
+        return Admit::start;
+    };
+    jobs.poll();
+    EXPECT_TRUE(left);
+    EXPECT_FALSE(first->on_network());
+    EXPECT_TRUE(earlier->queued());
+    EXPECT_TRUE(later->queued());
+    jobs.poll();
+    EXPECT_FALSE(earlier->queued());
+    EXPECT_TRUE(later->queued());
+    host::release(off);
+    EXPECT_TRUE(poll_until([&] { return first->ended() && earlier->ended() && later->ended(); }));
+}
+
+// What the free worker frees only once a test lets it.
+struct HeldWhenFreed
+{
+    ~HeldWhenFreed()
+    {
+        ptv::jobs::checkpoint("test-free", "destroy");
+    }
+};
+
+// The free worker ending during a pass lets no job in after one the pass refused for it.
+TEST_F(Scheduler, FreeingEndingDuringAPassLetsNoLaterJobIn)
+{
+    policy.orders = by_source;
+    for (const auto gate : {&ptv::jobs::View::freeing, &ptv::jobs::View::freeing_big})
+    {
+        const auto hold = host::hold({"test-free", "destroy"});
+        jobs.dispose(std::make_shared<HeldWhenFreed>());
+        ASSERT_TRUE(soon([&] { return host::held(hold); }));
+        const auto earlier = std::make_shared<Fake>(JobClass::counts, 1);
+        const auto later = std::make_shared<Fake>(JobClass::counts, 2);
+        jobs.submit(later);
+        jobs.submit(earlier);
+        bool asked = false, freed = false;
+        policy.admits = [&](const ptv::jobs::Job &job, const ptv::jobs::View &view)
+        {
+            const auto verdict = (view.*gate)() ? Admit::wait : Admit::start;
+            if (&job == earlier.get() && !asked)
+            {
+                asked = true;
+                host::release(hold);
+                freed = soon([&] { return !jobs.freeing(); });
+            }
+            return verdict;
+        };
+        jobs.poll();
+        EXPECT_TRUE(freed);
+        EXPECT_TRUE(earlier->queued());
+        EXPECT_TRUE(later->queued());
+        EXPECT_TRUE(poll_until([&] { return earlier->ended() && later->ended(); }));
+        policy.admits = nullptr;
+    }
+}
+
 TEST_F(Scheduler, StackAndNameComeFromTheClassTable)
 {
     auto probe = std::make_shared<Fake>(JobClass::address_check);
@@ -942,6 +1155,25 @@ struct Witness
 
 // A job detached at the end of the process: shutdown() waits for its NetworkShutdown, which
 // therefore runs before the static destructors.
+// A poll() from inside an admission pass is a bug the host build stops at.
+TEST(SchedulerDeathTest, APollInsideAnAdmissionPassAborts)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            FakePolicy policy;
+            ptv::jobs::Scheduler jobs(&policy);
+            policy.admits = [&](const ptv::jobs::Job &, const ptv::jobs::View &)
+            {
+                jobs.poll();
+                return Admit::wait;
+            };
+            jobs.submit(std::make_shared<Fake>());
+            jobs.poll();
+        },
+        "poll\\(\\) inside an admission pass");
+}
+
 TEST(SchedulerDeathTest, ShutdownWaitsForEachNetworkShutdownBeforeTheProcessEnds)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");

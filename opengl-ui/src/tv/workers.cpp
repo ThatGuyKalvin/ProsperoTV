@@ -2,6 +2,10 @@
 // Copyright (C) 2026 ThatGuyKalvin
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/workers.hpp"
+
+#ifndef TV_ASSERT_UI_THREAD
+#define TV_ASSERT_UI_THREAD 0 // abort on a poll() inside an admission pass
+#endif
 #include "tv/diag.hpp"
 #include "tv/platform.hpp"
 #include <algorithm>
@@ -366,6 +370,16 @@ void detach(Scheduler::Core &core, void *thread, const char *name)
     core.undetached.push_back(thread);
 }
 
+// Under core.mutex.
+bool freeing_in(const Scheduler::Core &core)
+{
+    return core.free_alive || !core.freeing.empty() || !core.freeing_small.empty();
+}
+bool freeing_big_in(const Scheduler::Core &core)
+{
+    return core.big_in_hand != 0 || !core.freeing.empty();
+}
+
 // Freed on the free worker, which starts itself when none is alive.
 void dispose_on(const std::shared_ptr<Scheduler::Core> &core, std::shared_ptr<const void> item,
                 bool small)
@@ -530,10 +544,16 @@ void *Job::trampoline(void *argument)
 template <class Test> unsigned Scheduler::count_started(Test test) const
 {
     unsigned count = 0;
+    if (pass_ != nullptr)
+    {
+        for (std::size_t i = 0; i < pass_->started.jobs.size(); ++i)
+            count += test(*pass_->started.jobs[i], pass_->on_network[i]) ? 1u : 0u;
+        return count;
+    }
     for (const auto &weak : active_)
     {
         auto job = weak.lock();
-        if (job && test(*job))
+        if (job && !job->ended() && test(*job, job->on_network()))
             ++count;
         put_down(core_, std::move(job));
     }
@@ -561,8 +581,8 @@ Scheduler::Started Scheduler::started() const
 bool View::network_free(const void *except_tag) const
 {
     return scheduler_->count_started(
-               [&](const Job &job) {
-                   return job.on_network() && (except_tag == nullptr || job.tag() != except_tag);
+               [&](const Job &job, bool on_network) {
+                   return on_network && (except_tag == nullptr || job.tag() != except_tag);
                }) == 0;
 }
 unsigned View::queued(JobClass job_class) const
@@ -573,43 +593,41 @@ unsigned View::queued(JobClass job_class) const
 }
 unsigned View::running(JobClass job_class) const
 {
-    return scheduler_->count_started(
-        [&](const Job &job)
-        { return job.job_class() == job_class && job.running() && !job.let_go(); });
+    return scheduler_->count_started([&](const Job &job, bool)
+                                     { return job.job_class() == job_class && !job.let_go(); });
 }
 unsigned View::stopping(JobClass job_class) const
 {
-    return scheduler_->count_started(
-        [&](const Job &job)
-        { return job.job_class() == job_class && job.running() && job.let_go(); });
+    return scheduler_->count_started([&](const Job &job, bool)
+                                     { return job.job_class() == job_class && job.let_go(); });
 }
 unsigned View::stopping() const
 {
-    return scheduler_->count_started([](const Job &job) { return job.running() && job.let_go(); });
+    return scheduler_->count_started([](const Job &job, bool) { return job.let_go(); });
 }
 unsigned View::stopping_with(bool ClassInfo::*flag) const
 {
-    return scheduler_->count_started(
-        [&](const Job &job)
-        { return info(job.job_class()).*flag && job.running() && job.let_go(); });
+    return scheduler_->count_started([&](const Job &job, bool)
+                                     { return info(job.job_class()).*flag && job.let_go(); });
 }
 unsigned View::touching(std::string_view prefix) const
 {
     return scheduler_->count_started(
-        [&](const Job &job)
+        [&](const Job &job, bool)
         {
-            return !job.ended() &&
-                   std::any_of(job.files().begin(), job.files().end(),
+            return std::any_of(job.files().begin(), job.files().end(),
                                [&](const std::string &file) { return file.starts_with(prefix); });
         });
 }
 bool View::freeing() const
 {
-    return scheduler_->freeing();
+    const auto *pass = scheduler_->pass_;
+    return pass != nullptr ? pass->freeing : scheduler_->freeing();
 }
 bool View::freeing_big() const
 {
-    return scheduler_->freeing_big();
+    const auto *pass = scheduler_->pass_;
+    return pass != nullptr ? pass->freeing_big : scheduler_->freeing_big();
 }
 
 Scheduler::Scheduler(Policy *policy) : policy_(policy), core_(std::make_shared<Core>())
@@ -708,6 +726,13 @@ void Scheduler::resend_cancels()
 
 void Scheduler::poll()
 {
+#if TV_ASSERT_UI_THREAD
+    if (pass_ != nullptr)
+    {
+        std::fprintf(stderr, "[jobs] poll() inside an admission pass\n");
+        std::abort();
+    }
+#endif
     std::erase_if(active_,
                   [&](const auto &weak)
                   {
@@ -723,6 +748,15 @@ void Scheduler::poll()
                 cancel(job);
     if (queue_.empty())
         return;
+    // Before `waiting`, so it goes last: a job started here that ended is the pass's to put down.
+    Pass pass{started(), {}};
+    for (const auto &job : pass.started.jobs)
+        pass.on_network.push_back(job->on_network());
+    {
+        const std::lock_guard lock(core_->mutex);
+        pass.freeing = freeing_in(*core_);
+        pass.freeing_big = freeing_big_in(*core_);
+    }
     auto waiting = queue_;
     std::stable_sort(waiting.begin(), waiting.end(),
                      [&](const auto &first, const auto &second)
@@ -731,6 +765,15 @@ void Scheduler::poll()
                          const auto b = policy_ ? policy_->order(*second) : 0u;
                          return a != b ? a < b : first->sequence_ < second->sequence_;
                      });
+    struct Scope
+    {
+        Pass *&slot;
+        Pass *saved;
+        ~Scope()
+        {
+            slot = saved;
+        }
+    } const scope{pass_, std::exchange(pass_, &pass)};
     for (const auto &job : waiting)
         if (admits(*job))
             admit_one(job);
@@ -805,6 +848,11 @@ void Scheduler::launch(std::shared_ptr<Job> job)
     }
     (void)launch.release(); // the thread's now
     detach(*core_, thread, about.name);
+    if (pass_ != nullptr)
+    {
+        pass_->started.jobs.push_back(job);
+        pass_->on_network.push_back(about.network_slot);
+    }
 }
 
 void Scheduler::close()
@@ -841,12 +889,12 @@ void Scheduler::dispose(std::shared_ptr<const void> item, bool small)
 bool Scheduler::freeing() const
 {
     const std::lock_guard lock(core_->mutex);
-    return core_->free_alive || !core_->freeing.empty() || !core_->freeing_small.empty();
+    return freeing_in(*core_);
 }
 bool Scheduler::freeing_big() const
 {
     const std::lock_guard lock(core_->mutex);
-    return core_->big_in_hand != 0 || !core_->freeing.empty();
+    return freeing_big_in(*core_);
 }
 
 unsigned Scheduler::alive() const
