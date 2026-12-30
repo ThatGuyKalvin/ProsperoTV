@@ -469,12 +469,12 @@ void App::draw_pairing(ui::Canvas &canvas) const
         const float cell = std::floor(380.0f / (pair_qr_size_ + 8));
         const float size = cell * (pair_qr_size_ + 8);
         const float left = 380.0f, top = 350.0f;
-        list.rounded_rect({left, top, size, size}, 0, Color::rgb(0xffffff));
+        list.rounded_rect({left, top, size, size}, 0, tone::qr_paper);
         for (int y = 0; y < pair_qr_size_; ++y)
             for (int x = 0; x < pair_qr_size_; ++x)
                 if (pair_qr_[static_cast<size_t>(y * pair_qr_size_ + x)])
                     list.rounded_rect({left + (x + 4) * cell, top + (y + 4) * cell, cell, cell}, 0,
-                                      Color::rgb(0x000000));
+                                      tone::qr_ink);
     }
     ui::text(list, fonts.semibold, tr("1. Scan to open the remote"), 825, 390, 30, theme.text);
     ui::text(list, fonts.regular, pair_url_.empty() ? tr("Remote unavailable") : pair_url_, 825,
@@ -1616,7 +1616,7 @@ void App::draw_tuning(Frame &frame, const std::string &channel_id, float t,
     list.glow(set.inset(-40.0f), theme.radius_card + 40.0f, 240.0f, accent.with_alpha(0.28f));
     list.push_transform(scale, kTuningArt.cx(), kTuningArt.cy(), 0.0f, lift);
     list.shadow({set.x, set.y + 28.0f, set.w, set.h}, theme.radius_card, 60.0f,
-                Color::rgb(0x000000, 0.55f));
+                tone::black.with_alpha(0.55f));
     if (channel)
         draw_channel_art(list, fonts, kTuningArt, theme.radius_card, *channel,
                          shared_.images.find(channel->tvg_logo));
@@ -1752,7 +1752,7 @@ void App::draw(Frame &frame, bool themed) const
     frame.glass_texture = glass_texture_;
     if (sleeping_)
     {
-        frame.scene.rounded_rect({0, 0, kWidth, kHeight}, 0, Color::rgb(0));
+        frame.scene.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::black);
         return;
     }
     frame.backdrop = dusk_sky(lean_.value(), lean_dark_.value(), lean_amount_.value, drift_ * 0.6f);
@@ -1849,7 +1849,7 @@ void App::draw_intro(ui::Canvas &canvas) const
     // The room is dark until the view is through the glass.
     const float dark = 1.0f - tween::smoothstep(tween::inverse_lerp(0.35f, 0.9f, dive));
     list.rounded_rect({-8.0f, -8.0f, kWidth + 16.0f, kHeight + 16.0f}, 0.0f,
-                      Color::rgb(0x070202, dark));
+                      tone::intro_room.with_alpha(dark));
 
     // Where the screen is before the set is drawn, so the view can aim at it.
     const Rect body = tv_body(kIntroSet);
@@ -1866,21 +1866,22 @@ void App::draw_intro(ui::Canvas &canvas) const
 
     // The light the picture throws on the room.
     list.glow(body.inset(-30.0f), 60.0f, 260.0f, tone::ember.with_alpha(0.26f * open));
-    list.shadow({body.x, body.y + 30.0f, body.w, body.h}, 40.0f, 70.0f, Color::rgb(0x000000, 0.6f));
-    const ArtColors wood{Color::rgb(0xb4572a), Color::rgb(0x6e2a14),
-                         gfx::mix(tone::ember, Color::rgb(0x3a1410), 1.0f - open)};
+    list.shadow({body.x, body.y + 30.0f, body.w, body.h}, 40.0f, 70.0f,
+                tone::black.with_alpha(0.6f));
+    const ArtColors wood{tone::intro_wood[0], tone::intro_wood[1],
+                         gfx::mix(tone::ember, tone::intro_wood[2], 1.0f - open)};
     const Rect screen = draw_tv_shell(list, kIntroSet, 44.0f, wood);
     const float corner = screen.h * 0.13f;
 
     // Off: dark glass. Then a line of light across it, which opens.
-    list.rounded_rect(screen, corner, Color::rgb(0x0b0504));
+    list.rounded_rect(screen, corner, tone::intro_glass);
     if (line > 0.0f)
     {
         const float lit_w = screen.w * (open > 0.0f ? 1.0f : 0.06f + 0.94f * line);
         const float lit_h = tween::lerp(5.0f, screen.h, open);
         const Rect lit{screen.cx() - lit_w * 0.5f, screen.cy() - lit_h * 0.5f, lit_w, lit_h};
         list.push_clip(lit);
-        list.gradient_rect(screen, corner, Color::rgb(0xc8431f), tone::wine);
+        list.gradient_rect(screen, corner, tone::intro_glass_lit, tone::wine);
         // The picture: the app's mark and name, as a station's card.
         list.push_opacity(mark);
         list.circle(screen.cx(), screen.cy() - 26.0f, 150.0f, kWhite.with_alpha(0.06f));

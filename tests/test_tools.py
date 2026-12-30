@@ -222,6 +222,19 @@ model -> store
                       result.stderr)
         self.assertNotIn("widgets/row.hpp -> status_codes.hpp", result.stderr)
 
+    def test_colour_outside_tokens_fails(self):
+        config = (ROOT / "opengl-ui/tools/layers.txt").read_text(encoding="utf-8")
+        files = {"opengl-ui/src/tv/widgets/row.cpp": "auto c = Color::rgb(0x190807);\n",
+                 "opengl-ui/src/tv/home_screen.cpp": "// Color::rgb(1) in a comment\nauto c = Color::rgb (2);\n",
+                 "opengl-ui/src/tv/widgets/tokens.cpp": "Color hex(unsigned v) { return Color::rgb(v); }\n"}
+        result = self.run_layers(files, config)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("widgets/row.cpp -> Color::rgb( not allowed: widgets/row.cpp:1 ('Color::rgb(' in widgets)",
+                      result.stderr)
+        self.assertIn("home_screen.cpp -> Color::rgb( not allowed: home_screen.cpp:2 ('Color::rgb(' in ui)",
+                      result.stderr)
+        self.assertNotIn("widgets/tokens.cpp -> Color::rgb(", result.stderr)
+
     def test_repository_layers_pass(self):
         result = subprocess.run([sys.executable, str(ROOT / "opengl-ui/tools/check-layers.py")],
                                 capture_output=True, text=True, timeout=60)

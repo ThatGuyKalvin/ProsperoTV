@@ -753,7 +753,7 @@ void UpdateSheet::draw(ui::Canvas &canvas) const
                         still ? 0.0f : 30.0f * (1.0f - pop));
 
     list.shadow({kPanel.x, kPanel.y + 30.0f, kPanel.w, kPanel.h}, theme.radius_card, 80.0f,
-                Color::rgb(0x000000, 0.5f));
+                tone::black.with_alpha(0.5f));
     ui::draw_overlay_panel(canvas, theme, kPanel, true, 0.6f);
     ui::Painter paint(list, fonts, theme, canvas.glass);
     const float right = kPanel.x + kPanel.w - 64.0f;

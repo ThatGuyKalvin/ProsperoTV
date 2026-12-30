@@ -11,32 +11,12 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <iterator>
 
 namespace ptv
 {
 
 namespace
 {
-
-struct Ground
-{
-    std::uint32_t top;
-    std::uint32_t bottom;
-    std::uint32_t accent;
-};
-
-// Channel grounds: every one sits comfortably on the red page.
-constexpr Ground kGrounds[] = {
-    {0xc9483f, 0x4a1a2c, 0xff9a7a}, // ember
-    {0x8a3f9a, 0x2b1746, 0xd9a3ff}, // orchid
-    {0xc98d2f, 0x4a2c12, 0xffd98a}, // amber
-    {0x2f8fa3, 0x12303f, 0x8fe3f0}, // lagoon
-    {0x4fae6d, 0x163325, 0xa6f0bf}, // fern
-    {0x5d6cd6, 0x1c2152, 0xb0b9ff}, // dusk blue
-    {0xd4587a, 0x47162b, 0xffa8c2}, // rose
-    {0x35b0a4, 0x10363a, 0x9df0e4}, // teal
-};
 
 // FNV-1a: stable across builds, which a std::hash is not promised to be.
 std::uint32_t hash(std::string_view text)
@@ -172,8 +152,8 @@ const ui::FontRef &title_face(const ui::Fonts &fonts, std::string_view text)
 
 ArtColors art_colors(std::string_view channel_id)
 {
-    const Ground &ground = kGrounds[hash(channel_id) % std::size(kGrounds)];
-    return {Color::rgb(ground.top), Color::rgb(ground.bottom), Color::rgb(ground.accent)};
+    const auto &ground = tone::channel_grounds[hash(channel_id) % tone::channel_grounds.size()];
+    return {ground.top, ground.bottom, ground.accent};
 }
 
 Rect tv_body(const Rect &r)
