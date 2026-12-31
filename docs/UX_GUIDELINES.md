@@ -73,9 +73,9 @@ No banners.
 | Queued | Sources row: "Waiting to refresh" (only if the user asked) | Queued, Pending, Scheduled job |
 | Empty: no source | "Add a source to start watching" + **Add source** | No data, 0 titles, Nothing here |
 | Empty: every source off | "All your sources are off" + **Go to Sources**, on every screen | Blank screens, No results, the no-source text |
-| Empty: no list yet (a source exists, its first refresh hasn't finished) | Under 10 s: skeleton. Over 10 s: "Getting channels" + bar ([progress rules](#loading-and-progress)). Failed or canceled: inline "Couldn't get Willow's channels" (or movies, series) + **Try again**; the reason on its Sources row | The no-source text, 0 channels, an empty grid |
+| Empty: no list yet (a source exists, its first refresh hasn't finished) | Under 10 s: skeleton. Over 10 s: "Getting channels" + bar ([progress rules](#loading-and-progress)). Failed: inline "Couldn't get Willow's channels" (or movies, series; episodes: "Couldn't get the episodes") + **Try again**; the reason on its Sources row. Canceled: "Not refreshed yet" + **Refresh** on Home, Live TV and Movies alike, as on its row | The no-source text, 0 channels, an empty grid |
 | Empty: no results | "No results for “xyz”" + a suggestion ("Check the spelling") | 0 results found, No matches in saved sources |
-| Empty: filtered out | "No channels match these filters" + **Clear filters** | The no-source text |
+| Empty: filtered out | "Nothing here with these filters" + **Clear filters**; Favorites with none: "No favorites yet" / "Press Square on a channel to add it"; Recent or Most watched with none: "Nothing watched yet" / "Channels you watch show here"; parental rules: "Kids-only mode is on" or "Hidden by parental controls", never "has no"; categories the viewer hid (no parental rule): "Some categories are hidden"; nothing set to clear (an empty category): "Nothing in this list", no button | The no-source text |
 | Offline | Corner: "No internet". Dialog body: "No internet connection." | Offline (alone), Network error, codes |
 | Failed | "Couldn't <verb> <thing>" + **Try again**; body only if the user can act | Error, Failed, Oops, Something went wrong, Unable to, X could not be Y, Invalid, Sorry, codes |
 | Canceled | Button **Cancel**; afterwards nothing, the previous state stays | Aborted, Stopped, Interrupted, a toast |

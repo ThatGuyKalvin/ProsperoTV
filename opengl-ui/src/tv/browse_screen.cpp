@@ -10,7 +10,9 @@
 
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
+#include "tv/persisted_text.hpp"
 #include "tv/title_text.hpp"
+#include "tv/widgets/progress.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -452,7 +454,12 @@ bool BrowseScreen::takes_focus() const
 {
     // A search that empties Favorites leaves the focus on the tab bar, where Back clears it.
     const Model &model = shared_.model;
-    return !favorites_ || !model.has_catalog() || count() > 0;
+    // A wait has nothing to focus until its Cancel comes: the tab bar holds the focus, and it
+    // comes back to the screen with the button.
+    if (!model.has_catalog())
+        return inline_button() ||
+               (inline_.show == InlineState::Show::progress && !inline_.progress.cancel.empty());
+    return !favorites_ || count() > 0;
 }
 
 std::array<bool, kLetterCount> BrowseScreen::leads() const
@@ -497,17 +504,10 @@ BrowseScreen::Result BrowseScreen::handle(const InputFrame &input, ui::Feedback 
     Model &model = shared_.model;
     if (!model.has_catalog())
     {
-        if (!model.is_set_up(model.active_source()) && input.is_pressed(Action::confirm))
-        {
-            feedback.play(audio::Cue::select);
-            return Result::sources;
-        }
-        if (model.catalog_failed() && !model.refreshing() && input.is_pressed(Action::confirm))
-        {
-            feedback.play(audio::Cue::select);
-            model.refresh(true);
-        }
-        return Result::none;
+        Result result = Result::none;
+        if (input.is_pressed(Action::confirm))
+            (void)act_inline(feedback, &result);
+        return result;
     }
     // The letter jump is a layer over the list: it has the controller while it is open.
     if (letters_.is_open())
@@ -536,7 +536,7 @@ BrowseScreen::Result BrowseScreen::handle(const InputFrame &input, ui::Feedback 
             emptied_by_search_ = false; // the chips are the viewer's choice now
         if (input.nav == Direction::down || input.is_pressed(Action::confirm))
         {
-            if (count() > 0)
+            if (count() > 0 || inline_button())
             {
                 zone_ = Zone::grid;
                 feedback.play(audio::Cue::focus, 0.97f);
@@ -562,12 +562,15 @@ BrowseScreen::Result BrowseScreen::handle(const InputFrame &input, ui::Feedback 
 
     if (count() == 0)
     {
+        Result result = Result::none;
         if (!favorites_ && input.nav == Direction::up)
         {
             zone_ = Zone::groups;
             feedback.play(audio::Cue::focus, 1.03f);
         }
-        return Result::none;
+        else if (input.is_pressed(Action::confirm))
+            (void)act_inline(feedback, &result);
+        return result;
     }
 
     const int before = grid_.focus();
@@ -711,11 +714,28 @@ void BrowseScreen::update(float dt)
     {
         focused_id_.clear();
     }
+    // ---- what stands in for an empty list: one of the five, or the wait ----
+    inline_ = shared_.messages.inline_for(list_state());
+    kids_only_ = model.has_catalog() && count() == 0 && !favorites_ && !model.filtering() &&
+                 model.parental().kids_only() && model.group() != Group::recent &&
+                 model.group() != Group::most_watched;
+    if (kids_only_)
+    {
+        inline_ = {};
+        // Nothing the provider offers is marked for children, or approved by a parent: an
+        // empty app is not a broken one.
+        empty_.title = tr("Kids-only mode is on");
+        empty_.body = tr("No category is approved for kids yet. A parent can approve "
+                         "categories or leave kids-only mode in Settings.");
+        empty_.action.clear();
+    }
+
     if (count() == 0 || !model.name_ordered())
         letters_.close();
-    // An empty list, All or a search's too, leaves only its chips to stand on; a search that
-    // fills again gives the list its focus back.
-    if (zone_ == Zone::grid && count() == 0 && !favorites_ && model.has_catalog())
+    // An empty list with no button leaves only its chips to stand on; a search that fills
+    // again gives the list its focus back. A button that appears is one Down away.
+    if (zone_ == Zone::grid && count() == 0 && !favorites_ && model.has_catalog() &&
+        !inline_button())
     {
         zone_ = Zone::groups;
         emptied_by_search_ = model.narrowed();
@@ -762,61 +782,30 @@ void BrowseScreen::update(float dt)
     empty_.update(dt);
     swap_.update(dt);
     star_.update(dt, 5.0f);
+}
 
-    // ---- what an empty screen says ----
-    empty_.action_button = ui::Button::cross;
-    if (!model.has_catalog() && !model.is_set_up(model.active_source()))
-    {
-        empty_.title = tr("No channels yet");
-        empty_.body = tr("Add a playlist or account on the Sources tab.");
-        empty_.action = tr("Open Sources");
-        empty_.set_bounds({420.0f, 300.0f, 1080.0f, 480.0f});
-    }
-    else if (!model.has_catalog())
-    {
-        empty_.title = tr("The channel list could not be loaded");
-        empty_.body = model.catalog_error();
-        empty_.action = model.refreshing() ? "" : tr("Try again");
-        empty_.set_bounds({420.0f, 300.0f, 1080.0f, 480.0f});
-    }
-    else
-    {
-        empty_.set_bounds({420.0f, 560.0f, 1080.0f, 380.0f});
-        if (model.filtering())
-        {
-            empty_.title = tr("No channels match");
-            empty_.body = tr("Try fewer filters, or check the spelling.");
-            empty_.action = tr("Clear the search");
-            empty_.action_button = ui::Button::circle;
-        }
-        else if (favorites_)
-        {
-            // Nothing here takes the focus, so Cross does nothing: no action to offer.
-            empty_.title = tr("No favorites yet");
-            empty_.body = tr("Favorite a channel in Live TV to keep it here.");
-            empty_.action.clear();
-        }
-        else if (model.parental().kids_only() && model.group() != Group::recent &&
-                 model.group() != Group::most_watched)
-        {
-            // Nothing the provider offers is marked for children, or approved
-            // by a parent: an empty app is not a broken one.
-            empty_.title = tr("Kids-only mode is on");
-            empty_.body = tr("No category is approved for kids yet. A parent can approve "
-                             "categories or leave kids-only mode in Settings.");
-            empty_.action.clear();
-        }
-        else
-        {
-            empty_.title = tr("Nothing here yet");
-            empty_.body =
-                model.group() == Group::recent ? tr("Channels you watch are listed here.")
-                : model.group() == Group::most_watched
-                    ? tr("Watch a live channel for at least ten seconds to begin this list.")
-                    : tr("This source has no channels of this kind.");
-            empty_.action.clear();
-        }
-    }
+ListState BrowseScreen::list_state()
+{
+    const Model &model = shared_.model;
+    ListState state;
+    const auto *source = model.saved_source(model.selected_source_id());
+    state.source = source ? source_display_name(*source) : std::string();
+    state.any_source = model.is_set_up(model.active_source());
+    state.has_list = model.has_catalog() || model.source_empty();
+    state.loading_since = model.channels_started_ms();
+    state.downloading = model.refreshing(); // not a read of the saved list
+    state.cancelled = model.channels_cancelled();
+    state.source_has_none =
+        model.source_empty() || (model.has_catalog() && model.channel_count() == 0);
+    state.items = count() > 0;
+    state.query = model.query();
+    const bool watched = model.group() == Group::recent || model.group() == Group::most_watched;
+    state.filtered = model.filtering() || (!favorites_ && model.group() != Group::all && !watched);
+    state.favorites = favorites_;
+    state.watched = !favorites_ && watched;
+    state.so_far =
+        hold_.take(model.refresh_started_ms(), std::uint64_t{model.refresh_progress()}) / 1000u * 1000u;
+    return state;
 }
 
 void BrowseScreen::draw_hero_text(ui::Canvas &canvas, const iptv::ChannelView &channel,
@@ -998,33 +987,73 @@ void BrowseScreen::draw_list_header(ui::Canvas &canvas) const
     list.pop_opacity();
 }
 
+bool BrowseScreen::inline_button() const
+{
+    return inline_.show == InlineState::Show::empty &&
+           inline_.empty.action != widgets::EmptyAction::none;
+}
+
+bool BrowseScreen::act_inline(ui::Feedback &feedback, Result *result)
+{
+    Model &model = shared_.model;
+    if (inline_.show == InlineState::Show::progress && !inline_.progress.cancel.empty() &&
+        model.refreshing())
+    {
+        model.cancel_refresh();
+        feedback.play(audio::Cue::select);
+        return true;
+    }
+    if (inline_.show != InlineState::Show::empty)
+        return false;
+    switch (inline_.empty.action)
+    {
+    case widgets::EmptyAction::none:
+        return false;
+    case widgets::EmptyAction::add_source:
+    case widgets::EmptyAction::go_to_sources:
+        *result = Result::sources;
+        break;
+    case widgets::EmptyAction::try_again:
+        model.refresh(true);
+        break;
+    case widgets::EmptyAction::clear_filters:
+        model.clear_narrowing();
+        model.clear_filters();
+        if (!favorites_ && model.group() != Group::all)
+            apply_group(group_key(Group::all));
+        break;
+    }
+    feedback.play(audio::Cue::select);
+    return true;
+}
+
+void BrowseScreen::draw_inline(ui::Canvas &canvas) const
+{
+    const bool focused = shared_.screen_focused && zone_ != Zone::groups;
+    const float pop = shared_.focus_pop.value();
+    const float cx = kMargin + kGridWidth * 0.5f;
+    const float top = shared_.model.has_catalog() ? kGridTop + 40.0f : 400.0f;
+    if (inline_.show == InlineState::Show::empty)
+        widgets::draw_empty(canvas.list, canvas.fonts, cx, top, kGridWidth, inline_.empty, focused,
+                            pop);
+    else if (inline_.show == InlineState::Show::progress)
+    {
+        widgets::ProgressView view = inline_.progress;
+        view.focused = focused;
+        widgets::draw_progress(canvas.list, canvas.fonts, cx, top, view, shared_.clock,
+                               shared_.settings.reduced_motion, pop);
+    }
+}
+
 void BrowseScreen::draw_waiting(ui::Canvas &canvas) const
 {
-    // The shape of the screen while the saved catalog is read.
+    // The shape of the screen while the list comes.
     gfx::DrawList &list = canvas.list;
-    const Color bone = kWhite.with_alpha(0.09f);
+    const Color bone = tone::skeleton_block;
     list.rounded_rect({kMargin, 140.0f, 300.0f, 18.0f}, 8.0f, bone);
     list.rounded_rect({kMargin, 180.0f, 820.0f, 64.0f}, 16.0f, bone);
     list.rounded_rect({kMargin, 262.0f, 480.0f, 26.0f}, 10.0f, bone);
     list.rounded_rect(kHeroArt, kHeroRadius, bone);
-    // Say what the wait is for: the first launch has nothing saved to show.
-    if (shared_.model.refreshing())
-    {
-        const ui::Theme &theme = shared_.theme;
-        ui::text(list, canvas.fonts.semibold, tr("Downloading the channel list"), kMargin, 352.0f,
-                 28.0f, theme.text);
-        const unsigned so_far = shared_.model.refresh_progress() / 1000u * 1000u;
-        ui::text(list, canvas.fonts.regular,
-                 so_far != 0
-                     ? locale::count("%s channel so far. Later launches open from the copy "
-                                     "saved on this console.",
-                                     "%s channels so far. Later launches open from the copy "
-                                     "saved on this console.",
-                                     so_far)
-                     : std::string(tr("This happens once. Later launches open from the copy saved "
-                                      "on this console.")),
-                 kMargin, 392.0f, 23.0f, theme.text_muted);
-    }
     const float w = (kGridWidth - (kColumns - 1) * kGapX) / kColumns;
     for (int i = 0; i < kColumns * kRowsInView; ++i)
         draw_tile_placeholder(
@@ -1039,10 +1068,9 @@ void BrowseScreen::draw(ui::Canvas &canvas) const
     const Model &model = shared_.model;
     if (!model.has_catalog())
     {
-        if (model.catalog_failed() || !model.is_set_up(model.active_source()))
-            empty_.draw(canvas);
-        else
+        if (inline_.show == InlineState::Show::skeleton)
             draw_waiting(canvas);
+        draw_inline(canvas);
         return;
     }
 
@@ -1087,7 +1115,10 @@ void BrowseScreen::draw(ui::Canvas &canvas) const
     draw_list_header(canvas);
     if (count() == 0)
     {
-        empty_.draw(canvas);
+        if (kids_only_)
+            empty_.draw(canvas);
+        else
+            draw_inline(canvas);
         return;
     }
     grid_.draw(canvas);
@@ -1142,14 +1173,19 @@ int BrowseScreen::hints(ui::Hint *out, int capacity) const
         if (count < capacity)
             out[count++] = hint;
     };
+    // The button that stands in for the list: its verb.
+    const char *verb = inline_button()                                ? inline_.empty.button.c_str()
+                       : inline_.show == InlineState::Show::progress &&
+                               !inline_.progress.cancel.empty()       ? inline_.progress.cancel.c_str()
+                                                                      : nullptr;
     if (!model.has_catalog())
     {
-        if (!model.is_set_up(model.active_source()))
-            add({ui::Button::cross, tr("Open Sources")});
-        else if (model.catalog_failed() && !model.refreshing())
-            add({ui::Button::cross, tr("Try again")});
+        if (verb)
+            add({ui::Button::cross, verb});
         return count;
     }
+    if (zone_ == Zone::grid && grid_.count() == 0 && verb)
+        add({ui::Button::cross, verb});
     if (zone_ == Zone::groups)
     {
         add({ui::Button::dpad, tr("Choose a list")});

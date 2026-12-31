@@ -7,6 +7,8 @@
 #include "tv/widgets/letter_jump.hpp"
 #include "tv/widgets/list.hpp"
 #include "ui/glyphs.hpp"
+
+#include <utility>
 namespace ptv
 {
 class VodScreen
@@ -21,10 +23,32 @@ class VodScreen
     void refresh();
     void draw(ui::Canvas &) const;
     std::vector<ArtWant> image_urls() const;
+    const InlineState &inline_state() const
+    {
+        return inline_;
+    }
     int hints(ui::Hint *, int) const;
+    // The empty state's Add source or Go to Sources was pressed: taken once.
+    bool take_wants_sources()
+    {
+        return std::exchange(wants_sources_, false);
+    }
     bool details_open() const
     {
         return details_open_;
+    }
+    // Something to focus: the overview with no source has its button, one with none has not;
+    // a wait has none until its Cancel (the tab bar holds the focus meanwhile, as in Live TV).
+    bool takes_focus() const
+    {
+        using Show = InlineState::Show;
+        if (standing_in() && inline_.show == Show::empty)
+            return inline_.empty.action != widgets::EmptyAction::none;
+        if (!standing_in() && (!rows_.empty() || shared_.model.view.vod_kind < 0))
+            return true;
+        if (inline_.show == Show::nothing || inline_.show == Show::skeleton)
+            return false;
+        return inline_.show != Show::progress || !inline_.progress.cancel.empty();
     }
     bool filters_open() const
     {
@@ -131,9 +155,41 @@ class VodScreen
     const Row *focused() const;
     // Cross starts the video, rather than opening a list.
     bool focused_plays() const;
+    // What stands in for an empty list, and what its button does.
+    ListState list_state();
+    InlineState overview_state() const;
+    widgets::InlineMessage list_note() const;
+    // A playlist's on-demand titles come with its channel list, which is on its way.
+    bool channels_coming() const
+    {
+        const Model &model = shared_.model;
+        return model.active_source() == iptv::SourceKind::Custom && !model.has_catalog() &&
+               model.channels_started_ms().has_value();
+    }
+    // The source's list was cancelled or failed before it came: it is not refreshed, not empty.
+    bool list_never_came() const
+    {
+        const Model &model = shared_.model;
+        return model.active_source() == iptv::SourceKind::Custom && !model.has_catalog() &&
+               !model.refreshing() && !model.source_empty() &&
+               !model.vod().loaded() && (model.channels_cancelled() || model.catalog_failed());
+    }
+    // The overview's cards give way to an inline state.
+    bool standing_in() const
+    {
+        return shared_.model.view.vod_kind < 0 && inline_.show != InlineState::Show::list;
+    }
+    bool act_inline(ui::Feedback &feedback);
+    void draw_inline(ui::Canvas &canvas) const;
+    InlineState inline_;
+    widgets::InlineMessage note_; // a fact about the list shown, in the old status line's place
+    widgets::ProgressHold hold_;
+    bool wants_sources_ = false;
     Shared &shared_;
     std::vector<Row> rows_;
     std::string category_text_; // view.vod_category, to show
+    // What took titles out of the list: parental rules, or categories the viewer hid.
+    bool parental_out_ = false, hidden_out_ = false;
     unsigned revision_ = ~0u, model_revision_ = ~0u, counts_revision_ = ~0u;
     Rows source_{*this};
     widgets::Grid grid_; // movies and series: posters

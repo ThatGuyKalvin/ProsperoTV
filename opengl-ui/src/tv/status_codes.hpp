@@ -127,6 +127,7 @@ enum class ModelStatus : std::uint8_t
     source_tvheadend,
     source_none,
     no_channels_yet,
+    not_refreshed,
     add_source,
     showing_saved_copy,
     copy_fresh,

@@ -7,7 +7,11 @@
 #include "tv/locale_format.hpp"
 #include "tv/persisted_text.hpp"
 #include "tv/title_text.hpp"
+#include "tv/widgets/button.hpp"
+#include "tv/widgets/empty_state.hpp"
 #include "tv/widgets/focus.hpp"
+#include "tv/widgets/load_timer.hpp"
+#include "tv/widgets/progress.hpp"
 #include <algorithm>
 namespace ptv
 {
@@ -68,9 +72,36 @@ void HomeScreen::remember()
     spot.index = focus_[i];
     memory.remember("home", spot);
 }
+InlineState HomeScreen::list_state() const
+{
+    const Model &model = shared_.model;
+    ListState state;
+    const auto *source = model.saved_source(model.selected_source_id());
+    state.source = source ? source_display_name(*source) : std::string();
+    state.any_source = true;
+    state.has_list = model.source_empty();
+    state.cancelled = model.channels_cancelled();
+    state.source_has_none = model.source_empty();
+    return shared_.messages.inline_for(state);
+}
 void HomeScreen::handle(const InputFrame &input, ui::Feedback &feedback)
 {
     update();
+    if (no_source() || waiting() || no_list())
+    {
+        if (input.is_pressed(Action::confirm) && no_source())
+        {
+            wants_sources_ = true;
+            feedback.play(audio::Cue::select);
+        }
+        else if (input.is_pressed(Action::confirm) && no_list() &&
+                 list_state().empty.action == widgets::EmptyAction::try_again)
+        {
+            shared_.model.refresh(true);
+            feedback.play(audio::Cue::select);
+        }
+        return;
+    }
     if (input.nav == Direction::left || input.nav == Direction::right)
     {
         const int next = std::clamp(column_ + (input.nav == Direction::left ? -1 : 1), 0, 2);
@@ -99,7 +130,12 @@ void HomeScreen::handle(const InputFrame &input, ui::Feedback &feedback)
             std::clamp(top_[column_], std::max(0, focus_[column_] - 4), focus_[column_]);
         remember();
     }
-    else if (input.is_pressed(Action::confirm) && !rows_[column_].empty())
+    else if (input.is_pressed(Action::confirm) && rows_[column_].empty())
+    {
+        wants_live_ = true; // an empty column's way on
+        feedback.play(audio::Cue::select);
+    }
+    else if (input.is_pressed(Action::confirm))
     {
         const auto &item = rows_[column_][focus_[column_]];
         const bool ok = shared_.model.play_home(item.id, item.on_demand);
@@ -134,6 +170,34 @@ void HomeScreen::draw(ui::Canvas &canvas) const
         tr("Your unfinished movies, episodes and last live channel appear here."),
         tr("Favorite a channel in Live TV to keep it here."),
         tr("Watch channels to build this list. Program details appear when a guide is available.")};
+    // No source, or the first list on its way: one state stands in for the three columns.
+    if (no_source())
+    {
+        ListState state;
+        state.any_source = false;
+        widgets::draw_empty(list, fonts, 960.0f, 400.0f, 1100.0f,
+                            shared_.messages.inline_for(state).empty, shared_.screen_focused,
+                            shared_.focus_pop.value());
+        return;
+    }
+    if (no_list())
+    {
+        widgets::draw_empty(list, fonts, 960.0f, 400.0f, 1100.0f, list_state().empty,
+                            shared_.screen_focused, shared_.focus_pop.value());
+        return;
+    }
+    if (waiting())
+    {
+        if (widgets::LoadTimer::stage(shared_.model.channels_started_ms(),
+                                      shared_.messages.now_ms()) != widgets::LoadStage::none)
+            for (unsigned column = 0; column < 3; ++column)
+                widgets::draw_skeleton(list, {kMargin + column * 584.0f, 232, 552, 112}, 1, 5,
+                                       8.0f, shared_.clock, shared_.settings.reduced_motion);
+        return;
+    }
+    const std::string_view waiting = shared_.model.home_play_id();
+    const auto wait = widgets::LoadTimer::stage(shared_.model.home_play_started_ms(),
+                                                shared_.messages.now_ms());
     for (unsigned column = 0; column < rows_.size(); ++column)
     {
         const float x = kMargin + column * 584;
@@ -172,8 +236,13 @@ void HomeScreen::draw(ui::Canvas &canvas) const
                             image.height * scale},
                            {0, 0, 1, 1}, kWhite);
             }
-            const float text_x = x + (image.id ? 92 : 18), width = x + 532 - text_x;
-            const auto name = saved_episode_text(item.title, item.numbered_episode);
+            const bool spinning = item.id == waiting && wait != widgets::LoadStage::none;
+            const float text_x = x + (image.id ? 92 : 18),
+                        width = x + (spinning ? 492 : 532) - text_x;
+            const auto name =
+                !item.title.empty()
+                    ? saved_episode_text(item.title, item.numbered_episode)
+                    : std::string(item.on_demand ? tr("Untitled") : tr("Unnamed channel"));
             const auto about =
                 saved_season_text(group_text(item.id, item.detail), item.numbered_episode);
             const auto &title = face_for(fonts, fonts.semibold, name);
@@ -182,6 +251,10 @@ void HomeScreen::draw(ui::Canvas &canvas) const
                      24, theme.text);
             ui::text(list, detail, detail.font->fit(readable(detail, about), 20, width), text_x,
                      y + 66, 20, theme.text_muted);
+            // A press that waits for its episodes: past 1 s a spinner on the tile; Back cancels.
+            if (spinning)
+                widgets::draw_busy(list, x + 516, y + 56, 12.0f, tone::cream, shared_.clock,
+                                   shared_.settings.reduced_motion);
             if (item.on_demand)
             {
                 const auto minutes = item.position_us / 60000000;

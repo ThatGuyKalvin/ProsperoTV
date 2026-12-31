@@ -65,6 +65,7 @@ struct ParseReport
     std::size_t accepted = 0;
     std::size_t duplicates = 0;
     std::size_t skipped = 0;
+    bool header_seen = false; // the #EXTM3U line: the answer is a playlist
     bool input_too_large = false;
     // The source lists more channels than a catalog takes: the first ones are
     // in it, the others were left out.

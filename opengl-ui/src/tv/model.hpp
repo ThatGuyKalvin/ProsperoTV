@@ -306,6 +306,7 @@ class Model final : private jobs::Policy
     }
     void set_provider_category(std::string_view category);
     bool category_hidden(std::string_view category) const;
+    // Parental rules leave things out: kids-only, hidden or locked categories.
     bool hide_category(std::string_view category, bool hidden);
     std::vector<std::string> folders() const
     {
@@ -461,6 +462,12 @@ class Model final : private jobs::Policy
     void end_search();
     void set_vod_overview(bool active, bool force = false);
     std::optional<unsigned> vod_count(VodKind kind) const;
+    // What took some of this kind's titles out: parental rules, or the viewer's hidden categories.
+    struct VodNarrowing
+    {
+        bool parental = false, viewer = false;
+    };
+    VodNarrowing vod_narrowed(VodKind kind) const;
     bool searching() const
     {
         return searching_;
@@ -842,6 +849,69 @@ class Model final : private jobs::Policy
     {
         return refresh_job_ ? refresh_job_->count.load(std::memory_order_relaxed) : 0u;
     }
+    // When the waits the viewer can feel began (monotonic ms); none while nothing waits. The
+    // interface's LoadTimer reads these, so a wait outlives each App.
+    std::optional<std::uint64_t> refresh_started_ms() const
+    {
+        return refresh_wait_.track(refreshing(), refresh_serial_);
+    }
+    // No channel list in yet, and none has failed: read from the console or downloaded.
+    std::optional<std::uint64_t> channels_started_ms() const
+    {
+        return channels_wait_.track(!catalog_loaded_ && !catalog_failed_ &&
+                                    is_set_up(active_source_));
+    }
+    std::optional<std::uint64_t> vod_started_ms() const
+    {
+        return vod_wait_.track(!vod_.loaded() && (vod_.busy() || vod_.requested()));
+    }
+    std::optional<std::uint64_t> home_play_started_ms() const
+    {
+        return home_wait_.track(home_waiting_);
+    }
+    // The item a Home press waits for, while it does.
+    std::string_view home_play_id() const
+    {
+        return home_waiting_ ? std::string_view(home_playback_.channel.id) : std::string_view();
+    }
+    // The refresh has begun, or has ended and waits for poll(), for tests.
+    bool refresh_admitted() const
+    {
+        return refresh_job_ && !refresh_job_->queued();
+    }
+    bool refresh_ended() const
+    {
+        return refresh_job_ && refresh_job_->ended();
+    }
+    // The source the refresh is for, while one runs.
+    std::int64_t refreshing_source() const
+    {
+        return refresh_job_ ? refresh_job_->source() : 0;
+    }
+    // The viewer's Cancel: the list shown stays; a first list never got says so. A refresh
+    // that already ended is taken in instead.
+    void cancel_refresh();
+    // The viewer's Cancel on an on-demand list (kind, series): it outlives each App, until that
+    // list, or another, is asked for again.
+    void cancel_vod(int kind, const std::string &series)
+    {
+        vod_.stop();
+        vod_cancelled_ = std::to_string(kind) + '/' + series;
+    }
+    bool vod_cancelled(int kind, const std::string &series) const
+    {
+        return !vod_.loaded() && vod_cancelled_ == std::to_string(kind) + '/' + series;
+    }
+    // The first list came with nothing to play: the source has none, which is no failure.
+    bool source_empty() const
+    {
+        return source_empty_ && !catalog_loaded_;
+    }
+    // The viewer stopped the first list's download; cleared by the next refresh.
+    bool channels_cancelled() const
+    {
+        return channels_cancelled_ && !catalog_loaded_;
+    }
     // ---- the keyboard: TextInput (ui) owns it and asks these ----
     bool keyboard_ready() const
     {
@@ -901,6 +971,8 @@ class Model final : private jobs::Policy
             sign_in,   // the account was refused
             refresh,   // the list did not come
             not_saved, // it came, but storage refused the copy
+            not_refreshed, // its first refresh was canceled
+            no_channels,   // the list came, with nothing in it to play
         };
         Kind kind = Kind::none;
         std::uint64_t list_unix = 0; // the list still shown, when it was saved (0: none)
@@ -1181,6 +1253,19 @@ class Model final : private jobs::Policy
     std::uint64_t home_fingerprint_ = 0;
     bool home_waiting_ = false, home_notified_ = false;
     std::uint64_t home_deadline_ = 0;
+    // A wait's start, afresh for each job (key): a chained refresh starts its own.
+    struct WaitSince
+    {
+        std::optional<std::uint64_t> since;
+        std::uint64_t key = 0;
+        std::optional<std::uint64_t> track(bool waiting, std::uint64_t job = 0);
+    };
+    std::uint64_t refresh_serial_ = 0; // each refresh job's identity
+    bool channels_cancelled_ = false;
+    bool source_empty_ = false;
+    std::string vod_cancelled_; // "kind/series" of the on-demand list the viewer stopped
+    StatusLine<ModelStatus> title_before_, detail_before_; // the Sources text a refresh replaced
+    mutable WaitSince refresh_wait_, channels_wait_, vod_wait_, home_wait_;
     void notify_home_download();
     void clear_home_playback();
     void poll_home_playback();

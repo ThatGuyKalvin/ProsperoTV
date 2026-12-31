@@ -661,6 +661,12 @@ void Model::poll()
         !(guide_job_ && guide_job_->running()))
         stop_guide();
     poll_home_playback();
+    (void)refresh_started_ms(); // a wait that ended unread starts afresh next time
+    (void)channels_started_ms();
+    (void)vod_started_ms();
+    if (vod_.list_requested())
+        vod_cancelled_.clear(); // asked for again
+    (void)home_play_started_ms();
     poll_discovery();
     poll_refetch();
     poll_libraries();
@@ -2034,6 +2040,7 @@ void Model::refresh(bool asked)
         return;
     }
     refresh_again_ = false;
+    const bool replacing = refresh_job_ != nullptr; // one queued: its text is "Downloading"
     put_away(std::exchange(refresh_job_, {})); // queued: asked for afresh, with what is chosen now
     if (!is_set_up(active_source_))
     {
@@ -2047,7 +2054,15 @@ void Model::refresh(bool asked)
     refresh_before_ = health_[static_cast<unsigned>(active_source_)];
     health_[static_cast<unsigned>(active_source_)] = SourceHealth::refreshing;
     set_status(ModelStatus::updating, Level::busy);
+    if (!replacing) // a second ask while one is queued keeps the shown list's words
+    {
+        title_before_ = source_title_;
+        detail_before_ = source_detail_;
+    }
     say_downloading();
+    channels_cancelled_ = false;
+    source_empty_ = false;
+    ++refresh_serial_;
     catalog_failed_ = false;
     catalog_error_ = {};
     refresh_wait_told_ = false;
@@ -2097,6 +2112,52 @@ void Model::prepare_refresh(RefreshJob &job)
     job.usb_root = usb_root_;
     job.routes = &routes_;
     job.gate = &cache_gate_;
+}
+std::optional<std::uint64_t> Model::WaitSince::track(bool waiting, std::uint64_t job)
+{
+    if (!waiting || job != key)
+        since.reset();
+    key = job;
+    if (!waiting)
+        return since;
+    if (!since)
+        since = platform::monotonic_us() / 1000u;
+    return since;
+}
+void Model::cancel_refresh()
+{
+    if (!refresh_job_)
+        return;
+    refresh_again_ = false;
+    if (refresh_job_->ended())
+    {
+        consume_refresh(); // it finished first: it wins
+        return;
+    }
+    const std::int64_t source = refresh_job_->source();
+    put_away(stop_refresh());
+    refresh_requeue_ = false;
+    health_[static_cast<unsigned>(active_source_)] =
+        refresh_before_ == SourceHealth::refreshing ? SourceHealth::saved : refresh_before_;
+    if (!catalog_loaded_)
+    {
+        row_state_source_ = source;
+        row_state_ = {SourceRowState::Kind::not_refreshed, 0};
+        catalog_failed_ = true;
+        catalog_error_ = {};
+        channels_cancelled_ = true;
+        set_source_text(say(ModelStatus::not_refreshed), {});
+    }
+    else
+    {
+        // The shown list's own words; "a newer copy is on its way" no longer holds.
+        set_source_text(title_before_, detail_before_.code == ModelStatus::copy_stale
+                                           ? StatusLine<ModelStatus>{}
+                                           : detail_before_);
+    }
+    set_status(ModelStatus::none, Level::ready);
+    diag::event("channel list update canceled: source=%lld", static_cast<long long>(source));
+    ++revision_;
 }
 // Its save, if it began, ends early and leaves the old file.
 std::shared_ptr<Model::RefreshJob> Model::stop_refresh()
@@ -2625,6 +2686,11 @@ void Model::consume_refresh()
                     coded.code == ModelStatus::verbatim || coded.args.empty() ? "-"
                                                                               : coded.args[0].c_str());
         const Line problem = without_code(coded);
+        const bool empty = job.network == iptv::http::Status::ok &&
+                           job.fetched.status == iptv::http::Status::ok &&
+                           (!account || job.account_status == iptv::XtreamStatus::ok) &&
+                           job.catalog.empty() && job.report.skipped == 0 &&
+                           (job.kind != iptv::SourceKind::Custom || job.report.header_seen);
         const bool sign_in = !refresh_offline_ &&
                              (portal_refused ||
                               (account && job.account_status != iptv::XtreamStatus::ok));
@@ -2639,6 +2705,19 @@ void Model::consume_refresh()
                             say(ModelStatus::update_failed_detail,
                                 {std::to_string(counts_.channels)}, {problem}));
             notify(Level::warning, NoticeCode::list_not_updated, {}, {problem});
+        }
+        else if (empty)
+        {
+            // It came, with nothing to play: the source has none, which is no failure.
+            refresh_failed_ = false;
+            refresh_offline_ = false;
+            row_state_ = {SourceRowState::Kind::no_channels, 0};
+            health_[source] = SourceHealth::saved;
+            set_status(ModelStatus::no_channels, Level::warning);
+            set_source_text(say(ModelStatus::no_channels), problem);
+            catalog_failed_ = true;
+            catalog_error_ = problem;
+            source_empty_ = true;
         }
         else
         {

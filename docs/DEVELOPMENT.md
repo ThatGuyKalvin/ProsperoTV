@@ -77,6 +77,7 @@ tools/dev.sh live            # then open http://localhost:8780
 tools/dev.sh live 9000       # on another port
 tools/dev.sh live --reset    # forget what earlier runs saved
 TV_LANGUAGE_OVERRIDE=4 tools/dev.sh live   # in German (1..9: en es fr de it pt nl ar he)
+LIVE_DELAY_MS=40000 tools/dev.sh live      # each answer 40 s late, to see the waits (0-120000, default 300)
 ```
 
 The real interface runs in a browser page with demo channels and films, and

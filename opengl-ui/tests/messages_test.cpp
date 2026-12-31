@@ -334,7 +334,7 @@ TEST(NoticeRoutes, ARefreshTheViewerDidNotAskForIsSilent)
     EXPECT_FALSE(messages.toast());
     EXPECT_EQ(messages.route(notice(NoticeCode::list_updated, true)), Pattern::toast);
     ASSERT_TRUE(messages.toast());
-    EXPECT_EQ(messages.toast()->text, "Lists updated"); // no count
+    EXPECT_EQ(messages.toast()->text, "Lists refreshed"); // no count
     // A failure is never a toast: the corner and the source's row say it.
     MessageState other;
     Messages quiet(other);

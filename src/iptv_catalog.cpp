@@ -1482,6 +1482,7 @@ struct M3uParser::State
         {
             if (StartsWithInsensitive(line, "#EXTM3U"))
             {
+                report->header_seen = true;
                 ParseIssueCode error{};
                 EntryMetadata header;
                 if (ParseExtinf("#EXTINF:-1 " + std::string(line.substr(7)) + ",Header",

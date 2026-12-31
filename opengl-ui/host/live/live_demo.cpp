@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -137,6 +138,28 @@ bool write_playlist(std::ostream &out, const std::string &sample, bool large)
     return in.good() || in.eof();
 }
 
+// LIVE_DELAY_MS: each answer's wait, 0 to 120000 ms (300 unset); anything else is said and
+// ignored.
+unsigned live_delay_ms()
+{
+    constexpr unsigned kDefault = 300, kMost = 120'000;
+    const char *text = std::getenv("LIVE_DELAY_MS");
+    if (text == nullptr || *text == '\0')
+        return kDefault;
+    char *end = nullptr;
+    const unsigned long value = std::strtoul(text, &end, 10);
+    if (*end != '\0' || *text == '-')
+    {
+        std::fprintf(stderr, "LIVE_DELAY_MS=%s is not a number of ms: using %u\n", text, kDefault);
+        return kDefault;
+    }
+    if (value > kMost)
+    {
+        std::fprintf(stderr, "LIVE_DELAY_MS=%s is over %u: using %u\n", text, kMost, kMost);
+        return kMost;
+    }
+    return static_cast<unsigned>(value);
+}
 } // namespace
 
 bool prepare_demo(const std::string &folder, const std::string &sample_playlist,
@@ -158,8 +181,9 @@ bool prepare_demo(const std::string &folder, const std::string &sample_playlist,
     save(guide, write_guide);
 
     host::reset();
-    // An address with no answer of its own gets the playlist: any list one adds works.
-    host::set_network(true, playlist, 300);
+    // An address with no answer of its own gets the playlist: any list one adds works. Each
+    // answer waits LIVE_DELAY_MS, so the waits can be seen.
+    host::set_network(true, playlist, live_delay_ms());
     host::set_network_response(kGuide, guide);
     host::set_network_response(kLogo, logo);
 

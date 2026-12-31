@@ -7,7 +7,10 @@
 #include "tv/notice_routes.hpp"
 #include "tv/widgets/corner.hpp"
 #include "tv/widgets/dialog_view.hpp"
+#include "tv/widgets/empty_state.hpp"
 #include "tv/widgets/field_message.hpp"
+#include "tv/widgets/inline_message.hpp"
+#include "tv/widgets/progress.hpp"
 #include "tv/widgets/toast.hpp"
 
 #include <cstdint>
@@ -87,6 +90,54 @@ struct MessageState
     void reset();
 };
 
+enum class ListKind : std::uint8_t
+{
+    channels,
+    movies,
+    series,
+    episodes,
+};
+
+// What a list's screen knows, for inline_for().
+struct ListState
+{
+    ListKind kind = ListKind::channels;
+    std::string source; // the shown source's name
+    bool any_source = true;
+    bool all_off = false;
+    bool has_list = false; // a list is in, maybe empty
+    std::optional<std::uint64_t> loading_since; // the Model's start time of the list's job, ms
+    bool downloading = false; // the wait is a download, which Cancel stops; a saved list's read is not
+    bool cancelled = false;   // the viewer stopped the download, and nothing came before
+    bool source_has_none = false; // the list came, and the source has none of this kind
+    bool items = false;           // something to show
+    std::string query;            // the search text
+    bool filtered = false;        // chips, categories or filters narrow it
+    bool favorites = false;       // the Favorites list
+    bool watched = false;         // Recent or Most watched
+    bool kids_only = false;       // parental rules: kids-only mode
+    bool hidden = false;          // parental rules: categories hidden or locked
+    bool viewer_hidden = false;   // categories the viewer hid (Library), no parental rule
+    std::uint64_t so_far = 0;     // items read so far, held by the screen (ProgressHold)
+    bool cancel_focused = true;
+};
+
+// What stands in place of a list.
+struct InlineState
+{
+    enum class Show : std::uint8_t
+    {
+        list,     // the list itself
+        nothing,  // a wait under 1 s
+        skeleton, // 1-10 s
+        progress, // past 10 s: the bar and Cancel
+        empty,    // one of the five
+    };
+    Show show = Show::list;
+    widgets::EmptyView empty;
+    widgets::ProgressView progress;
+};
+
 // The per-frame view over MessageState.
 class Messages
 {
@@ -159,6 +210,15 @@ class Messages
     void about_opened()
     {
         state_.update_seen = true;
+    }
+
+    // Never an empty state while the list's job runs; past 10 s the bar, named by its object.
+    InlineState inline_for(const ListState &list) const;
+    // "Home server's movies aren't in yet": one line above results that are not final.
+    static widgets::InlineMessage partial(ListKind kind, const std::string &source);
+    std::uint64_t now_ms() const
+    {
+        return state_.now_ms;
     }
 
     // The English keys: for the tests.

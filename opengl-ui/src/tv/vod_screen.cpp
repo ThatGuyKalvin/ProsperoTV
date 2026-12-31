@@ -6,6 +6,7 @@
 #include "tv/category_path.hpp"
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
+#include "tv/persisted_text.hpp"
 #include "tv/title_text.hpp"
 #include "tv/widgets/focus.hpp"
 #include <algorithm>
@@ -311,7 +312,8 @@ void VodScreen::enter()
         letters_sort_ = -1;
     }
     const auto &view = shared_.model.view;
-    if (view.vod_kind >= 0)
+    // A canceled download stays canceled on a tab return: only Refresh asks again.
+    if (view.vod_kind >= 0 && !shared_.model.vod_cancelled(view.vod_kind, view.vod_series))
         shared_.model.vod().select(static_cast<VodKind>(view.vod_kind), view.vod_series);
     sync();
 }
@@ -338,6 +340,7 @@ void VodScreen::sync()
     const auto &vod = model.vod();
     model.set_vod_overview(view.vod_kind < 0);
     rows_.clear();
+    parental_out_ = hidden_out_ = false;
     category_text_ = view.vod_category;
     if (view.vod_kind < 0)
         rows_ = {{Kind::movies, tr("Movies"), {}, 0, model.vod_count(VodKind::movies)},
@@ -352,11 +355,14 @@ void VodScreen::sync()
         for (unsigned i = 0; i < catalog.size(); ++i)
         {
             const auto item = catalog[i];
-            if (!model.vod_allowed(i))
-                continue;
             if (!view.vod_category.empty() &&
                 !category_belongs(item.group_title, view.vod_category))
                 continue;
+            if (!model.vod_allowed(i))
+            {
+                parental_out_ = true;
+                continue;
+            }
             // The group stays the key; an account's season is worded to show.
             const auto season = episodes ? season_text(item) : std::string{};
             if (!location_worded && item.group_title == view.vod_category)
@@ -388,7 +394,10 @@ void VodScreen::sync()
                 }
             }
             if (model.category_hidden(item.group_title))
+            {
+                hidden_out_ = true;
                 continue;
+            }
             const bool found = contains_nocase(item.name, view.vod_query);
             if (!episodes)
             {
@@ -596,6 +605,209 @@ void VodScreen::update(float dt)
         grid_.fetch(source_);
     }
     remember_focus();
+    inline_ = shared_.model.view.vod_kind >= 0 ? shared_.messages.inline_for(list_state())
+                                               : overview_state();
+    // What the library would add about a list shown: cut short, not saved, or not refreshed.
+    note_ = {};
+    if (shared_.model.view.vod_kind >= 0 && !rows_.empty())
+        note_ = list_note();
+}
+// The library's facts about the list shown, in short words.
+widgets::InlineMessage VodScreen::list_note() const
+{
+    const auto &model = shared_.model;
+    const auto line = model.vod().status_line();
+    const auto *source = model.saved_source(model.selected_source_id());
+    const std::string name = source ? source_display_name(*source) : std::string();
+    const int kind = model.view.vod_kind;
+    switch (line.code)
+    {
+    case VodStatus::first_titles:
+        return {model.vod().status(), false};
+    case VodStatus::not_saved:
+        return {tr("List not saved"), true};
+    case VodStatus::no_connection:
+        return {tr("Couldn't connect"), true};
+    case VodStatus::list_failed:
+    case VodStatus::not_started:
+        if (kind == static_cast<int>(VodKind::movies))
+            return {locale::fill(tr("Couldn't refresh %s's movies"), {name}), true};
+        if (kind == static_cast<int>(VodKind::episodes))
+            return {tr("Couldn't refresh the episodes"), true};
+        return {locale::fill(tr("Couldn't refresh %s's series"), {name}), true};
+    default:
+        return {};
+    }
+}
+ListState VodScreen::list_state()
+{
+    const auto &model = shared_.model;
+    const auto &view = model.view;
+    const auto &vod = model.vod();
+    ListState state;
+    state.kind = view.vod_kind == static_cast<int>(VodKind::movies)     ? ListKind::movies
+                 : view.vod_kind == static_cast<int>(VodKind::episodes) ? ListKind::episodes
+                                                                        : ListKind::series;
+    const auto *source = model.saved_source(model.selected_source_id());
+    state.source = source ? source_display_name(*source) : std::string();
+    state.any_source = model.is_set_up(model.active_source());
+    state.has_list = vod.loaded();
+    state.loading_since = model.vod_started_ms();
+    state.downloading = vod.downloading(); // a saved list's read has no Cancel
+    state.cancelled = !state.loading_since && model.vod_cancelled(view.vod_kind, view.vod_series);
+    // A source that has no on-demand lists at all has none of this kind.
+    state.has_list = state.has_list || !vod.available();
+    state.source_has_none = !vod.available() || (vod.loaded() && vod.catalog().empty());
+    if (list_never_came())
+    {
+        state.has_list = state.source_has_none = false;
+        state.cancelled = model.channels_cancelled();
+    }
+    else if (channels_coming()) // the wait, never "has none" before the list is in
+    {
+        state.has_list = state.source_has_none = false;
+        state.loading_since = model.channels_started_ms();
+        state.downloading = model.refreshing();
+    }
+    state.items = !rows_.empty();
+    state.query = view.vod_query;
+    state.filtered = !view.vod_genre.empty() || !view.vod_year.empty();
+    // Said as parental rules only when they took titles out of this list.
+    state.kids_only = parental_out_ && model.parental().kids_only();
+    state.hidden = parental_out_ && !state.kids_only;
+    state.viewer_hidden = hidden_out_;
+    // The titles so far, from the line the library would say: held across download and save.
+    const auto line = vod.status_line();
+    std::uint64_t titles = 0;
+    if (!line.args.empty() &&
+        (line.code == VodStatus::downloading_films_count ||
+         line.code == VodStatus::downloading_shows_count ||
+         line.code == VodStatus::saving_films || line.code == VodStatus::saving_shows))
+        titles = std::strtoull(line.args.front().c_str(), nullptr, 10);
+    state.so_far = hold_.take(state.loading_since, titles);
+    return state;
+}
+// The two cards stand only with something behind them: no source, or none of either, says so.
+InlineState VodScreen::overview_state() const
+{
+    const auto &model = shared_.model;
+    ListState list;
+    list.any_source = model.is_set_up(model.active_source());
+    list.has_list = list.items = true;
+    InlineState state = shared_.messages.inline_for(list);
+    const auto movies = model.vod_count(VodKind::movies), series = model.vod_count(VodKind::series);
+    if (list.any_source && channels_coming())
+    {
+        list.has_list = list.items = false;
+        list.loading_since = model.channels_started_ms();
+        list.downloading = model.refreshing();
+        state = shared_.messages.inline_for(list);
+    }
+    else if (list.any_source && list_never_came())
+    {
+        const auto *source = model.saved_source(model.selected_source_id());
+        list.source = source ? source_display_name(*source) : std::string();
+        list.has_list = list.items = false;
+        list.cancelled = model.channels_cancelled();
+        state = shared_.messages.inline_for(list);
+    }
+    else if (list.any_source &&
+        (!model.vod().available() || (movies == 0u && series == 0u)))
+    {
+        const auto *source = model.saved_source(model.selected_source_id());
+        state.show = InlineState::Show::empty;
+        state.empty = {widgets::EmptyKind::no_list,
+                       locale::fill(tr("%s has no movies or series"),
+                                    {source ? source_display_name(*source) : std::string()}),
+                       {}, widgets::EmptyAction::none, {}};
+        // Parental rules or hidden categories leave them out: said as such, never as none.
+        const auto movies_out = model.vod_narrowed(VodKind::movies),
+                   series_out = model.vod_narrowed(VodKind::series);
+        const bool parental = movies_out.parental || series_out.parental;
+        if (parental || movies_out.viewer || series_out.viewer)
+        {
+            list.has_list = true;
+            list.items = false;
+            list.kids_only = parental && model.parental().kids_only();
+            list.hidden = parental && !list.kids_only;
+            list.viewer_hidden = !parental;
+            state = shared_.messages.inline_for(list);
+        }
+    }
+    return state;
+}
+bool VodScreen::act_inline(ui::Feedback &feedback)
+{
+    auto &model = shared_.model;
+    auto &view = model.view;
+    if (inline_.show == InlineState::Show::progress)
+    {
+        if (inline_.progress.cancel.empty())
+            return false;
+        if (channels_coming() && model.refreshing())
+            model.cancel_refresh();
+        else if (model.vod().downloading())
+            model.cancel_vod(view.vod_kind, view.vod_series);
+        else
+            return false;
+    }
+    else if (inline_.show != InlineState::Show::empty)
+        return false;
+    else
+        switch (inline_.empty.action)
+        {
+        case widgets::EmptyAction::none:
+            return false;
+        case widgets::EmptyAction::add_source:
+        case widgets::EmptyAction::go_to_sources:
+            wants_sources_ = true; // App opens the tab
+            break;
+        case widgets::EmptyAction::try_again:
+            if (list_never_came())
+            {
+                model.refresh(true);
+                break;
+            }
+            model.vod().select(static_cast<VodKind>(view.vod_kind), view.vod_series, true);
+            break;
+        case widgets::EmptyAction::clear_filters:
+            view.vod_query.clear();
+            view.vod_genre.clear();
+            view.vod_year.clear();
+            view.vod_focus = 0;
+            sync();
+            break;
+        }
+    feedback.play(audio::Cue::select);
+    return true;
+}
+void VodScreen::draw_inline(ui::Canvas &canvas) const
+{
+    const bool focused = shared_.screen_focused && !filters_open_ && !details_open_;
+    const float pop = shared_.focus_pop.value();
+    constexpr float cx = kMargin + 560.0f, top = 420.0f;
+    switch (inline_.show)
+    {
+    case InlineState::Show::skeleton:
+        widgets::draw_skeleton(canvas.list, {kMargin, 282, 208, 260}, 5, 2, 24.0f, shared_.clock,
+                               shared_.settings.reduced_motion);
+        break;
+    case InlineState::Show::progress:
+    {
+        widgets::ProgressView view = inline_.progress;
+        view.focused = focused;
+        widgets::draw_progress(canvas.list, canvas.fonts, cx, top, view, shared_.clock,
+                               shared_.settings.reduced_motion, pop);
+        break;
+    }
+    case InlineState::Show::empty:
+        widgets::draw_empty(canvas.list, canvas.fonts, cx, top, 1100.0f, inline_.empty, focused,
+                            pop);
+        break;
+    case InlineState::Show::list:
+    case InlineState::Show::nothing:
+        break;
+    }
 }
 void VodScreen::refresh()
 {
@@ -748,6 +960,11 @@ void VodScreen::handle_input(const InputFrame &input, ui::Feedback &feedback)
         sync();
         return;
     }
+    if ((rows_.empty() || standing_in()) && input.is_pressed(Action::confirm) &&
+        act_inline(feedback))
+        return;
+    if (standing_in()) // the cards are not there to choose
+        return;
     const auto old = view.vod_focus;
     if (input.nav == Direction::right && !input.nav_repeat && letters_worth_opening() &&
         (view.vod_focus % columns() == columns() - 1 ||
@@ -804,7 +1021,10 @@ void VodScreen::handle_input(const InputFrame &input, ui::Feedback &feedback)
         return;
     const auto row = *focused();
     if (row.count == 0)
+    {
+        feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f); // its card says it has none
         return;
+    }
     if (row.kind == Kind::movies || row.kind == Kind::shows)
     {
         view.vod_genre.clear();
@@ -948,7 +1168,9 @@ void VodScreen::draw(ui::Canvas &canvas) const
     ui::text(draw, location_face,
              location_face.font->fit(readable(location_face, location), 21, 1160), kMargin, 252, 21,
              muted);
-    if (view.vod_kind < 0)
+    if (standing_in())
+        draw_inline(canvas);
+    else if (view.vod_kind < 0)
     {
         ui::text(draw, fonts.regular, tr("Choose what to watch."), kMargin, 300, 25, muted);
         for (int i = 0; i < int(rows_.size()); ++i)
@@ -965,6 +1187,22 @@ void VodScreen::draw(ui::Canvas &canvas) const
                                    tone::accent.with_alpha(0.6f));
             const auto &font = face_for(fonts, fonts.semibold, row.text);
             ui::text(draw, font, readable(font, row.text), box.x + 40, box.y + 116, 48, white);
+            if (row.count == 0u) // its card says why it has none, never "0 titles"
+            {
+                const auto *source = model.saved_source(model.selected_source_id());
+                const std::string name = source ? source_display_name(*source) : std::string();
+                const auto out = model.vod_narrowed(row.kind == Kind::movies ? VodKind::movies
+                                                                             : VodKind::series);
+                const std::string none =
+                    out.parental ? std::string(model.parental().kids_only()
+                                                   ? tr("Kids-only mode is on")
+                                                   : tr("Hidden by parental controls"))
+                    : out.viewer ? std::string(tr("Some categories are hidden"))
+                                 : locale::fill(tr(row.kind == Kind::movies ? "%s has no movies"
+                                                                            : "%s has no series"),
+                                                {name});
+                ui::text(draw, fonts.regular, none, box.x + 42, box.y + 166, 24, muted);
+            }
             ui::text(draw, fonts.semibold, tr("Browse library"), box.x + 42, box.y + 376, 25,
                      selected ? accent : muted);
         }
@@ -972,7 +1210,8 @@ void VodScreen::draw(ui::Canvas &canvas) const
     else if (columns() > 1)
     {
         grid_.draw(canvas);
-        draw.rounded_rect({1320, 282, 504, 610}, 18, panel);
+        if (!rows_.empty() || inline_.show != InlineState::Show::empty)
+            draw.rounded_rect({1320, 282, 504, 610}, 18, panel);
         if (const auto *row = focused())
         {
             const auto &font = face_for(fonts, fonts.semibold, row->text);
@@ -1016,13 +1255,9 @@ void VodScreen::draw(ui::Canvas &canvas) const
             draw_poster(canvas, *row, {1350, 300, 350, 470}, 0.0f); // the focus is on the row
     }
     if (rows_.empty())
-        ui::text(draw, fonts.regular,
-                 model.vod().busy() || model.vod().requested() ? tr("Loading…")
-                                                               : tr("No matching titles"),
-                 kMargin, 370, 30, muted);
-    const auto status = model.vod().status();
-    ui::text(draw, fonts.regular, fonts.regular.font->fit(status, 19, 1050), kMargin, 951, 19,
-             muted);
+        draw_inline(canvas);
+    else if (!note_.text.empty())
+        widgets::draw_inline(draw, fonts, kMargin, 951, 1180, note_);
     if (has_letters())
         draw_letters(canvas);
     if (letters_.is_open())
@@ -1079,7 +1314,16 @@ int VodScreen::hints(ui::Hint *out, int capacity) const
                      {ui::Button::circle, tr("Back")}});
     ui::Hint hints[7];
     int count = 0;
-    if (!focused() || focused()->count != 0)
+    if ((rows_.empty() && shared_.model.view.vod_kind >= 0) || standing_in())
+    {
+        // The button that stands in for the list.
+        if (inline_.show == InlineState::Show::progress && !inline_.progress.cancel.empty())
+            hints[count++] = {ui::Button::cross, inline_.progress.cancel.c_str()};
+        else if (inline_.show == InlineState::Show::empty &&
+                 inline_.empty.action != widgets::EmptyAction::none)
+            hints[count++] = {ui::Button::cross, inline_.empty.button.c_str()};
+    }
+    else if (!focused() || focused()->count != 0)
         hints[count++] = {ui::Button::cross, focused_plays() ? tr("Watch") : tr("Open")};
     if (shared_.model.view.vod_kind >= 0)
     {
@@ -1092,12 +1336,14 @@ int VodScreen::hints(ui::Hint *out, int capacity) const
             hints[count++] = {ui::Button::square, tr("Show or hide")};
             hints[count++] = {ui::Button::touchpad, tr("Protection")};
         }
-        hints[count++] = {ui::Button::right_stick, tr("Filter and sort")};
+        // Filters act only on a list that came; a wait or a failure has its own button.
+        if (!rows_.empty() || inline_.empty.action == widgets::EmptyAction::clear_filters)
+            hints[count++] = {ui::Button::right_stick, tr("Filter and sort")};
         hints[count++] = {ui::Button::triangle, tr("Search")};
     }
     hints[count++] = {ui::Button::circle, tr("Back")};
-    if (count < 6)
-        hints[count++] = {ui::Button::options, tr("Update")};
+    if (count < 6 && !standing_in() && (!rows_.empty() || shared_.model.view.vod_kind < 0))
+        hints[count++] = {ui::Button::options, tr("Refresh")};
     const int copied = std::min(capacity, count);
     std::copy_n(hints, copied, out);
     return copied;
@@ -1238,10 +1484,14 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
     }
     list.push_clip({510, 270, 1240, 540});
     float y = 302 - detail_scroll_;
+    const auto line = model.vod().status_line();
+    const bool failed =
+        line.code == VodStatus::details_failed || line.code == VodStatus::details_full;
     const std::string plot = !details.plot.empty() ? details.plot
                              : model.vod().details_loading(item.id)
                                  ? tr("Loading title details…")
-                                 : tr("No synopsis supplied by the provider.");
+                             : failed ? std::string(tr("Couldn't get the details")) // in place
+                                      : tr("No synopsis supplied by the provider.");
     const auto &plot_face = face_for(canvas.fonts, canvas.fonts.regular, plot);
     y = ui::paragraph(list, plot_face, readable(plot_face, plot), 510, y, 27, 1210, 39, kWhite,
                       200) +
@@ -1254,8 +1504,5 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
                       shared_.theme.text_muted, 100);
     }
     list.pop_clip();
-    ui::text(list, canvas.fonts.regular,
-             canvas.fonts.regular.font->fit(model.vod().status(), 20, 1570), 140, 905, 20,
-             shared_.theme.text_muted);
 }
 } // namespace ptv

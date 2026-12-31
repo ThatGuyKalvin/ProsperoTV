@@ -13,3 +13,4 @@
 - Chips (`chips.hpp`) are keyed: chips that arrive, load or disable never move the focus or the focused chip's place; a disabled chip is skipped, and one lost hands the focus to the next (the previous at the end). L1/R1 wrap and flip in RTL. The edge with more chips fades. No counts on chips.
 - One hint bar a screen, at most six hints, no slashes (`hints.hpp`): the top layer's hints replace the screen's.
 - Rows (`row.hpp`): label, source dot, chevron (drawn, so it mirrors in RTL). Source groups (`source_groups.hpp`) show headers only for two sources or more; Cross on a header opens or closes it and the focus stays there; L1/R1 jump between headers.
+- A wait shows by `LoadTimer` from the Model's start time: nothing, then a skeleton or spinner, then past 10 s a bar with Cancel (`progress.hpp`). An empty state is one of the five (`empty_state.hpp`), never while its list loads.

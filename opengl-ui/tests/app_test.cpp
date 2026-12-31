@@ -1187,6 +1187,23 @@ TEST_F(AppTest, TheSearchDrawerNarrowsTheListBehindIt)
     EXPECT_EQ(app_->tab(), 1);
 }
 
+// 3i2: a greyed-out "Show the channels" takes no focus; Reset beside it takes the step.
+TEST_F(AppTest, SearchWithNoMatchesSkipsShowTheChannels)
+{
+    press(Action::north);
+    host::set_keyboard_text("zzzz");
+    press(Action::confirm);
+    ASSERT_EQ(model_->visible_count(), 0u);
+    for (int i = 0; i < 4; ++i)
+        move(Direction::down); // to Picture size
+    move(Direction::right);    // SD
+    ASSERT_EQ(model_->quality(), static_cast<unsigned>(ptv::kQualitySd));
+    move(Direction::down); // Reset, not Show the channels
+    press(Action::confirm);
+    EXPECT_FALSE(model_->filtering());
+    EXPECT_TRUE(app_->searching());
+}
+
 TEST_F(AppTest, UnifiedSearchResultsOpenTheSelectedLiveChannel)
 {
     press(Action::north);
@@ -3447,8 +3464,8 @@ TEST_F(AppTest, ToastsAreOnlyConfirmationsOfOwnActions)
     idle(2);
     const auto toast = app_->messages().toast();
     ASSERT_TRUE(toast);
-    EXPECT_EQ(toast->text, "Lists updated");
-    EXPECT_TRUE(drawn(frame_.overlay, font_set().fonts.semibold, "Lists updated"));
+    EXPECT_EQ(toast->text, "Lists refreshed");
+    EXPECT_TRUE(drawn(frame_.overlay, font_set().fonts.semibold, "Lists refreshed"));
     EXPECT_EQ(model_->source_row_state(model_->selected_source_id()).kind,
               ptv::Model::SourceRowState::Kind::none);
     advance_ms(ptv::Messages::kToastMs);
@@ -3551,13 +3568,15 @@ TEST_F(AppTest, AnUpdateHoldsSourcesActionsInPlace)
     press(Action::down, 2); // into the list: the first source
     const auto &rows = app_->sources_rows();
     ASSERT_FALSE(rows.empty());
-    EXPECT_EQ(rows[0].subtitle, "Updating\xe2\x80\xa6");
+    EXPECT_EQ(rows[0].subtitle, "Refreshing");
     EXPECT_TRUE(rows[0].disabled);
     const int before = cues_;
     press(Action::confirm, 1);
     EXPECT_GT(cues_, before); // never silent
-    EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.regular,
-                      "Wait for it to finish, then choose a source."));
+    // 3i2: the refreshing row says Refreshing once; the wait note is for the rows it holds.
+    EXPECT_FALSE(drawn(frame_.scene, font_set().fonts.regular,
+                       "Wait for it to finish, then choose a source."));
+    EXPECT_FALSE(drawn(frame_.scene, font_set().fonts.regular, "Use source")); // Cross does nothing
 }
 
 // 3i1: the viewer's Update, stopped by playback, is asked for again on return.
@@ -5818,4 +5837,271 @@ TEST_F(FormFlow, AnAddRowWithADraftSaysSo)
     ASSERT_TRUE(app_->form_sheet().is_open());
     EXPECT_EQ(app_->form_sheet().error(), "Start with http:// or https:// \xc2\xb7 not an address");
     press(Action::back);
+}
+
+// 3i2: a first list is nothing for a second, then its skeleton, then past 10 s a bar named by
+// its object with Cancel. Back leaves at once and the work goes on; Cancel says so in place.
+TEST_F(AppTest, AFirstListWaitsThenCancelsInPlace)
+{
+    host::set_monotonic_us(10'000'000);
+    host::set_network(true, playlist_, 60'000);
+    std::string response;
+    ASSERT_EQ(model_->remote_sources(
+                  R"({"operation":"save","id":0,"kind":1,"schedule":2,"url":"https://lists.example.invalid/0.m3u","name":"Test playlist"})",
+                  response),
+              200);
+    idle(2);
+    ASSERT_TRUE(model_->refreshing());
+    ASSERT_FALSE(model_->has_catalog());
+    ASSERT_EQ(app_->tab(), 1);
+    const auto &semibold = font_set().fonts.semibold;
+    EXPECT_FALSE(drawn(frame_.scene, semibold, "Getting channels"));
+    advance_ms(2000);
+    idle(2);
+    EXPECT_FALSE(drawn(frame_.scene, semibold, "Getting channels"));
+    EXPECT_FALSE(drawn(frame_.scene, semibold, "Couldn't get Test playlist's channels"));
+    advance_ms(9000);
+    idle(2);
+    EXPECT_TRUE(drawn(frame_.scene, semibold, "Getting channels"));
+    EXPECT_TRUE(drawn(frame_.scene, semibold, "Cancel"));
+    // The wait is the Model's: a new App, as after playback, finds it as it was.
+    make_app();
+    EXPECT_TRUE(drawn(frame_.scene, semibold, "Getting channels"));
+    press(Action::back, 2);
+    EXPECT_TRUE(app_->tabs_focused());
+    EXPECT_TRUE(model_->refreshing());
+    move(Direction::down, 2);
+    press(Action::confirm, 2);
+    EXPECT_FALSE(model_->refreshing());
+    EXPECT_FALSE(model_->has_catalog());
+    // A cancel is no failure: worded as on its Sources row, with Refresh.
+    EXPECT_TRUE(drawn(frame_.scene, semibold, "Not refreshed yet"));
+    EXPECT_TRUE(drawn(frame_.scene, semibold, "Refresh"));
+    EXPECT_FALSE(drawn(frame_.scene, semibold, "Couldn't get Test playlist's channels"));
+    EXPECT_EQ(model_->source_title(), "Not refreshed yet");
+    EXPECT_EQ(model_->source_row_state(model_->selected_source_id()).kind,
+              ptv::Model::SourceRowState::Kind::not_refreshed);
+    EXPECT_FALSE(app_->messages().toast()); // canceled: nothing more is said
+    // Movies and Home say the same, never "has no movies" or the usual tips.
+    press(Action::page_next, 2);
+    ASSERT_EQ(app_->tab(), 2);
+    EXPECT_TRUE(drawn(frame_.scene, semibold, "Not refreshed yet"));
+    EXPECT_FALSE(drawn(frame_.scene, semibold, "Test playlist has no movies or series"));
+    press(Action::page_prev, 2);
+    press(Action::page_prev, 2);
+    ASSERT_EQ(app_->tab(), 0);
+    EXPECT_TRUE(drawn(frame_.scene, semibold, "Not refreshed yet"));
+    EXPECT_FALSE(drawn(frame_.scene, semibold, "Continue watching"));
+    press(Action::confirm, 2);
+    EXPECT_TRUE(model_->refreshing());
+    // While it comes, Movies waits: never "has no movies" before the list is in.
+    press(Action::page_next, 2);
+    press(Action::page_next, 2);
+    ASSERT_EQ(app_->tab(), 2);
+    EXPECT_FALSE(drawn(frame_.scene, semibold, "Test playlist has no movies or series"));
+    press(Action::confirm, 2); // the cards are not there to choose
+    EXPECT_LT(model_->view.vod_kind, 0);
+    advance_ms(11'000);
+    idle(2);
+    EXPECT_TRUE(drawn(frame_.scene, semibold, "Getting channels"));
+    EXPECT_TRUE(drawn(frame_.scene, semibold, "Cancel"));
+}
+
+// 3i2: a refresh past 10 s puts the bar and Cancel on its Sources row; the list stays.
+TEST_F(AppTest, ARefreshPastTenSecondsCancelsFromItsRow)
+{
+    host::set_monotonic_us(10'000'000);
+    while (app_->tab() != 4)
+        press(Action::page_next, 2);
+    host::set_network(true, playlist_, 60'000);
+    const std::string title = model_->source_title(), detail = model_->source_detail();
+    model_->refresh(true);
+    idle(2);
+    press(Action::down, 2);
+    const auto &rows = app_->sources_rows();
+    ASSERT_FALSE(rows.empty());
+    EXPECT_EQ(rows[0].subtitle, "Refreshing");
+    EXPECT_TRUE(rows[0].disabled);
+    advance_ms(11'000);
+    idle(2);
+    EXPECT_EQ(rows[0].value, "Cancel");
+    EXPECT_FALSE(rows[0].disabled);
+    EXPECT_EQ(app_->messages().corner(), ptv::Corner::refreshing);
+    press(Action::confirm, 2);
+    EXPECT_FALSE(model_->refreshing());
+    advance_ms(1'100);
+    idle(2);
+    EXPECT_EQ(app_->messages().corner(), ptv::Corner::none); // a cancel is no failure
+    EXPECT_EQ(model_->source_title(), title); // the shown list's words, not "Downloading"
+    EXPECT_EQ(model_->source_detail(), detail);
+    EXPECT_TRUE(model_->has_catalog());
+    EXPECT_EQ(model_->source_row_state(model_->selected_source_id()).kind,
+              ptv::Model::SourceRowState::Kind::none);
+    EXPECT_FALSE(app_->messages().toast());
+}
+
+// 3i2: Favorites with none is the filtered-out state, with how to add one.
+TEST_F(AppTest, FavoritesWithNoneSaysHowToAddOne)
+{
+    while (app_->tab() != 3)
+        press(Action::page_next, 2);
+    idle(2);
+    EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.semibold, "No favorites yet"));
+    EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.regular, "Press Square on a channel to add it"));
+}
+
+// 3i2: a search with nothing is said once final; a filter with nothing offers Clear filters.
+TEST_F(AppTest, AnEmptyListSaysWhyAndClears)
+{
+    model_->set_query("zzzz");
+    idle(2);
+    EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.semibold,
+                      "No results for \xe2\x80\x9czzzz\xe2\x80\x9d"));
+    EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.regular, "Check the spelling"));
+    model_->clear_narrowing();
+    model_->set_country("ZZ");
+    idle(2);
+    EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.semibold, "Nothing here with these filters"));
+    move(Direction::down, 2); // the emptied search left the focus on the chips; the button is below
+    press(Action::confirm, 2);
+    EXPECT_FALSE(model_->narrowed());
+    EXPECT_GT(model_->visible_count(), 0u);
+}
+
+// 3i2: a Cancel that lands as the refresh ends takes the list in: a finished refresh wins.
+TEST_F(AppTest, ACancelAtCompletionKeepsTheRefresh)
+{
+    const auto ended = [&]
+    {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!model_->refresh_ended() && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return model_->refresh_ended();
+    };
+    // A list already shown.
+    ASSERT_TRUE(model_->has_catalog());
+    host::set_network(true, playlist_, 200);
+    const auto finished = model_->sources_health().finished;
+    model_->refresh(true);
+    ASSERT_TRUE(ended());
+    model_->cancel_refresh();
+    EXPECT_FALSE(model_->refreshing());
+    EXPECT_EQ(model_->sources_health().finished, finished + 1); // taken in, not thrown away
+    EXPECT_EQ(model_->source_title().rfind("Downloading", 0), std::string::npos);
+    EXPECT_NE(model_->source_row_state(model_->selected_source_id()).kind,
+              ptv::Model::SourceRowState::Kind::not_refreshed);
+    // A first list.
+    std::string response;
+    ASSERT_EQ(model_->remote_sources(
+                  R"({"operation":"save","id":0,"kind":1,"schedule":2,"url":"https://lists.example.invalid/1.m3u","name":"Test playlist"})",
+                  response),
+              200);
+    // Admitted (a poll's work), then left to end with no poll to take it in.
+    ASSERT_TRUE(poll_until([&]
+                           { return model_->refresh_admitted(); }));
+    ASSERT_FALSE(model_->has_catalog());
+    ASSERT_TRUE(ended());
+    model_->cancel_refresh();
+    EXPECT_FALSE(model_->refreshing());
+    EXPECT_TRUE(model_->has_catalog());
+    EXPECT_FALSE(model_->channels_cancelled());
+    EXPECT_NE(model_->source_row_state(model_->selected_source_id()).kind,
+              ptv::Model::SourceRowState::Kind::not_refreshed);
+}
+
+// 3i2: a refresh asked for again while one runs starts its own wait, not the old one's.
+TEST_F(AppTest, AChainedRefreshWaitsAfresh)
+{
+    host::set_monotonic_us(10'000'000);
+    host::set_network(true, playlist_, 300);
+    model_->refresh(true);
+    const auto first = model_->refresh_started_ms();
+    ASSERT_TRUE(first);
+    advance_ms(11'000);
+    model_->refresh(true); // chained
+    ASSERT_TRUE(poll_until([&] { return model_->refresh_started_ms() != first; }));
+    ASSERT_TRUE(model_->refreshing());
+    EXPECT_EQ(*model_->refresh_started_ms(), ptv::platform::monotonic_us() / 1000u);
+}
+
+// 3i2: a list shown is searched while a newer one downloads: no "aren't in yet".
+TEST_F(AppTest, SearchDuringARefreshUsesTheListShown)
+{
+    host::set_network(true, playlist_, 60'000);
+    model_->set_query("zzzz");
+    model_->refresh(true);
+    ASSERT_TRUE(model_->refreshing());
+    EXPECT_NE(model_->search_empty(), ptv::ModelStatus::search_wait_channels);
+}
+
+// 3i2: Recent with nothing says so, with no Clear filters; a button that appears is one Down away.
+TEST_F(AppTest, NothingWatchedAndAButtonOneDownFromTheChips)
+{
+    model_->set_group(ptv::Group::recent);
+    idle(2);
+    const auto &semibold = font_set().fonts.semibold;
+    EXPECT_TRUE(drawn(frame_.scene, semibold, "Nothing watched yet"));
+    EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.regular, "Channels you watch show here"));
+    EXPECT_FALSE(drawn(frame_.scene, semibold, "Clear filters"));
+    model_->set_group(ptv::Group::all);
+    idle(2);
+    press(Action::up, 2); // to the chips
+    model_->set_country("ZZ");
+    idle(2);
+    EXPECT_TRUE(drawn(frame_.scene, semibold, "Clear filters"));
+    press(Action::confirm, 2); // the focus stayed on its chip: Cross there only goes down
+    EXPECT_TRUE(model_->narrowed());
+    press(Action::confirm, 2); // and on the button, clears
+
+    EXPECT_FALSE(model_->narrowed());
+    EXPECT_GT(model_->visible_count(), 0u);
+}
+
+// 3i2: a list that comes with nothing to play is a source with none, not a failure.
+TEST_F(AppTest, AnEmptyPlaylistHasNoneAndIsNoFailure)
+{
+    const std::string empty = dir_ + "/empty.m3u";
+    std::ofstream(empty) << "#EXTM3U\n";
+    host::set_network(true, empty, 0);
+    std::string response;
+    ASSERT_EQ(model_->remote_sources(
+                  R"({"operation":"save","id":0,"kind":1,"schedule":2,"url":"https://lists.example.invalid/2.m3u","name":"Test playlist"})",
+                  response),
+              200);
+    ASSERT_TRUE(poll_until([&] { return model_->source_empty(); }));
+    idle(2);
+    EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.semibold, "Test playlist has no channels"));
+    EXPECT_FALSE(drawn(frame_.scene, font_set().fonts.semibold, "Try again"));
+    press(Action::page_prev, 2); // Home says it too
+    EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.semibold, "Test playlist has no channels"));
+    EXPECT_EQ(model_->source_row_state(model_->selected_source_id()).kind,
+              ptv::Model::SourceRowState::Kind::no_channels);
+    EXPECT_FALSE(model_->sources_health().failed);
+}
+
+// 3i2: an answer that is no playlist, or one whose every entry fails, is a failure, not "none".
+TEST_F(AppTest, ABadPlaylistIsAFailureNotNone)
+{
+    const auto check = [&](const std::string &body, int n)
+    {
+        const std::string file = dir_ + "/bad" + std::to_string(n) + ".m3u";
+        std::ofstream(file) << body;
+        host::set_network(true, file, 100);
+        std::string response;
+        ASSERT_EQ(model_->remote_sources(
+                      R"({"operation":"save","id":0,"kind":1,"schedule":2,"url":"https://lists.example.invalid/bad)" +
+                          std::to_string(n) + R"(.m3u","name":"Test playlist"})",
+                      response),
+                  200);
+        ASSERT_TRUE(poll_until([&] { return model_->refreshing(); }));
+        ASSERT_TRUE(poll_until([&] { return model_->catalog_failed() && !model_->refreshing(); }));
+        idle(2);
+        EXPECT_FALSE(model_->source_empty()) << n;
+        EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.semibold, "Try again")) << n;
+        EXPECT_NE(model_->source_row_state(model_->selected_source_id()).kind,
+                  ptv::Model::SourceRowState::Kind::no_channels)
+            << n;
+    };
+    check("<html><body>Sign in</body></html>\n", 1);                    // a login page with 200
+    check("#EXTM3U\n#EXTINF:-1,Broken\nnot an address\n", 2);           // every entry fails
 }
