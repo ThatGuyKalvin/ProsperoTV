@@ -316,6 +316,15 @@ constexpr std::array<LeadTag, 86> kLeadTags = {{
     {"VIP", Lead::package, ""},       {"VO", Lead::language, ""},
     {"WWE", Lead::topic, ""},         {"ZA", Lead::country, "za"},
 }};
+constexpr bool lead_readings_fit()
+{
+    for (const LeadTag &entry : kLeadTags)
+        if (entry.countries.size() > kMaxLeadReadings * 3 - 1) // "sa za": 3 per reading
+            return false;
+    return true;
+}
+static_assert(lead_readings_fit());
+
 constexpr bool lead_tags_sorted()
 {
     for (std::size_t i = 1; i < kLeadTags.size(); ++i)
@@ -384,7 +393,9 @@ bool lead_country(std::string_view tag, std::string_view guide, std::string &cou
 // signs and a space (a diamond or a star). Two or three letters in any case that
 // lead_country() reads as a country, `guide` the tvg-id's; not all capitals, a
 // hyphen needs a space after it.
-bool strip_country(std::string_view &text, std::string_view guide, std::string &country)
+// `seen`, when empty, gets the tag of the first prefix in that shape, read or not.
+bool strip_country(std::string_view &text, std::string_view guide, std::string &country,
+                   std::string *seen)
 {
     std::size_t at = 0;
     const char close = closer(text.empty() ? '\0' : text.front());
@@ -433,6 +444,8 @@ bool strip_country(std::string_view &text, std::string_view guide, std::string &
         ++at;
     if (at >= text.size())
         return false;
+    if (seen != nullptr && seen->empty())
+        *seen = tag;
     if (!lead_country(tag, guide, country))
         return false; // "EN: ", "XQ: ", "AR: ", "TV: " stay in the key
     text.remove_prefix(at);
@@ -495,6 +508,15 @@ std::string_view timeshift(std::string_view &text)
     return shift;
 }
 
+// A timeshifted feed: "+1", "+24". Not a bare "+", not after digits only
+// ("1+1", "UA: 1+1 HD"), not an age tag ("+18"). The key keeps the text either way.
+bool timeshifted(std::string_view rest, std::string_view shift)
+{
+    if (shift.size() < 2 || shift == "+18")
+        return false;
+    return std::any_of(rest.begin(), rest.end(), [](char c) { return !digit(c) && !space(c); });
+}
+
 std::uint64_t fnv1a(std::string_view text)
 {
     std::uint64_t hash = 1469598103934665603ull; // as StableId (iptv_catalog.cpp)
@@ -506,10 +528,17 @@ std::uint64_t fnv1a(std::string_view text)
     return hash;
 }
 
+// What copy_text() saw besides the text.
+struct Seen
+{
+    std::string lead;
+    bool timeshift = false;
+};
+
 // A name's copy text: `guide` is the tvg-id's country, `base` the text without
 // the timeshift.
 std::string copy_text(std::string_view name, std::string_view guide, Quality *quality,
-                      std::string *country, std::string *base)
+                      std::string *country, std::string *base, Seen *seen = nullptr)
 {
     std::string plain = plain_text(split_decoration(name));
     plain_spaces(plain);
@@ -522,7 +551,7 @@ std::string copy_text(std::string_view name, std::string_view guide, Quality *qu
     std::string_view shift;
     const auto country_tag = [&]
     {
-        if (led || !strip_country(text, guide, code))
+        if (led || !strip_country(text, guide, code, seen != nullptr ? &seen->lead : nullptr))
             return false;
         led = true;
         return true;
@@ -538,6 +567,8 @@ std::string copy_text(std::string_view name, std::string_view guide, Quality *qu
             break;
     }
     std::string kept(text);
+    if (seen != nullptr)
+        seen->timeshift = timeshifted(kept, shift);
     if (base != nullptr)
         *base = fold_spaced(kept, "+");
     if (!shift.empty())
@@ -610,13 +641,6 @@ void add_country_groups(const std::vector<CopyItem> &bucket, std::uint64_t key,
         std::sort(groups[at].members.begin(), groups[at].members.end());
 }
 
-std::string lowered_id(std::string_view tvg_id)
-{
-    std::string id(trimmed(tvg_id));
-    for (char &c : id)
-        c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
-    return id;
-}
 
 // A weak key's members, split: one part per source, parts joined by equal tvg-ids
 // or one known country. Ordered by their smallest source.
@@ -634,7 +658,7 @@ std::vector<std::vector<std::uint32_t>> weak_parts(const std::vector<CopyItem> &
     std::vector<std::string> ids;
     ids.reserve(run.size());
     for (const std::uint32_t member : run)
-        ids.push_back(lowered_id(bucket[member].tvg_id));
+        ids.push_back(lowered_tvg_id(bucket[member].tvg_id));
     for (std::size_t a = 0; a < run.size(); ++a)
         for (std::size_t b = a + 1; b < run.size(); ++b)
             if (bucket[run[a]].source == bucket[run[b]].source ||
@@ -726,6 +750,33 @@ std::string channel_copy_text(std::string_view name, Quality *quality, std::stri
     return copy_text(name, {}, quality, country, nullptr);
 }
 
+namespace
+{
+
+CopyName copy_name(Seen &&seen)
+{
+    CopyName out;
+    out.timeshift = seen.timeshift;
+    if (seen.lead.empty())
+        return out;
+    const LeadTag *entry = lead_tag(seen.lead);
+    if (entry != nullptr && !entry->countries.empty())
+        out.readings = entry->countries;
+    else if (seen.lead.size() == 2 && is_country(country_code(seen.lead[0], seen.lead[1])))
+        out.readings = country_code(seen.lead[0], seen.lead[1]);
+    out.lead = std::move(seen.lead);
+    return out;
+}
+
+} // namespace
+
+CopyName channel_copy_name(std::string_view name)
+{
+    Seen seen;
+    copy_text(name, {}, nullptr, nullptr, nullptr, &seen);
+    return copy_name(std::move(seen));
+}
+
 std::string tvg_country(std::string_view tvg_id)
 {
     std::string_view id = tvg_id.substr(0, tvg_id.find('@')); // "harbour.uk@East"
@@ -738,12 +789,16 @@ std::string tvg_country(std::string_view tvg_id)
     return is_country(code) && !generic_domain(code) ? code : std::string();
 }
 
-CopyKey channel_copy_key(std::string_view name, std::string_view tvg_id)
+CopyKey channel_copy_key(std::string_view name, std::string_view tvg_id, CopyName *facts)
 {
     CopyKey key;
     std::string tvg = tvg_country(tvg_id);
     std::string base;
-    const std::string text = copy_text(name, tvg, &key.quality, &key.country, &base);
+    Seen seen;
+    const std::string text = copy_text(name, tvg, &key.quality, &key.country, &base,
+                                       facts != nullptr ? &seen : nullptr);
+    if (facts != nullptr)
+        *facts = copy_name(std::move(seen));
     key.key = fnv1a(text);
     key.weak = weak_text(base);
     if (decoration_row(name, base))
@@ -756,6 +811,14 @@ CopyKey channel_copy_key(std::string_view name, std::string_view tvg_id)
     if (!tvg.empty())
         key.country = std::move(tvg);
     return key;
+}
+
+std::string lowered_tvg_id(std::string_view tvg_id)
+{
+    std::string id(trimmed(tvg_id));
+    for (char &c : id)
+        c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+    return id;
 }
 
 bool same_copy(const CopyKey &a, const CopyKey &b)

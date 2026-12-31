@@ -5,6 +5,7 @@
 
 #include "tv/channel_text.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -50,13 +51,33 @@ struct CopyKey
 // The text the key hashes.
 std::string channel_copy_text(std::string_view name, Quality *quality = nullptr,
                               std::string *country = nullptr);
+// What the copy index (copy_index.hpp) reads from a name besides its key.
+struct CopyName
+{
+    // The tag of a leading country prefix's shape in capitals ("UK", "AR"),
+    // whether or not the tables read it as a country; "" when none.
+    std::string lead;
+    // The countries `lead` can mean, as the lead-tag tables give them ("sa za"),
+    // else its own ISO code ("ar"), else "".
+    std::string readings;
+    // " +1", " +24". Not a bare '+', not after digits only ("1+1"), not an age
+    // tag ("+18"); the key text keeps all of them.
+    bool timeshift = false;
+};
+// A lead tag has at most this many readings.
+inline constexpr std::size_t kMaxLeadReadings = 4;
+CopyName channel_copy_name(std::string_view name);
 // The country code a tvg-id ends with ("harbour.uk", "harbour.uk@East"), or "".
 // Codes used as generic domains (.tv, .co, .me, .io, ...) give none.
 std::string tvg_country(std::string_view tvg_id);
 // channel_copy_text() hashed with FNV-1a 64, StableId's constants. `country`
 // is the tvg-id's suffix, else the name's prefix; it is not hashed, since
 // sources write tvg-ids their own way.
-CopyKey channel_copy_key(std::string_view name, std::string_view tvg_id = {});
+// `facts`, when given, gets channel_copy_name()'s result from the same parse.
+CopyKey channel_copy_key(std::string_view name, std::string_view tvg_id = {},
+                         CopyName *facts = nullptr);
+// A tvg-id as copies compare them: trimmed, ASCII letters in lower case.
+std::string lowered_tvg_id(std::string_view tvg_id);
 // Copies of one channel: equal keys, unless both countries are known and
 // differ; never a lone key. Weak keys are not checked here: copy_groups()
 // splits them. For one pair only: it is not transitive (uk ~ unknown ~ us),

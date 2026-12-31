@@ -100,6 +100,7 @@ guide               domain  # whole file: programmes, with their SQLite file for
 title_keys          domain  # folding, words, norm_title, match_words, TMDB ids
 version_groups      domain  # the version guard and assign_groups()
 channel_copy        domain  # a live channel's copy key
+copy_index          domain  # CopyIndex, PrefixEvidence and copy_sets()
 
 platform            infra
 workers             infra   # jobs, CacheGate
