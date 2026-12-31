@@ -8,6 +8,7 @@
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
 #include "tv/widgets/focus.hpp"
+#include "tv/widgets/sheet.hpp"
 #include "ui/components/overlay.hpp"
 #include "ui/glyphs.hpp"
 
@@ -740,14 +741,12 @@ void UpdateSheet::draw(ui::Canvas &canvas) const
     const float pop = pop_.value;
     const Rect kPanel = panel(); // it grows for the notes
 
-    list.rounded_rect({0.0f, 0.0f, kWidth, kHeight}, 0.0f, tone::night.with_alpha(0.66f * fade));
-    list.push_opacity(tween::clamp01(fade * 1.5f));
-    list.push_transform(still ? 1.0f : tween::lerp(0.9f, 1.0f, pop), kPanel.cx(), kPanel.cy(), 0.0f,
-                        still ? 0.0f : 30.0f * (1.0f - pop));
-
-    list.shadow({kPanel.x, kPanel.y + 30.0f, kPanel.w, kPanel.h}, theme.radius_card, 80.0f,
-                tone::black.with_alpha(0.5f));
-    ui::draw_overlay_panel(canvas, theme, kPanel, true, 0.6f);
+    // The layer frame; the panel's own rise (pop) goes on top of it.
+    widgets::PanelLook look;
+    look.scrim = 0.66f;
+    look.radius = theme.radius_card;
+    widgets::Panel::begin(canvas, theme, kPanel, look, fade);
+    list.push_transform(1.0f, 0.0f, 0.0f, 0.0f, still ? 0.0f : 30.0f * (1.0f - pop));
     ui::Painter paint(list, fonts, theme, canvas.glass);
     const float right = kPanel.x + kPanel.w - 64.0f;
     const float x = kPanel.x + 76.0f + kOrbRadius * 2.0f + 64.0f;
@@ -921,7 +920,7 @@ void UpdateSheet::draw(ui::Canvas &canvas) const
     }
 
     list.pop_transform();
-    list.pop_opacity();
+    widgets::Panel::end(list);
 }
 
 void UpdateSheet::hints(widgets::HintBar &bar) const

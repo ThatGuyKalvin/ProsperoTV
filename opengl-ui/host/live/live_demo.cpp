@@ -123,6 +123,11 @@ bool write_playlist(std::ostream &out, const std::string &sample, bool large)
                 << "\nhttps://stream.example.invalid/movie/u/p/" << id << ".mp4\n";
             ++id;
         }
+    // One film twice, in two categories: the Version menu.
+    for (const char *group : {"Drama", "Ultra HD"})
+        out << "#EXTINF:-1 tvg-logo=\"" << kLogo << "\" group-title=\"" << group
+            << "\",Lantern Bay (2024)\nhttps://stream.example.invalid/movie/u/p/" << id++
+            << ".mp4\n";
     for (const char *show : {"Our Changing Planet", "The Night Shift", "Small Town Stories"})
         for (int season = 1; season <= 2; ++season)
             for (int episode = 1; episode <= 6; ++episode)

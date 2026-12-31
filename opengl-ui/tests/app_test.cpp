@@ -6,6 +6,7 @@
 #include "host_platform.hpp"
 #include "host_preview.hpp"
 #include "large_list.hpp"
+#include "tv/parental.hpp"
 #include "tv/widgets/focus.hpp"
 #include "tv/widgets/corner.hpp"
 #include "tv/app.hpp"
@@ -259,10 +260,23 @@ class AppTest : public ::testing::Test
             move(Direction::down, 0);
         idle();
     }
-    // Remove, with one Cross.
+    // Remove, then the dialog's Remove: the focus starts on Cancel.
     void remove_focused_source()
     {
         focus_remove();
+        press(Action::confirm);
+        ASSERT_TRUE(app_->message_open());
+        move(Direction::up);
+        move(Direction::left);
+        press(Action::confirm);
+        idle();
+    }
+    // Cross on the search field opens the keys; More characters asks the system keyboard.
+    void ask_search_keyboard()
+    {
+        press(Action::confirm);
+        for (int row = 0; row < 7; ++row)
+            move(Direction::down, 0);
         press(Action::confirm);
     }
     // A button that goes down and stays down for that many frames.
@@ -730,6 +744,215 @@ TEST_F(AppTest, OnDemandAlphabetRailKeepsUpAndBackInsideTheCurrentList)
     EXPECT_FALSE(model_->view.vod_all); // The next Circle returns to categories.
 }
 
+TEST_F(AppTest, VersionMenuLeavesOutWhatTheGridLeavesOut)
+{
+    app_.reset();
+    // One film four times: two to choose from, one locked, one in a hidden category.
+    std::ofstream(playlist_)
+        << "#EXTM3U\n"
+           "#EXTINF:-1 group-title=\"Drama\",Lantern Bay (2024)\n"
+           "https://stream.invalid/movie/u/p/1.mp4\n"
+           "#EXTINF:-1 group-title=\"Adult\",Lantern Bay (2024)\n"
+           "https://stream.invalid/movie/u/p/2.mp4\n"
+           "#EXTINF:-1 group-title=\"Archive\",Lantern Bay (2024)\n"
+           "https://stream.invalid/movie/u/p/3.avi\n"
+           "#EXTINF:-1 group-title=\"Ultra HD\",Lantern Bay (2024)\n"
+           "https://stream.invalid/movie/u/p/4.mkv?token=1\n";
+    model_->refresh();
+    for (int i = 0; i < 400 && model_->refreshing(); ++i)
+    {
+        model_->poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_FALSE(model_->refreshing());
+    ASSERT_TRUE(model_->hide_category("Archive", true));
+    reopen(
+        [&]
+        {
+            ptv::Parental parental;
+            ASSERT_TRUE(parental.load(dir_ + "/prosperotv-parental-v1.txt"));
+            ASSERT_TRUE(parental.set_pin("836295"));
+        });
+    ASSERT_TRUE(model_->parental().enabled());
+    ASSERT_FALSE(model_->parental().unlocked());
+    model_->view.tab = 2;
+    model_->view.vod_kind = static_cast<int>(ptv::VodKind::movies);
+    model_->view.vod_all = true;
+    make_app();
+    idle(40);
+    press(Action::west); // the details
+    press(Action::menu);
+    ASSERT_TRUE(app_->vod_screen().versions_open());
+    const auto &items = app_->vod_screen().versions().items();
+    ASSERT_EQ(items.size(), 2u);
+    EXPECT_EQ(items[0].detail, "Custom playlist · Drama · MP4");
+    EXPECT_EQ(items[1].detail, "Custom playlist · Ultra HD · MKV");
+    for (const auto &item : items)
+        EXPECT_TRUE(item.problem.empty());
+}
+
+// Two copies of one film beside another title, for the Version menu.
+const char *const kTwoCopies = "#EXTM3U\n"
+                               "#EXTINF:-1 group-title=\"Drama\",Kestrel Run (2023)\n"
+                               "https://stream.invalid/movie/u/p/1.mp4\n"
+                               "#EXTINF:-1 group-title=\"Drama\",Lantern Bay (2024)\n"
+                               "https://stream.invalid/movie/u/p/2.mp4\n"
+                               "#EXTINF:-1 group-title=\"Ultra HD\",Lantern Bay (2024)\n"
+                               "https://stream.invalid/movie/u/p/3.mkv\n";
+
+class VersionMenuApp : public AppTest
+{
+  protected:
+    void load(const char *playlist)
+    {
+        std::ofstream(playlist_) << playlist;
+        model_->refresh();
+        for (int i = 0; i < 400 && model_->refreshing(); ++i)
+        {
+            model_->poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_FALSE(model_->refreshing());
+    }
+    // The details page of Lantern Bay, the second title in title order.
+    void open_page(const char *playlist = kTwoCopies)
+    {
+        app_.reset();
+        load(playlist);
+        model_->view.tab = 2;
+        model_->view.vod_kind = static_cast<int>(ptv::VodKind::movies);
+        model_->view.vod_all = true;
+        model_->view.vod_sort = 1;
+        model_->view.vod_focus = 0;
+        make_app();
+        idle(40);
+        move(Direction::right);
+        press(Action::west);
+        ASSERT_TRUE(app_->vod_screen().takes_options());
+    }
+    const ptv::widgets::Sheet &menu() const
+    {
+        return app_->vod_screen().versions();
+    }
+    // The menu's item for the copy whose detail holds `words`, or -1.
+    int item_with(const std::string &words) const
+    {
+        const auto &items = menu().items();
+        for (std::size_t i = 0; i < items.size(); ++i)
+            if (items[i].detail.find(words) != std::string::npos)
+                return static_cast<int>(i);
+        return -1;
+    }
+    void choose(const std::string &words)
+    {
+        const int want = item_with(words);
+        ASSERT_GE(want, 0) << words;
+        for (int i = 0; i < 4 && menu().focus() != want; ++i)
+            move(menu().focus() < want ? Direction::down : Direction::up);
+        ASSERT_EQ(menu().focus(), want);
+        press(Action::confirm);
+    }
+};
+
+TEST_F(VersionMenuApp, OptionsOpensItAndBackLeavesThePageWithTheFocus)
+{
+    open_page();
+    press(Action::menu);
+    ASSERT_TRUE(app_->vod_screen().versions_open());
+    EXPECT_EQ(menu().items().size(), 2u);
+    EXPECT_TRUE(menu().items()[static_cast<std::size_t>(menu().focus())].checked);
+    EXPECT_FALSE(app_->screen_focused()); // the menu has it
+    press(Action::back);
+    EXPECT_FALSE(app_->vod_screen().versions_open());
+    EXPECT_TRUE(app_->vod_screen().takes_options()); // the page that opened it, still open
+    EXPECT_TRUE(app_->screen_focused());
+    EXPECT_EQ(app_->tab(), 2);
+}
+
+TEST_F(VersionMenuApp, AlikeCopiesAreEachNumbered)
+{
+    // Two copies with the same category and container; a third told apart by its own.
+    open_page("#EXTM3U\n"
+              "#EXTINF:-1 group-title=\"Drama\",Kestrel Run (2023)\n"
+              "https://stream.invalid/movie/u/p/1.mp4\n"
+              "#EXTINF:-1 group-title=\"Drama\",Lantern Bay (2024)\n"
+              "https://stream.invalid/movie/u/p/2.mp4\n"
+              "#EXTINF:-1 group-title=\"Drama\",Lantern Bay (2024)\n"
+              "https://stream.invalid/movie/u/p/3.mp4\n"
+              "#EXTINF:-1 group-title=\"Ultra HD\",Lantern Bay (2024)\n"
+              "https://stream.invalid/movie/u/p/4.mkv\n");
+    press(Action::menu);
+    ASSERT_EQ(menu().items().size(), 3u);
+    std::vector<std::string> numbered;
+    for (const auto &item : menu().items())
+        if (item.detail.find("Copy") != std::string::npos)
+            numbered.push_back(item.detail);
+    ASSERT_EQ(numbered.size(), 2u);
+    EXPECT_NE(numbered[0], numbered[1]);
+    for (const auto &detail : numbered)
+        EXPECT_NE(detail.find("Drama · MP4 · Copy "), std::string::npos) << detail;
+    EXPECT_GE(item_with("Ultra HD · MKV"), 0);
+    EXPECT_EQ(menu().items()[static_cast<std::size_t>(item_with("Ultra HD · MKV"))]
+                  .detail.find("Copy"),
+              std::string::npos);
+}
+
+TEST_F(VersionMenuApp, ChoosingAVersionPlaysThatVersion)
+{
+    open_page();
+    press(Action::menu);
+    choose("MKV");
+    EXPECT_FALSE(app_->vod_screen().versions_open());
+    ASSERT_TRUE(app_->vod_screen().takes_options());
+    press(Action::menu); // the ✓ moved with the choice
+    ASSERT_GE(item_with("MKV"), 0);
+    EXPECT_TRUE(menu().items()[static_cast<std::size_t>(item_with("MKV"))].checked);
+    press(Action::back);
+    press(Action::confirm);
+    ptv::PlayRequest request;
+    ASSERT_TRUE(model_->take_play_request(&request));
+    ASSERT_FALSE(request.urls.empty());
+    EXPECT_EQ(request.urls.front(), "https://stream.invalid/movie/u/p/3.mkv");
+}
+
+TEST_F(VersionMenuApp, ALibraryChangeAndAResortUnderTheOpenMenuKeepTheRightCopy)
+{
+    open_page();
+    press(Action::menu);
+    ASSERT_TRUE(app_->vod_screen().versions_open());
+    // More titles ahead of it, a third copy, and another order: every index moves.
+    load("#EXTM3U\n"
+         "#EXTINF:-1 group-title=\"Drama\",Basalt Cove (2021)\n"
+         "https://stream.invalid/movie/u/p/7.mp4\n"
+         "#EXTINF:-1 group-title=\"Drama\",Alder Point (2020)\n"
+         "https://stream.invalid/movie/u/p/8.mp4\n"
+         "#EXTINF:-1 group-title=\"Archive\",Lantern Bay (2024)\n"
+         "https://stream.invalid/movie/u/p/9.avi\n"
+         "#EXTINF:-1 group-title=\"Drama\",Kestrel Run (2023)\n"
+         "https://stream.invalid/movie/u/p/1.mp4\n"
+         "#EXTINF:-1 group-title=\"Drama\",Lantern Bay (2024)\n"
+         "https://stream.invalid/movie/u/p/2.mp4\n"
+         "#EXTINF:-1 group-title=\"Ultra HD\",Lantern Bay (2024)\n"
+         "https://stream.invalid/movie/u/p/3.mkv\n");
+    model_->view.vod_sort = 2;
+    for (int i = 0; i < 200 && item_with("AVI") < 0; ++i)
+    {
+        model_->poll();
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(app_->vod_screen().versions_open());
+    ASSERT_EQ(menu().items().size(), 3u);
+    for (const auto &item : menu().items())
+        EXPECT_EQ(item.label, "Lantern Bay (2024)");
+    choose("MKV");
+    press(Action::confirm);
+    ptv::PlayRequest request;
+    ASSERT_TRUE(model_->take_play_request(&request));
+    ASSERT_FALSE(request.urls.empty());
+    EXPECT_EQ(request.urls.front(), "https://stream.invalid/movie/u/p/3.mkv");
+}
+
 TEST(InterfaceLanguage, BulkCategoryGeometryMatchesIndividualTabs)
 {
     hui::ui::TabBar tabs;
@@ -873,7 +1096,7 @@ TEST_F(AppTest, PhoneTextReplacesOpenKeyboardAndClearKeepsFilters)
     model_->set_country("US");
     frame(ptv::remote_input(IPTV_INPUT_TRIANGLE));
     ASSERT_TRUE(app_->searching());
-    frame(ptv::remote_input(IPTV_INPUT_CROSS));
+    ask_search_keyboard();
     ASSERT_GT(host::keyboard_requests(), 0);
     host::set_keyboard_text("stale keyboard text");
     ASSERT_TRUE(app_->remote_search("Channel 10"));
@@ -891,12 +1114,17 @@ TEST_F(AppTest, PhoneBackDismissesSearchAndShouldersChangeTabs)
 {
     frame(ptv::remote_input(IPTV_INPUT_TRIANGLE));
     ASSERT_TRUE(app_->searching());
-    frame(ptv::remote_input(IPTV_INPUT_CROSS));
+    ask_search_keyboard();
     host::set_keyboard_text("cancelled by Back");
     frame(ptv::remote_input(IPTV_INPUT_CIRCLE)); // the keyboard is first in the Back order
     idle();
     EXPECT_TRUE(app_->searching());
     EXPECT_TRUE(model_->query().empty());
+    // Cancelled, it leaves the keys open on More characters; Back closes them, then the drawer.
+    EXPECT_TRUE(app_->search_sheet().on_keys());
+    frame(ptv::remote_input(IPTV_INPUT_CIRCLE));
+    EXPECT_TRUE(app_->searching());
+    EXPECT_FALSE(app_->search_sheet().on_keys());
     frame(ptv::remote_input(IPTV_INPUT_CIRCLE));
     idle();
     EXPECT_FALSE(app_->searching());
@@ -913,7 +1141,7 @@ TEST_F(AppTest, PhoneBackDismissesSearchAndShouldersChangeTabs)
 TEST_F(AppTest, ClosingTheKeyboardForATuningTellsTheSearch)
 {
     frame(ptv::remote_input(IPTV_INPUT_TRIANGLE));
-    frame(ptv::remote_input(IPTV_INPUT_CROSS));
+    ask_search_keyboard();
     ASSERT_TRUE(app_->text_pending());
     ASSERT_NE(model_->text_open(), 0u);
     app_->close_keyboard(); // a portal channel tunes; the App has no update meanwhile
@@ -1158,7 +1386,7 @@ TEST_F(AppTest, TheSearchDrawerNarrowsTheListBehindIt)
     EXPECT_TRUE(frame_.glass);
 
     host::set_keyboard_text("channel 0");
-    press(Action::confirm); // the keyboard
+    ask_search_keyboard();
     EXPECT_EQ(model_->query(), "channel 0");
     EXPECT_EQ(model_->visible_count(), 10u); // 00..09
 
@@ -1192,7 +1420,7 @@ TEST_F(AppTest, SearchWithNoMatchesSkipsShowTheChannels)
 {
     press(Action::north);
     host::set_keyboard_text("zzzz");
-    press(Action::confirm);
+    ask_search_keyboard(); // its answer closes the keys, on the field
     ASSERT_EQ(model_->visible_count(), 0u);
     for (int i = 0; i < 4; ++i)
         move(Direction::down); // to Picture size
@@ -1208,7 +1436,7 @@ TEST_F(AppTest, UnifiedSearchResultsOpenTheSelectedLiveChannel)
 {
     press(Action::north);
     host::set_keyboard_text("channel 03");
-    press(Action::confirm);
+    ask_search_keyboard();
     move(Direction::left); // the results
     press(Action::confirm);
     EXPECT_FALSE(app_->searching());
@@ -1226,7 +1454,7 @@ TEST_F(AppTest, ArrowsAndOkSearchAndPlayAResult)
     press(Action::confirm);
     ASSERT_TRUE(app_->searching());
     host::set_keyboard_text("channel 03");
-    press(Action::confirm);
+    ask_search_keyboard();
     move(Direction::left); // from the field to the results
     press(Action::confirm);
     EXPECT_FALSE(app_->searching());
@@ -1235,11 +1463,105 @@ TEST_F(AppTest, ArrowsAndOkSearchAndPlayAResult)
     EXPECT_EQ(request.channel_name, "Channel 03 (576p)");
 }
 
+TEST_F(AppTest, KeyboardBackOrderIsKeyboardFirst)
+{
+    press(Action::north);
+    ASSERT_TRUE(app_->searching());
+    press(Action::confirm); // the keys, on a
+    ASSERT_TRUE(app_->search_sheet().on_keys());
+    EXPECT_EQ(host::keyboard_requests(), 0); // not the system keyboard
+    press(Action::confirm);
+    EXPECT_EQ(model_->query(), "a");
+    move(Direction::right);
+    press(Action::confirm);
+    EXPECT_EQ(model_->query(), "ab");
+    press(Action::back); // the keys close; the field has the focus again
+    EXPECT_TRUE(app_->searching());
+    EXPECT_TRUE(app_->search_sheet().on_field());
+    EXPECT_EQ(model_->query(), "ab");
+    press(Action::back);
+    EXPECT_FALSE(app_->searching());
+}
+
+TEST_F(AppTest, KeyboardEdgeHandsFocusToTheResults)
+{
+    press(Action::north);
+    press(Action::confirm);
+    // "ch": c is the third key, h the second of the next row.
+    move(Direction::right);
+    move(Direction::right);
+    press(Action::confirm);
+    move(Direction::down);
+    move(Direction::left);
+    press(Action::confirm);
+    ASSERT_EQ(model_->query(), "ch");
+    move(Direction::left); // g
+    move(Direction::left); // the start edge: the results
+    EXPECT_TRUE(app_->search_sheet().on_results());
+    move(Direction::right); // and back to the keys
+    EXPECT_TRUE(app_->search_sheet().on_keys());
+}
+
+TEST_F(AppTest, OptionsClosesTheCategoriesAndTheChannelOptions)
+{
+    press(Action::touch);
+    ASSERT_TRUE(app_->library_open());
+    press(Action::menu);
+    EXPECT_FALSE(app_->library_open());
+    press(Action::touch);
+    move(Direction::down);
+    const int row = app_->library_sheet().sheet().focus();
+    press(Action::page_prev);
+    ASSERT_EQ(app_->library_sheet().sheet().title(), "Channel options");
+    press(Action::back); // Back: the row that opened it
+    EXPECT_EQ(app_->library_sheet().sheet().focus(), row);
+    press(Action::page_prev);
+    press(Action::menu);
+    EXPECT_FALSE(app_->library_open());
+    // The hidden channels, empty, say so; Options closes them too.
+    press(Action::touch);
+    press(Action::page_prev);
+    for (int i = 0; i < 6; ++i)
+        move(Direction::down);
+    press(Action::confirm);
+    ASSERT_EQ(app_->library_sheet().sheet().title(), "Hidden channels");
+    ASSERT_EQ(app_->library_sheet().sheet().items().size(), 1u);
+    EXPECT_EQ(app_->library_sheet().sheet().items()[0].label, "No hidden channels");
+    EXPECT_TRUE(app_->library_sheet().sheet().items()[0].disabled);
+    press(Action::menu);
+    EXPECT_FALSE(app_->library_open());
+    // And the number pad.
+    press(Action::touch);
+    press(Action::page_next);
+    ASSERT_EQ(app_->library_sheet().sheet().title(), "Channel number");
+    press(Action::menu);
+    EXPECT_FALSE(app_->library_open());
+}
+
+TEST_F(AppTest, BackAfterTheChannelOptionsKeyboardIsTheOptions)
+{
+    press(Action::touch);
+    ASSERT_TRUE(app_->library_open());
+    press(Action::page_prev);
+    ASSERT_EQ(app_->library_sheet().sheet().title(), "Channel options");
+    press(Action::confirm); // Rename channel: the keyboard over the options
+    ASSERT_GT(host::keyboard_requests(), 0);
+    host::cancel_keyboard(); // Back on the keyboard
+    idle();
+    ASSERT_TRUE(app_->library_open());
+    EXPECT_EQ(app_->library_sheet().sheet().title(), "Channel options");
+    EXPECT_EQ(app_->library_sheet().sheet().focus(), 0);
+    press(Action::back); // up one level
+    EXPECT_EQ(app_->library_sheet().sheet().title(), "Provider categories");
+    press(Action::back);
+    EXPECT_FALSE(app_->library_open());
+}
+
 TEST_F(AppTest, SquareInTheDrawerResetsAndCircleClosesIt)
 {
     press(Action::north);
     host::set_keyboard_text("news");
-    press(Action::confirm);
+    ask_search_keyboard();
     EXPECT_TRUE(model_->filtering());
     press(Action::west);
     EXPECT_FALSE(model_->filtering());
@@ -1472,12 +1794,27 @@ TEST_F(AppTest, SourceMenuEditIsTheFirstRow)
     EXPECT_TRUE(app_->tabs_focused());
 }
 
-TEST_F(AppTest, SourceMenuRemoveTakesOneCross)
+TEST_F(AppTest, SourceMenuRemoveAsksFirst)
 {
     ASSERT_EQ(model_->selected_source_id(), 2);
     for (int tab = 0; tab < 3; ++tab)
         press(Action::page_next);
     ASSERT_EQ(app_->tab(), 4);
+    // Cross on the dialog's safe choice keeps the source.
+    focus_remove();
+    press(Action::confirm);
+    ASSERT_TRUE(app_->message_open());
+    press(Action::confirm);
+    idle();
+    EXPECT_FALSE(app_->message_open());
+    EXPECT_FALSE(model_->saved_source(2)->url.empty());
+    // Back keeps it too.
+    focus_remove();
+    press(Action::confirm);
+    ASSERT_TRUE(app_->message_open());
+    press(Action::back);
+    EXPECT_FALSE(app_->message_open());
+    EXPECT_FALSE(model_->saved_source(2)->url.empty());
     remove_focused_source();
     ASSERT_NE(model_->saved_source(2), nullptr);
     EXPECT_TRUE(model_->saved_source(2)->url.empty());
@@ -2424,11 +2761,43 @@ TEST_F(AppTest, FavoriteFoldersCanBeCreatedAndAssignedFromTheController)
     idle(4);
     ASSERT_EQ(model_->folders(), std::vector<std::string>{"Football"});
     move(Direction::down);
-    press(Action::west);
+    press(Action::page_next); // R1 puts the channel in the folder; Square deletes it
     press(Action::confirm);
     EXPECT_EQ(model_->folder(), "Football");
     EXPECT_EQ(model_->visible_count(), 1u);
     EXPECT_TRUE(app_->accepts_remote_search());
+}
+
+TEST_F(AppTest, DeletingAFavoriteFolderAsksFirstWithTheFocusOnCancel)
+{
+    press(Action::west);
+    press(Action::page_next);
+    press(Action::page_next);
+    press(Action::touch);
+    press(Action::north);
+    host::set_keyboard_text("Lantern Bay");
+    idle(4);
+    ASSERT_EQ(model_->folders(), std::vector<std::string>{"Lantern Bay"});
+    press(Action::west); // on All favorites: nothing to delete
+    EXPECT_FALSE(app_->message_open());
+    move(Direction::down);
+    press(Action::west);
+    ASSERT_TRUE(app_->message_open());
+    press(Action::confirm); // Cancel
+    idle();
+    EXPECT_FALSE(app_->message_open());
+    EXPECT_EQ(model_->folders(), std::vector<std::string>{"Lantern Bay"});
+    EXPECT_TRUE(app_->library_sheet().is_open());
+    press(Action::west);
+    ASSERT_TRUE(app_->message_open());
+    move(Direction::up);
+    move(Direction::left);
+    press(Action::confirm); // Delete
+    idle();
+    EXPECT_TRUE(model_->folders().empty());
+    EXPECT_TRUE(app_->library_sheet().is_open());
+    press(Action::menu); // Options closes the folders, as every sheet
+    EXPECT_FALSE(app_->library_sheet().is_open());
 }
 
 TEST_F(AppTest, SubcategoriesOpenAndParentVisibilityAppliesToTheirChildren)
@@ -4259,8 +4628,8 @@ TEST_F(FocusRing, ExactlyOneRingPerFrame)
     press(Action::r3, 40);
     ASSERT_TRUE(app_->guide_open());
     press(Action::menu);
-    move(Direction::down);
-    move(Direction::down);
+    for (int i = 0; i < 4 && app_->guide_sheet().action_row() != 2; ++i)
+        move(Direction::down);
     press(Action::confirm, 40);
     ASSERT_TRUE(app_->guide_sheet().in_jobs());
     EXPECT_EQ(rings(), 1u) << "scheduled programmes" << where();
@@ -4885,7 +5254,7 @@ TEST_F(FocusRing, AProgrammeOpenedFromSearchInFavoritesClearsLiveTvsCategory)
     ASSERT_EQ(app_->tab(), 3);
     press(Action::north);
     host::set_keyboard_text("zebra");
-    press(Action::confirm);
+    ask_search_keyboard();
     move(Direction::left); // the results
     press(Action::confirm);
     ASSERT_TRUE(app_->guide_open());
@@ -5056,17 +5425,25 @@ TEST_F(AppTest, ScheduledProgramsShowHowEachEnded)
     sheet.handle(input, feedback_);
     input = {};
     input.nav = Direction::down;
-    sheet.handle(input, feedback_);
-    sheet.handle(input, feedback_);
+    for (int i = 0; i < 4 && sheet.action_row() != 2; ++i)
+        sheet.handle(input, feedback_); // a row without a programme has its two actions off
+    ASSERT_EQ(sheet.action_row(), 2u);
     input = {};
     input.pressed = hui::action_bit(Action::confirm);
     sheet.handle(input, feedback_);
+    ASSERT_TRUE(sheet.in_jobs());
     hui::gfx::DrawList list;
     hui::ui::Canvas canvas{list, font_set().fonts, 0, 0};
     sheet.draw(canvas);
     const auto &font = font_set().fonts.regular;
-    EXPECT_TRUE(drawn(list, font, "Morning film · Done"));
-    EXPECT_TRUE(drawn(list, font, "Evening film · Failed"));
+    // The name on its row, its state at the end.
+    ASSERT_EQ(sheet.menu().items().size(), 2u);
+    for (const auto &item : sheet.menu().items())
+        EXPECT_TRUE((item.label == "Morning film" && item.value == "Done") ||
+                    (item.label == "Evening film" && item.value == "Failed"))
+            << item.label << " / " << item.value;
+    for (const char *text : {"Morning film", "Done", "Evening film", "Failed"})
+        EXPECT_TRUE(drawn(list, font, text)) << text;
 }
 
 TEST_F(AppTest, AnAccountsConnectionLimitTellsNoneFromUnknown)

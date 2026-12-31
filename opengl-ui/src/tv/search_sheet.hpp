@@ -6,6 +6,7 @@
 
 #include "tv/shared.hpp"
 #include "tv/widgets/chips.hpp"
+#include "tv/widgets/keyboard.hpp"
 #include "ui/components/search_field.hpp"
 #include "ui/components/select.hpp"
 #include "ui/components/sheet.hpp"
@@ -33,7 +34,11 @@ enum class SearchType : std::uint8_t
 class SearchSheet
 {
   public:
-    explicit SearchSheet(Shared &shared);
+    // The on-screen keyboard is the App's (else its own): Cross on the field opens it.
+    SearchSheet(Shared &shared, widgets::Keyboard &keyboard);
+    explicit SearchSheet(Shared &shared) : SearchSheet(shared, own_keyboard_)
+    {
+    }
 
     // Starts on the type it was opened from.
     void open(ui::Feedback &feedback, SearchType type = SearchType::all);
@@ -67,6 +72,19 @@ class SearchSheet
     {
         return zone_ == Zone::types;
     }
+    bool on_results() const
+    {
+        return zone_ == Zone::results;
+    }
+    bool on_field() const
+    {
+        return zone_ == Zone::field;
+    }
+    // The keyboard is open and has the focus.
+    bool on_keys() const
+    {
+        return zone_ == Zone::keys && keyboard_.is_open();
+    }
     std::vector<Model::SearchResult> shown_results() const;
     std::optional<Model::SearchResult> focused_result() const
     {
@@ -85,6 +103,7 @@ class SearchSheet
     enum class Zone
     {
         field,
+        keys, // the on-screen keyboard, under the field
         results,
         types,   // the type chips above the results
         sources, // the source chips under them
@@ -114,6 +133,8 @@ class SearchSheet
     Rect area() const;
     ui::Select &select_of(Zone zone);
     void draw_content(ui::Canvas &canvas, float opacity) const;
+    void handle_keys(const InputFrame &input, ui::Feedback &feedback);
+    Rect keys_area() const;
     void draw_unlisted(ui::Canvas &canvas, const Rect &row, const char *label) const;
 
     std::vector<Model::SearchResult> results_;
@@ -128,6 +149,8 @@ class SearchSheet
     int result_focus_ = 0, result_top_ = 0;
     bool truncated_ = false;
     Shared &shared_;
+    widgets::Keyboard own_keyboard_;
+    widgets::Keyboard &keyboard_;
     ui::Sheet sheet_;
     ui::SearchField field_;
     ui::Select country_;
@@ -135,6 +158,8 @@ class SearchSheet
     ui::Select language_;
     ui::TabBar quality_;
     Zone zone_ = Zone::field;
+    bool asked_more_ = false;  // More characters asked the system keyboard
+    std::string query_before_; // the query then: a new one means it answered
     unsigned seen_revision_ = 0;
     tween::Spring show_focus_;
     tween::Spring reset_focus_;

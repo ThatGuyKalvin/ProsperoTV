@@ -4,6 +4,8 @@
 
 #include "tv/widgets/dialog_view.hpp"
 
+#include "tv/i18n.hpp"
+
 #include <algorithm>
 
 namespace ptv::widgets
@@ -17,6 +19,14 @@ DialogView problem(std::string title, std::string body)
     return view;
 }
 
+DialogView decision(std::string title, std::string body, DialogVerb act)
+{
+    DialogView view = problem(std::move(title), std::move(body));
+    view.verbs = {std::move(act), {tr("Cancel"), Verb::back}};
+    view.focus = 1; // the safe choice
+    return view;
+}
+
 ui::DialogContent dialog_content(const DialogView &view)
 {
     ui::DialogContent content;
@@ -25,9 +35,10 @@ ui::DialogContent dialog_content(const DialogView &view)
     content.body = view.body;
     const std::size_t count = std::min(view.verbs.size(), kMaxVerbs);
     for (std::size_t i = 0; i < count; ++i)
-        content.buttons.push_back(
-            {view.verbs[i].label, i == view.focus ? ui::ButtonKind::primary
-                                                  : ui::ButtonKind::secondary});
+        content.buttons.push_back({view.verbs[i].label,
+                                   i == view.focus ? ui::ButtonKind::primary
+                                                   : ui::ButtonKind::secondary,
+                                   view.verbs[i].destructive});
     content.default_button =
         count == 0 ? 0 : static_cast<int>(std::min<std::size_t>(view.focus, count - 1));
     return content;

@@ -105,7 +105,8 @@ void style_select(ui::Select &select, const ui::Theme &theme, const char *label)
 
 } // namespace
 
-SearchSheet::SearchSheet(Shared &shared) : shared_(shared)
+SearchSheet::SearchSheet(Shared &shared, widgets::Keyboard &keyboard)
+    : shared_(shared), keyboard_(keyboard)
 {
     const ui::Theme &theme = shared.theme;
     sheet_.style.theme = theme;
@@ -233,6 +234,7 @@ void SearchSheet::open(ui::Feedback &feedback, SearchType type)
     sync();
     sync_results();
     zone_ = Zone::field;
+    keyboard_.close();
     count_.snap(static_cast<float>(shared_.model.visible_count()));
     sheet_.open(feedback);
 }
@@ -243,6 +245,7 @@ void SearchSheet::dismiss()
     country_.dismiss();
     category_.dismiss();
     language_.dismiss();
+    keyboard_.close();
     sheet_.dismiss();
 }
 
@@ -320,7 +323,7 @@ void SearchSheet::handle(const InputFrame &input, ui::Feedback &feedback)
             if (chips.move(input.nav == Direction::right ? 1 : -1))
                 chosen(feedback);
             else if (input.nav == Direction::right)
-                go(Zone::field, feedback);
+                go(keyboard_.is_open() ? Zone::keys : Zone::field, feedback);
             else
                 feedback.play(audio::Cue::error, 1.0f, 0.4f, 0.6f);
         }
@@ -348,7 +351,7 @@ void SearchSheet::handle(const InputFrame &input, ui::Feedback &feedback)
         if (input.is_pressed(Action::back) || input.is_pressed(Action::north))
             sheet_.close(feedback);
         else if (input.nav == Direction::right)
-            go(Zone::field, feedback);
+            go(keyboard_.is_open() ? Zone::keys : Zone::field, feedback);
         else if (input.nav == Direction::up && result_focus_ == 0)
         {
             widgets::Chips &chips = sources_.hidden() ? types_ : sources_;
@@ -376,6 +379,12 @@ void SearchSheet::handle(const InputFrame &input, ui::Feedback &feedback)
                 feedback.play(audio::Cue::error);
         }
         result_top_ = std::clamp(result_top_, std::max(0, result_focus_ - rows() + 1), result_focus_);
+        return;
+    }
+
+    if (zone_ == Zone::keys)
+    {
+        handle_keys(input, feedback);
         return;
     }
 
@@ -424,9 +433,27 @@ void SearchSheet::handle(const InputFrame &input, ui::Feedback &feedback)
     case Zone::results:
     case Zone::types:
     case Zone::sources:
+    case Zone::keys:
         break;
     case Zone::field:
     {
+        // Cross types on the keyboard in the drawer; its More characters key asks the system's.
+        if (input.is_pressed(Action::confirm) && !field_.has_pick())
+        {
+            if (!keyboard_.is_open())
+            {
+                keyboard_.open();
+                keyboard_.focus_character('a');
+                feedback.play(audio::Cue::open);
+            }
+            go(Zone::keys, feedback);
+            break;
+        }
+        if (input.nav == Direction::down && keyboard_.is_open())
+        {
+            go(Zone::keys, feedback);
+            break;
+        }
         const ui::Event event = field_.handle(input, feedback);
         if (event == ui::Event::activated && !field_.has_pick())
             model.ask_query();
@@ -516,6 +543,14 @@ void SearchSheet::update(float dt)
     // The keyboard, a download or the list behind may have changed the answer.
     if (model.revision() != seen_revision_)
         sync();
+    if (asked_more_ && model.query() != query_before_)
+    {
+        asked_more_ = false;
+        keyboard_.close();
+        zone_ = Zone::field;
+    }
+    if (zone_ == Zone::keys && !keyboard_.is_open())
+        zone_ = Zone::field;
     if (!usable(zone_))
         zone_ = zone_ == Zone::show ? Zone::reset : Zone::field;
 
@@ -584,6 +619,23 @@ void SearchSheet::hints(widgets::HintBar &bar) const
     case Zone::field:
         bar.add(ui::Button::cross, tr("Type"));
         break;
+    case Zone::keys:
+    {
+        // What Cross does on the focused key; Triangle and Square are always Space and Delete.
+        using Key = widgets::Keyboard::Key;
+        const Key key = keyboard_.key();
+        bar.add(ui::Button::cross, key == Key::character ? tr("Type")
+                                   : key == Key::space   ? tr("Space")
+                                   : key == Key::erase   ? tr("keyboard key|Delete")
+                                   : key == Key::clear   ? tr("keyboard key|Clear")
+                                                         : tr("More characters"));
+        // Once each: on Space or Delete, Cross already says it.
+        if (key != Key::space)
+            bar.add(ui::Button::triangle, tr("Space"));
+        if (key != Key::erase)
+            bar.add(ui::Button::square, tr("keyboard key|Delete"));
+        break;
+    }
     case Zone::country:
     case Zone::category:
     case Zone::language:
@@ -600,9 +652,10 @@ void SearchSheet::hints(widgets::HintBar &bar) const
     if (zone_ != Zone::types)
         bar.add(ui::Button::l1, tr("Change type"), ui::Button::r1);
     const bool chips = zone_ == Zone::results || zone_ == Zone::types || zone_ == Zone::sources;
-    if (!chips && shared_.model.filtering())
+    if (!chips && zone_ != Zone::keys && shared_.model.filtering())
         bar.add(ui::Button::square, tr("Reset"));
-    bar.add(ui::Button::circle, tr("Close"));
+    // Back closes the keyboard first.
+    bar.add(ui::Button::circle, on_keys() ? tr("Back") : tr("Close"));
 }
 
 void SearchSheet::draw_unlisted(ui::Canvas &canvas, const Rect &row, const char *label) const
@@ -629,6 +682,29 @@ void SearchSheet::draw_content(ui::Canvas &canvas, float) const
     const Rect area = this->area();
 
     field_.draw(canvas);
+    if (keyboard_.is_open() && zone_ == Zone::keys)
+    {
+        // The field's own caret shows only while it has the focus: the keys type at its end.
+        const ui::SearchFieldStyle &style = field_.style;
+        const bool lit = style.caret_period <= 0.0f || style.reduced_motion ||
+                         std::fmod(canvas.time, style.caret_period) < style.caret_period * 0.5f;
+        const Rect field = field_.bounds();
+        const bool line = style.theme.underline_fields;
+        const float text_x = field.x + (line ? 38.0f : 56.0f);
+        const float end = std::min(paint.body_width(field_.text(), style.text_size),
+                                   field.x + field.w - text_x - 24.0f);
+        if (lit)
+            list.rounded_rect({text_x + end + 3.0f, field.cy() - style.text_size * 0.62f, 2.5f,
+                               style.text_size * 1.24f},
+                              0.0f, line ? style.theme.primary : style.theme.accent);
+    }
+    if (keyboard_.is_open())
+    {
+        // In place of the filters until Back.
+        keyboard_.draw(list, fonts, keys_area(), zone_ == Zone::keys,
+                       shared_.focus_pop.value());
+        return;
+    }
 
     ui::text(list, fonts.semibold, tr("NARROW IT DOWN"), area.x, country_.bounds().y - 16.0f, 16.0f,
              theme.text_muted, gfx::Align::left, 3.0f);
@@ -684,6 +760,52 @@ void SearchSheet::draw(ui::Canvas &canvas) const
     sheet_.draw(canvas);
     if (sheet_.is_open())
         draw_results(canvas);
+}
+
+Rect SearchSheet::keys_area() const
+{
+    const Rect field = field_.bounds();
+    return {field.x, field.y + field.h + 36.0f, widgets::Keyboard::width(),
+            widgets::Keyboard::height()};
+}
+
+void SearchSheet::handle_keys(const InputFrame &input, ui::Feedback &feedback)
+{
+    Model &model = shared_.model;
+    // Back on the keys after More characters: the system keyboard was cancelled.
+    asked_more_ = false;
+    // Triangle and Square are the keyboard's (Space and Delete) while it has the focus.
+    std::string text = model.query();
+    switch (keyboard_.handle(input, feedback, text, kSearchBytes - 1u))
+    {
+    case widgets::Keyboard::Result::typed:
+        model.set_query(text);
+        field_.set_text(model.query());
+        seen_revision_ = model.revision();
+        break;
+    case widgets::Keyboard::Result::closed:
+        zone_ = Zone::field; // Back: the field that opened it
+        break;
+    case widgets::Keyboard::Result::up:
+        go(Zone::field, feedback);
+        break;
+    case widgets::Keyboard::Result::edge:
+        if (shown_.empty())
+            types_.focus(types_.selected());
+        go(shown_.empty() ? Zone::types : Zone::results, feedback);
+        break;
+    case widgets::Keyboard::Result::more:
+        // The system keyboard takes over. Cancelled, it leaves the keys as they were, on More
+        // characters; its answer closes them and lands on the field (update()).
+        if (model.ask_query())
+        {
+            asked_more_ = true;
+            query_before_ = model.query();
+        }
+        break;
+    default:
+        break;
+    }
 }
 
 std::optional<Model::SearchResult> SearchSheet::take_navigation()

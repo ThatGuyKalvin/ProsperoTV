@@ -7,6 +7,7 @@
 #include "iptv_catalog.h"
 #include "tv/art_service.hpp"
 #include "tv/widgets/marquee.hpp"
+#include "tv/widgets/menu_item.hpp"
 #include "tv/widgets/ui_context.hpp"
 #include "ui/glyphs.hpp"
 
@@ -26,6 +27,9 @@ std::string readable(const ui::FontRef &font, std::string_view text);
 // A channel's name for the screen. display_name() when the fonts can write
 // it; otherwise what is left of it, then the playlist's own id for the
 // channel, then the word "Channel". `notes` as display_name() fills them.
+// A sheet item's provider text (a channel, a title, a category) in the face that writes the most
+// of it, as readable() leaves it; the label and, with `detail`, the second line.
+void provider_text(const ui::Fonts &fonts, widgets::MenuItem &item, bool detail = false);
 std::string shown_name(const ui::Fonts &fonts, const iptv::ChannelView &channel,
                        std::vector<std::string> *notes = nullptr);
 // The face a text is written with: `usual` when it holds every letter of it;

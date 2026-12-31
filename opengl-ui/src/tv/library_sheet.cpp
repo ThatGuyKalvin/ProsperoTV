@@ -7,6 +7,7 @@
 #include "tv/draw.hpp"
 #include "tv/locale_format.hpp"
 #include "tv/widgets/focus.hpp"
+#include "tv/widgets/tokens.hpp"
 #include "tv/category_path.hpp"
 
 #include <algorithm>
@@ -17,118 +18,146 @@ namespace ptv
 {
 LibrarySheet::LibrarySheet(Shared &shared, TextInput &text) : shared_(shared), text_(text)
 {
-    list_.style.theme = shared.theme;
-    list_.style.row_height = 72;
-    list_.style.title_size = 24;
-    list_.style.entrance_step = 0;
-    list_.style.highlight.kind = ui::HighlightKind::ring; // the one focus ring
-    list_.set_bounds({400, 245, 1120, 640});
+    sheet_.set_fonts(shared.fonts);
 }
 
-void LibrarySheet::sync()
+void LibrarySheet::sync(bool level, int focus)
 {
     auto &model = shared_.model;
-    const int focus = list_.focus();
     values_.clear();
     branches_.clear();
-    std::vector<ui::ListItem> rows;
-    if (channel_options_)
+    std::vector<widgets::MenuItem> rows;
+    std::string title, subtitle;
+    if (number_pad_)
+    {
+        title = tr("Channel number");
+        subtitle = tr("Watch a channel in the current list");
+    }
+    else if (channel_options_)
     {
         if (hidden_list_)
         {
+            title = tr("Hidden channels");
             for (const auto at : model.hidden_channels())
             {
                 const auto channel = model.channel(at);
                 values_.emplace_back(channel.id);
-                ui::ListItem row;
-                row.title = label_text(channel.name);
+                widgets::MenuItem row;
+                row.label = label_text(channel.name);
+                provider_text(shared_.fonts, row);
                 row.value = tr("Hidden");
+                row.stay = true;
+                row.id = static_cast<int>(rows.size());
                 rows.push_back(std::move(row));
+            }
+            if (rows.empty())
+            {
+                widgets::MenuItem none;
+                none.label = tr("No hidden channels");
+                none.disabled = true;
+                rows.push_back(std::move(none));
             }
         }
         else
         {
-            for (const char *title :
+            title = tr("Channel options");
+            if (const auto channel = model.find(channel_);
+                channel && model.content_allowed(*channel))
+                subtitle = shown_name(shared_.fonts, *channel);
+            for (const char *label :
                  {tr("Rename channel"), tr("Use provider name"), tr("Hide channel"), tr("Move up"),
                   tr("Move down"), tr("Reset list order"), tr("Hidden channels")})
             {
-                ui::ListItem row;
-                row.title = title;
+                widgets::MenuItem row;
+                row.label = label;
                 const auto action = rows.size();
                 const bool ranked =
                     model.group() == Group::recently_added || model.group() == Group::most_watched;
                 row.disabled =
                     (channel_.empty() && action < 5) || (ranked && action >= 3 && action <= 5);
+                // Each stays: the keyboard comes over it, and Back from there returns here.
+                row.stay = true;
+                row.more = action == 6;
+                row.id = static_cast<int>(action);
                 rows.push_back(std::move(row));
             }
-        }
-        list_.set_items(std::move(rows));
-        list_.set_focus(
-            std::max(0, std::min(focus, hidden_list_ ? static_cast<int>(values_.size()) - 1 : 6)),
-            true);
-        seen_revision_ = model.revision();
-        dirty_ = false;
-        return;
-    }
-    ui::ListItem all;
-    all.title = folders_ ? tr("All favorites") : tr("All provider categories");
-    if (!folders_ && !category_path_.empty())
-    {
-        all.title = locale::fill(tr("Browse all in %s"), {label_text(category_path_)});
-        all.value = model.category_hidden(category_path_) ? tr("Hidden") : "";
-    }
-    rows.push_back(std::move(all));
-    if (folders_)
-    {
-        values_ = model.folders();
-        for (const auto &folder : values_)
-        {
-            ui::ListItem row;
-            row.title = folder;
-            row.value = !channel_.empty() && model.in_folder(folder, channel_)
-                            ? tr("Channel included")
-                            : "";
-            row.badge = model.folder() == folder ? tr("In use") : "";
-            rows.push_back(std::move(row));
         }
     }
     else
     {
-        std::map<std::string, std::pair<unsigned, bool>> children;
-        for (const auto &category : model.provider_categories())
+        title = folders_ ? tr("Favorite folders") : tr("Provider categories");
+        widgets::MenuItem all;
+        all.label = folders_ ? tr("All favorites") : tr("All provider categories");
+        if (!folders_ && !category_path_.empty())
         {
-            std::string_view child = category.value;
-            bool branch = false;
-            while (category_parent(child) != category_path_ && !child.empty())
-            {
-                child = category_parent(child);
-                branch = true;
-            }
-            if (child.empty())
-                continue;
-            auto &row = children[std::string(child)];
-            row.first += category.count;
-            row.second = row.second || branch;
+            all.label = locale::fill(tr("Browse all in %s"), {label_text(category_path_)});
+            all.value = model.category_hidden(category_path_) ? tr("Hidden") : "";
         }
-        for (const auto &[child, info] : children)
+        all.stay = true; // the sheet decides whether it closes
+        all.checked = folders_ ? model.folder().empty()
+                               : model.provider_category() == category_path_;
+        rows.push_back(std::move(all));
+        if (folders_)
         {
-            values_.push_back(child);
-            branches_.push_back(info.second);
-            ui::ListItem row;
-            row.title = label_text(category_leaf(child));
-            row.value = model.category_rule(child) == 1   ? tr("PIN required")
-                        : model.category_rule(child) == 2 ? tr("Approved for kids")
-                        : model.category_hidden(child)    ? tr("Hidden")
-                        : info.second                     ? ""
-                                                          : locale::number(info.first);
-            row.badge = info.second                          ? tr("Subcategories")
-                        : model.provider_category() == child ? tr("In use")
-                                                             : "";
-            rows.push_back(std::move(row));
+            values_ = model.folders();
+            for (const auto &folder : values_)
+            {
+                widgets::MenuItem row;
+                row.label = folder;
+                row.value = !channel_.empty() && model.in_folder(folder, channel_)
+                                ? tr("Channel included")
+                                : "";
+                row.checked = model.folder() == folder;
+                row.stay = true;
+                row.id = static_cast<int>(rows.size());
+                rows.push_back(std::move(row));
+            }
+        }
+        else
+        {
+            std::map<std::string, std::pair<unsigned, bool>> children;
+            for (const auto &category : model.provider_categories())
+            {
+                std::string_view child = category.value;
+                bool branch = false;
+                while (category_parent(child) != category_path_ && !child.empty())
+                {
+                    child = category_parent(child);
+                    branch = true;
+                }
+                if (child.empty())
+                    continue;
+                auto &row = children[std::string(child)];
+                row.first += category.count;
+                row.second = row.second || branch;
+            }
+            for (const auto &[child, info] : children)
+            {
+                values_.push_back(child);
+                branches_.push_back(info.second);
+                widgets::MenuItem row;
+                row.label = label_text(category_leaf(child));
+                provider_text(shared_.fonts, row);
+                row.value = model.category_rule(child) == 1   ? tr("PIN required")
+                            : model.category_rule(child) == 2 ? tr("Approved for kids")
+                            : model.category_hidden(child)    ? tr("Hidden")
+                            : info.second                     ? tr("Subcategories")
+                                                              : locale::number(info.first);
+                row.more = info.second;
+                row.checked = !info.second && model.provider_category() == child;
+                row.stay = true;
+                row.id = static_cast<int>(rows.size());
+                rows.push_back(std::move(row));
+            }
         }
     }
-    list_.set_items(std::move(rows));
-    list_.set_focus(std::clamp(focus, 0, static_cast<int>(values_.size())), true);
+    if (level)
+        sheet_.show(std::move(title), std::move(subtitle), std::move(rows), focus);
+    else
+    {
+        sheet_.set_subtitle(std::move(subtitle));
+        sheet_.set_items(std::move(rows));
+    }
     seen_revision_ = model.revision();
     dirty_ = false;
 }
@@ -145,18 +174,16 @@ void LibrarySheet::open(bool folders, std::string channel, ui::Feedback &feedbac
     number_key_ = 0;
     category_path_.clear();
     channel_ = std::move(channel);
-    open_ = true;
-    sync();
-    list_.set_focus(0, true);
-    list_.enter();
+    sync(true, 0);
+    sheet_.open(sheet_.title(), sheet_.subtitle(), sheet_.items(), 0);
     feedback.play(audio::Cue::open);
 }
 
 void LibrarySheet::dismiss()
 {
-    if (open_)
+    if (sheet_.is_open())
         text_.cancel(std::exchange(asked_, 0));
-    open_ = false;
+    sheet_.close();
 }
 
 void LibrarySheet::named(const std::string *text)
@@ -182,19 +209,20 @@ void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
         handle_number_pad(input, feedback);
         return;
     }
-    if (allow_play_ && input.is_pressed(Action::page_next))
+    if (allow_play_ && !folders_ && input.is_pressed(Action::page_next))
     {
         number_pad_ = true;
         number_.clear();
         number_key_ = 0;
+        sync(true, -1);
         feedback.play(audio::Cue::open);
         return;
     }
     if (input.is_pressed(Action::page_prev))
     {
+        opener_row_ = sheet_.focus();
         channel_options_ = true;
-        sync();
-        list_.set_focus(channel_.empty() ? 6 : 0, true);
+        sync(true, channel_.empty() ? 6 : 0);
         feedback.play(audio::Cue::open);
         return;
     }
@@ -202,9 +230,13 @@ void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
     {
         if (!folders_ && !category_path_.empty() && input.is_pressed(Action::back))
         {
+            // Up one level, on the category it came from.
+            const std::string left = category_path_;
             category_path_ = category_parent(category_path_);
-            sync();
-            list_.set_focus(0, true);
+            sync(true, 0);
+            const auto found = std::find(values_.begin(), values_.end(), left);
+            if (found != values_.end())
+                sheet_.set_focus(static_cast<int>(found - values_.begin()) + 1);
             feedback.play(audio::Cue::back);
             return;
         }
@@ -223,23 +255,26 @@ void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
                 [this](const std::string *text) { named(text); });
         return;
     }
-    const auto event = list_.handle(input, feedback);
-    const int at = list_.focus();
+    // Options closes the sheet, as on every sheet.
+    const auto event = sheet_.handle(input, feedback);
+    if (event == widgets::SheetEvent::closed)
+    {
+        dismiss();
+        return;
+    }
+    const int at = sheet_.focus();
     const std::string value = at > 0 && static_cast<std::size_t>(at) <= values_.size()
                                   ? values_[static_cast<std::size_t>(at - 1)]
                                   : (folders_ ? std::string() : category_path_);
-    if (folders_ && input.is_pressed(Action::menu) && !value.empty())
+    if (folders_ && input.is_pressed(Action::west) && !value.empty())
     {
-        // The folder goes; the channels in it stay favorites.
-        if (model.remove_folder(value))
-        {
-            shared_.messages.confirm(ToastCode::folder_deleted, value);
-            feedback.play(audio::Cue::back);
-        }
-        else
-            feedback.play(audio::Cue::error);
-        sync();
-        list_.set_focus(0, true);
+        // Asked first, Cancel where the focus opens; the answer comes to remove_folder().
+        widgets::DialogView ask = widgets::decision(
+            locale::fill(tr("Delete %s?"), {label_text(value)}),
+            tr("The channels in it stay favorites."),
+            {tr("Delete"), widgets::Verb::remove_folder, true});
+        ask.folder = value;
+        shared_.messages.block(std::move(ask));
         return;
     }
     if (!folders_ && input.is_pressed(Action::north) && !value.empty())
@@ -252,7 +287,9 @@ void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
         sync();
         return;
     }
-    if (input.is_pressed(Action::west) && !value.empty())
+    if ((folders_ ? input.is_pressed(Action::page_next) && !channel_.empty()
+                  : input.is_pressed(Action::west)) &&
+        !value.empty())
     {
         bool saved = false;
         if (folders_)
@@ -281,13 +318,12 @@ void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
                                    tr("The console's storage refused the change."));
         sync();
     }
-    else if (event == ui::Event::activated)
+    else if (event == widgets::SheetEvent::chosen)
     {
         if (!folders_ && at > 0 && branches_[static_cast<std::size_t>(at - 1)])
         {
             category_path_ = value;
-            sync();
-            list_.set_focus(0, true);
+            sync(true, 0);
             return;
         }
         if (folders_)
@@ -303,10 +339,24 @@ void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
     }
 }
 
+void LibrarySheet::remove_folder(const std::string &folder, ui::Feedback &feedback)
+{
+    // The folder goes; the channels in it stay favorites.
+    if (shared_.model.remove_folder(folder))
+    {
+        shared_.messages.confirm(ToastCode::folder_deleted, folder);
+        feedback.play(audio::Cue::back);
+    }
+    else
+        feedback.play(audio::Cue::error);
+    if (sheet_.is_open() && folders_ && !channel_options_)
+        sync(true, 0);
+}
+
 void LibrarySheet::renamed_channel(const std::string *text)
 {
     asked_ = 0;
-    if (!text || !open_)
+    if (!text || !sheet_.is_open())
         return;
     auto &model = shared_.model;
     if (model.selected_source_id() != editing_source_ || !model.rename_channel(channel_, *text))
@@ -320,19 +370,28 @@ void LibrarySheet::handle_channel_options(const InputFrame &input, ui::Feedback 
     auto &model = shared_.model;
     if (input.is_pressed(Action::back) || input.is_pressed(Action::touch))
     {
+        // One level: the hidden channels go back to the options, these to the list.
         if (hidden_list_)
             hidden_list_ = false;
         else
             channel_options_ = false;
-        sync();
-        list_.set_focus(0, true);
+        // Back on the row that opened this level.
+        sync(true, channel_options_ ? 6 : std::max(0, opener_row_));
+        feedback.play(audio::Cue::back);
         return;
     }
     if (dirty_ || seen_revision_ != model.revision())
         sync();
-    if (list_.handle(input, feedback) != ui::Event::activated)
+    // Options closes the whole sheet, as on every sheet.
+    const auto event = sheet_.handle(input, feedback);
+    if (event == widgets::SheetEvent::closed)
+    {
+        dismiss();
         return;
-    const auto at = static_cast<unsigned>(list_.focus());
+    }
+    if (event != widgets::SheetEvent::chosen)
+        return;
+    const auto at = static_cast<unsigned>(sheet_.focus());
     bool saved = false;
     if (model.selected_source_id() != editing_source_)
     {
@@ -348,8 +407,7 @@ void LibrarySheet::handle_channel_options(const InputFrame &input, ui::Feedback 
     else if (at == 6)
     {
         hidden_list_ = true;
-        sync();
-        list_.set_focus(0, true);
+        sync(true, 0);
         return;
     }
     else if (at == 0)
@@ -382,17 +440,32 @@ void LibrarySheet::handle_number_pad(const InputFrame &input, ui::Feedback &feed
     if (input.is_pressed(Action::back) || input.is_pressed(Action::touch))
     {
         number_pad_ = false;
+        sync(true, 0);
         feedback.play(audio::Cue::back);
         return;
     }
-    if (input.nav == Direction::left && number_key_ % 3 > 0)
+    if (input.is_pressed(Action::menu))
+    {
+        dismiss();
+        feedback.play(audio::Cue::back);
+        return;
+    }
+    // The pad keeps 1-2-3 left to right in every language: the app's mirrored left and right
+    // are turned back here.
+    Direction nav = input.nav;
+    if (interface_rtl() && (nav == Direction::left || nav == Direction::right))
+        nav = nav == Direction::left ? Direction::right : Direction::left;
+    const int key = number_key_;
+    if (nav == Direction::left && number_key_ % 3 > 0)
         --number_key_;
-    if (input.nav == Direction::right && number_key_ % 3 < 2)
+    if (nav == Direction::right && number_key_ % 3 < 2)
         ++number_key_;
-    if (input.nav == Direction::up && number_key_ >= 3)
+    if (nav == Direction::up && number_key_ >= 3)
         number_key_ -= 3;
-    if (input.nav == Direction::down && number_key_ < 12)
+    if (nav == Direction::down && number_key_ < 12)
         number_key_ += 3;
+    if (key != number_key_)
+        feedback.play(audio::Cue::focus);
     if (input.is_pressed(Action::west))
     {
         if (!number_.empty())
@@ -403,7 +476,10 @@ void LibrarySheet::handle_number_pad(const InputFrame &input, ui::Feedback &feed
     if (number_key_ == 12)
         number_.clear();
     else if (number_key_ == 14)
+    {
         number_pad_ = false;
+        sync(true, 0);
+    }
     else if (number_key_ == 13)
     {
         auto &model = shared_.model;
@@ -433,78 +509,57 @@ void LibrarySheet::handle_number_pad(const InputFrame &input, ui::Feedback &feed
     }
 }
 
-void LibrarySheet::draw_number_pad(ui::Canvas &canvas) const
+void LibrarySheet::draw_number_pad(gfx::DrawList &draw, const ui::Fonts &fonts,
+                                   const Rect &body) const
 {
-    auto &draw = canvas.list;
-    const auto &fonts = canvas.fonts;
-    draw.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::night.with_alpha(0.95f));
-    draw_glass(canvas, shared_.theme, {570, 100, 780, 870}, 28);
-    ui::text(draw, fonts.display, tr("Channel number"), 630, 175, 42, shared_.theme.text);
-    ui::text(draw, fonts.regular, tr("Watch a channel in the current list"), 630, 220, 24,
-             shared_.theme.text_muted);
-    ui::text(draw, fonts.mono, number_.empty() ? "_" : number_, 630, 295, 48, shared_.theme.text);
+    constexpr float kKeyH = 80.0f, kGap = 16.0f;
+    const float kKeyW = std::min(176.0f, (body.w - 2.0f * kGap) / 3.0f);
+    ui::text(draw, fonts.mono, number_.empty() ? "_" : number_, body.x, body.y + 56.0f, 48.0f,
+             tone::cream);
     const char *keys[] = {"1", "2", "3", "4",          "5",         "6",         "7",       "8",
                           "9", ".", "0", tr("Delete"), tr("Clear"), tr("Watch"), tr("Back")};
+    const float left = body.x + (body.w - 3.0f * kKeyW - 2.0f * kGap) * 0.5f;
+    // Drawn mirrored in RTL: the column turned so that 1 still lands on the left.
+    const bool rtl = interface_rtl();
     for (int i = 0; i < 15; ++i)
     {
-        const float x = 630.0f + static_cast<float>(i % 3) * 220.0f;
-        const float y = 330.0f + static_cast<float>(i / 3) * 108.0f;
-        if (i == number_key_ && shared_.sheet_focused)
-            draw_focus(draw, {x, y, 200, 88}, 16, FocusKind::small, shared_.focus_pop.value());
-        draw.rounded_rect({x, y, 200, 88}, 16,
-                          i == number_key_ ? tone::accent : shared_.theme.surface);
-        ui::text(draw, fonts.semibold, keys[i], x + 100, y + 56, 30,
-                 i == number_key_ ? tone::ink : shared_.theme.text, gfx::Align::center);
+        const int column = rtl ? 2 - i % 3 : i % 3;
+        const Rect key{left + static_cast<float>(column) * (kKeyW + kGap),
+                       body.y + 100.0f + static_cast<float>(i / 3) * (kKeyH + kGap), kKeyW, kKeyH};
+        const bool here = i == number_key_;
+        if (here && shared_.sheet_focused)
+            draw_focus(draw, key, metric::radius, FocusKind::small, shared_.focus_pop.value());
+        draw.rounded_rect(key, metric::radius, here ? tone::cream : tone::s1);
+        ui::text(draw, fonts.semibold, fonts.semibold.font->fit(keys[i], 28.0f, kKeyW - 16.0f),
+                 key.cx(), baseline_for(key.cy(), 28.0f), 28.0f, here ? tone::ink : tone::cream,
+                 gfx::Align::center);
     }
 }
 
 void LibrarySheet::update(float dt)
 {
-    if (open_ && (dirty_ || seen_revision_ != shared_.model.revision()))
+    if (sheet_.is_open() && (dirty_ || seen_revision_ != shared_.model.revision()))
         sync();
-    list_.set_active(shared_.sheet_focused);
-    list_.style.highlight.kind = kit_highlight(shared_.sheet_focused);
-    list_.style.reduced_motion = shared_.settings.reduced_motion;
-    list_.update(dt);
+    sheet_.update(dt, shared_.settings.reduced_motion);
 }
 
 void LibrarySheet::draw(ui::Canvas &canvas) const
 {
-    if (!open_)
+    if (!sheet_.visible())
         return;
     if (number_pad_)
     {
-        draw_number_pad(canvas);
+        sheet_.draw(canvas.list, canvas.fonts, shared_.focus_pop.value(), shared_.sheet_focused,
+                    [this, &canvas](gfx::DrawList &list, const Rect &body)
+                    { draw_number_pad(list, canvas.fonts, body); });
         return;
     }
-    auto &draw = canvas.list;
-    const auto &fonts = canvas.fonts;
-    draw.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::night.with_alpha(0.9f));
-    draw_glass(canvas, shared_.theme, {360, 120, 1200, 830}, 28);
-    ui::text(draw, fonts.display,
-             channel_options_ ? (hidden_list_ ? tr("Hidden channels") : tr("Channel options"))
-             : folders_       ? tr("Favorite folders")
-                              : tr("Provider categories"),
-             400, 190, 42, shared_.theme.text);
-    list_.draw(canvas);
-    if (channel_options_)
-    {
-        if (!hidden_list_)
-            if (const auto channel = shared_.model.find(channel_);
-                channel && shared_.model.content_allowed(*channel))
-            {
-                const auto name = shown_name(fonts, *channel);
-                const auto &face = face_for(fonts, fonts.regular, name);
-                ui::text(draw, face, face.font->fit(name, 22, 1080), 400, 225, 22,
-                         shared_.theme.text_muted);
-            }
-        return;
-    }
+    sheet_.draw(canvas.list, canvas.fonts, shared_.focus_pop.value(), shared_.sheet_focused);
 }
 
 void LibrarySheet::hints(widgets::HintBar &bar) const
 {
-    if (!open_)
+    if (!sheet_.is_open())
         return;
     if (number_pad_)
     {
@@ -515,24 +570,31 @@ void LibrarySheet::hints(widgets::HintBar &bar) const
     }
     if (channel_options_)
     {
-        bar.add(ui::Button::cross, hidden_list_ ? tr("Show channel") : tr("Choose"));
+        if (!hidden_list_)
+            bar.add(ui::Button::cross, tr("Choose"));
+        else if (!values_.empty())
+            bar.add(ui::Button::cross, tr("Show channel"));
         bar.add(ui::Button::circle, tr("Back"));
         return;
     }
+    // Only what works on the focused row: "All" can't be deleted, hidden or locked.
+    const int at = sheet_.focus();
+    const bool row = at > 0 || (!folders_ && !category_path_.empty());
     bar.add(ui::Button::cross, tr("Open"));
     if (folders_)
     {
-        bar.add(ui::Button::square, tr("Add or remove channel"));
+        if (row)
+            bar.add(ui::Button::square, tr("Delete folder"));
         bar.add(ui::Button::triangle, tr("New favorite folder"));
-        bar.add(ui::Button::options, tr("Delete"));
+        if (row && !channel_.empty())
+            bar.add(ui::Button::r1, tr("Add or remove channel"));
     }
-    else
+    else if (row)
     {
         bar.add(ui::Button::square, tr("Show or hide"));
         bar.add(ui::Button::triangle, tr("Protection"));
     }
     bar.add(ui::Button::l1, tr("Channel options"));
-    // Six at most, Back always: folders' own three leave no room for the number.
     if (allow_play_ && !folders_)
         bar.add(ui::Button::r1, tr("Channel number"));
     bar.add(ui::Button::circle, tr("Back"));

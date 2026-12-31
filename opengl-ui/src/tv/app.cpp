@@ -155,7 +155,7 @@ const char *source_label(iptv::SourceKind source)
 App::App(Model &model, UiSession &session, const ui::Fonts &fonts, std::uint32_t glass_texture,
          const Settings &settings, std::string version)
     : shared_(model, session, fonts, settings), text_(model), multiview_(shared_), browse_(shared_),
-      sources_(shared_), vod_(shared_), home_(shared_), search_(shared_),
+      sources_(shared_), vod_(shared_), home_(shared_), search_(shared_, keyboard_),
       library_sheet_(shared_, text_), guide_sheet_(shared_), share_sheet_(shared_, text_),
       form_sheet_(shared_), update_(shared_), glass_texture_(glass_texture),
       version_(std::move(version))
@@ -449,8 +449,7 @@ void App::draw_pairing(ui::Canvas &canvas) const
     auto &list = canvas.list;
     const auto &fonts = canvas.fonts;
     const auto &theme = shared_.theme;
-    list.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::night.with_alpha(0.88f));
-    draw_glass(canvas, theme, {300, 170, 1320, 730}, 28);
+    pairing_panel_.begin(canvas, theme, {300, 170, 1320, 730});
     ui::text(list, fonts.display, tr("Pair a phone"), 380, 255, 54, theme.text);
     ui::text(list, fonts.regular, tr("Use the same Wi-Fi as your PS5."), 380, 305, 26,
              theme.text_muted);
@@ -485,6 +484,7 @@ void App::draw_pairing(ui::Canvas &canvas) const
     }
     ui::text(list, fonts.regular, tr("Your browser reconnects automatically on future visits."),
              380, 800, 26, theme.text_muted);
+    widgets::Panel::end(list);
 }
 
 void App::show_tab(int index, bool glide)
@@ -766,6 +766,12 @@ void App::answer_message(const widgets::DialogView &view, widgets::Verb verb,
     case widgets::Verb::unlock:
         model.parental_action(Model::ParentalAction::unlock);
         break;
+    case widgets::Verb::remove:
+        sources_.remove(view.target, feedback);
+        break;
+    case widgets::Verb::remove_folder:
+        library_sheet_.remove_folder(view.folder, feedback);
+        break;
     }
 }
 
@@ -843,6 +849,12 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
         sources_.handle(input, feedback);
         return;
     }
+    // A sheet over the screen: one layer, Back closes it, and Options too.
+    if (tabs_.active() == kVod && vod_.versions_open())
+    {
+        vod_.handle(input, feedback);
+        return;
+    }
     // The letter jump is a layer over its list: it owns the controller until Cross or Circle.
     if (letters_open())
     {
@@ -908,7 +920,10 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
     }
     if (input.is_pressed(Action::menu))
     {
-        refresh(feedback);
+        if (tabs_.active() == kVod && vod_.takes_options())
+            vod_.handle(input, feedback); // a movie's Version menu
+        else
+            refresh(feedback);
         return;
     }
     if (multiview_.choosing())
@@ -1530,7 +1545,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
                             !share_sheet_.is_open() && !storage_busy_ && !pairing_open_;
     shared_.screen_focused = shared_.sheet_focused && !tabs_focused_ && !search_focused_ &&
                              !search_.is_open() && !library_sheet_.is_open() &&
-                             !guide_sheet_.is_open();
+                             !guide_sheet_.is_open() && !vod_.versions_open();
     form_.set_active(shared_.screen_focused);
     form_.style.highlight.kind = kit_highlight(shared_.screen_focused);
     browse_.update(dt);
@@ -1564,7 +1579,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     sources_.update(dt);
     search_.update(dt);
     library_sheet_.update(dt);
-    guide_sheet_.update();
+    guide_sheet_.update(dt);
     form_.update(settle);
     failure_.update(dt);
     storage_dialog_.style.reduced_motion = reduced;
@@ -1572,6 +1587,14 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     message_dialog_.style.reduced_motion = reduced;
     message_dialog_.update(dt);
     update_.update(dt, feedback);
+    share_sheet_.update(dt);
+    // The pairing panel follows pairing_open_, which the console's loop also clears.
+    if (pairing_open_ && !pairing_panel_.is_open())
+        pairing_panel_.open();
+    else if (!pairing_open_)
+        pairing_panel_.dismiss();
+    pairing_panel_.handle(input);
+    pairing_panel_.update(dt, reduced);
 
     if (!shared_.settings.sounds)
         feedback.cues.clear();
@@ -1913,7 +1936,15 @@ void App::draw_tuning(Frame &frame, const std::string &channel_id, float t,
 
 bool App::fill_hints(widgets::HintBar &bar) const
 {
-    // A dialog's buttons say it all; so do the waits and the intro.
+    // A decision says how to answer it; one button says it all, and so do the waits and the
+    // intro.
+    if (message_dialog_.is_open())
+        if (const auto shown = shared_.messages.blocking(); shown && shown->verbs.size() > 1)
+        {
+            bar.add(ui::Button::cross, tr("Choose"));
+            bar.add(ui::Button::circle, tr("Cancel"));
+            return true;
+        }
     if (intro_ >= 0.0f || storage_busy_ || storage_wanted_ != StorageAction::none ||
         message_dialog_.is_open() || failure_.is_open() || storage_dialog_.is_open())
         return true;
@@ -1940,7 +1971,8 @@ bool App::fill_hints(widgets::HintBar &bar) const
     else
     {
         fill_screen_hints(bar);
-        return false;
+        // The Version menu is a layer: its bar goes over its scrim.
+        return tabs_.active() == kVod && vod_.versions_open();
     }
     return true;
 }
@@ -2118,6 +2150,8 @@ void App::draw(Frame &frame, bool themed) const
 
     // What floats: glass over the screens.
     ui::Canvas over{frame.overlay, shared_.fonts, glass_texture_, shared_.clock};
+    if (tabs_.active() == kVod && !multiview_.is_open())
+        vod_.draw_layers(over);
     search_.draw(over);
     library_sheet_.draw(over);
     guide_sheet_.draw(over);

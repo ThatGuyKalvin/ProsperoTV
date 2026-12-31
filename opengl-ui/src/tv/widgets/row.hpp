@@ -34,5 +34,7 @@ void draw_row(gfx::DrawList &list, const ui::Fonts &fonts, const Rect &r, const 
               bool focused, float pop);
 // The chevron alone, centred on (cx, cy): drawn with lines, so a mirrored list mirrors it.
 void draw_chevron(gfx::DrawList &list, float cx, float cy, Chevron chevron, Color color);
+// The check mark, 20 px wide from `left`, in accent; its shape is never mirrored.
+void draw_check(gfx::DrawList &list, float left, float cy);
 
 } // namespace ptv::widgets

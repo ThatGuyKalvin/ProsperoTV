@@ -21,6 +21,8 @@ constexpr float kTimeX = 435, kTimeWidth = 1360, kRowY = 304, kRowHeight = 70;
 void GuideSheet::open(std::string_view channel, ui::Feedback &feedback, std::int64_t time)
 {
     open_ = true;
+    page_.open();
+    menu_.dismiss();
     actions_ = jobs_ = false;
     channel_ = channel;
     row_ = static_cast<unsigned>(std::max(0, shared_.model.position_of(channel)));
@@ -44,8 +46,11 @@ void GuideSheet::keep_in_view()
     if (model.visible_count())
         channel_ = model.channel(model.visible(row_)).id;
 }
-void GuideSheet::update()
+void GuideSheet::update(float dt)
 {
+    const bool reduce = shared_.settings.reduced_motion;
+    page_.update(dt, reduce);
+    menu_.update(dt, reduce);
     if (!open_)
         return;
     if (revision_ != shared_.model.revision())
@@ -54,7 +59,92 @@ void GuideSheet::update()
         revision_ = shared_.model.revision();
     }
     keep_in_view();
+    if (jobs_)
+        sync_menu(false);
 }
+
+void GuideSheet::sync_menu(bool level, int focus)
+{
+    std::vector<widgets::MenuItem> items;
+    std::string seen;
+    if (jobs_)
+    {
+        const char *states[] = {tr("Pending"), tr("Recording"), tr("Done"), tr("Failed"),
+                                tr("Canceled")};
+        std::vector<std::int64_t> ids;
+        for (const auto &job : shared_.model.programme_jobs())
+        {
+            seen += std::to_string(job.id) + ':' + std::to_string(job.state) + ';';
+            widgets::MenuItem item;
+            // The programme first, its state at the end where a long title can't hide it; what
+            // it is and when under them.
+            item.label = locale::isolate(job.title);
+            item.value = states[std::clamp(job.state, 0, 4)];
+            item.detail = std::string(job.recording ? tr("Record") : tr("Remind")) + " · " +
+                          locale::isolate(locale::date_time(job.start));
+            if (const auto result = job_result_text(job.state, job.result); !result.empty())
+                item.detail += " · " + result;
+            provider_text(shared_.fonts, item); // the programme's title
+            item.stay = true; // Cross removes or stops it; the list stays
+            item.id = static_cast<int>(ids.size()); // an index: a job's id is 64 bits
+            ids.push_back(job.id);
+            items.push_back(std::move(item));
+        }
+        if (!level && seen == jobs_seen_)
+            return;
+        jobs_seen_ = seen;
+        job_ids_ = std::move(ids);
+    }
+    else
+    {
+        // The first two say what Cross does to this programme: set it, or take it back.
+        bool recording = false, reminder = false;
+        const auto &model = shared_.model;
+        if (const auto *p = selected())
+        {
+            const std::string channel(model.channel(model.visible(row_)).id);
+            const auto same = [&](const ProgrammeJob &job)
+            {
+                return job.source == model.selected_source_id() && job.channel == channel &&
+                       job.start == p->start;
+            };
+            for (const auto &job : model.programme_jobs())
+                if (same(job) && job.state < 2)
+                    (job.recording ? recording : reminder) = true;
+            for (const auto &job : model.waiting_recordings()) // the drive scan not done yet
+                recording = recording || same(job);
+        }
+        const char *actions[] = {recording ? tr("Cancel recording") : tr("Record to USB"),
+                                 reminder ? tr("Cancel reminder") : tr("Set reminder"),
+                                 tr("Scheduled programs"), tr("Update guide"),
+                                 tr("Match XMLTV channel")};
+        for (int i = 0; i < 5; ++i)
+        {
+            widgets::MenuItem item;
+            item.label = actions[i];
+            item.stay = i == 2; // a level of its own
+            item.more = i == 2;
+            item.disabled = i < 2 && selected() == nullptr;
+            item.id = i;
+            items.push_back(std::move(item));
+        }
+    }
+    if (!level)
+    {
+        menu_.set_items(std::move(items));
+        return;
+    }
+    const auto *p = selected();
+    std::string title = jobs_ ? tr("Scheduled programs") : tr("Program actions");
+    std::string subtitle = jobs_   ? tr("Keep ProsperoTV running for recordings and reminders.")
+                           : p     ? p->title
+                                   : std::string();
+    if (menu_.is_open())
+        menu_.show(std::move(title), std::move(subtitle), std::move(items), focus);
+    else
+        menu_.open(std::move(title), std::move(subtitle), std::move(items), focus);
+}
+
 const Programme *GuideSheet::selected() const
 {
     const auto &model = shared_.model;
@@ -65,65 +155,50 @@ const Programme *GuideSheet::selected() const
 void GuideSheet::handle(const InputFrame &input, ui::Feedback &feedback)
 {
     auto &model = shared_.model;
+    page_.handle(input);
     if (actions_ || jobs_)
     {
-        const auto jobs = model.programme_jobs();
-        const unsigned count = jobs_ ? static_cast<unsigned>(jobs.size()) : 5u;
-        if (input.is_pressed(Action::back) || input.is_pressed(Action::menu))
+        // Back from Scheduled programs is the actions again, on its own row.
+        if (jobs_ && input.is_pressed(Action::back))
         {
-            // Up one level: Scheduled programmes to the actions, on its own row.
-            if (jobs_ && input.is_pressed(Action::back))
-            {
-                jobs_ = false;
-                actions_ = true;
-                action_row_ = 2;
-            }
-            else
-                actions_ = jobs_ = false;
+            jobs_ = false;
+            actions_ = true;
+            sync_menu(true, 2);
             feedback.play(audio::Cue::back);
             return;
         }
-        if (input.nav == Direction::up || input.nav == Direction::down)
+        const auto jobs = model.programme_jobs();
+        const widgets::SheetEvent event = menu_.handle(input, feedback);
+        if (event == widgets::SheetEvent::closed)
         {
-            const bool up = input.nav == Direction::up;
-            if (up ? action_row_ > 0 : action_row_ + 1 < count)
-            {
-                action_row_ = up ? action_row_ - 1 : action_row_ + 1;
-                feedback.play(audio::Cue::focus);
-            }
-            else if (!input.nav_repeat)
-                feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
+            actions_ = jobs_ = false;
+            return;
         }
-        action_row_ = std::min(action_row_, count ? count - 1 : 0);
-        if (input.is_pressed(Action::confirm))
+        if (event != widgets::SheetEvent::chosen)
+            return;
+        const int chosen = menu_.chosen();
+        if (jobs_)
         {
-            if (jobs_)
-            {
-                if (action_row_ < jobs.size())
-                    model.cancel_programme_job(jobs[action_row_].id);
-            }
-            else if (action_row_ == 2)
-            {
-                actions_ = false;
-                jobs_ = true;
-                action_row_ = 0;
-            }
-            else if (action_row_ == 4 && row_ < model.visible_count())
-            {
-                model.edit_guide_mapping(model.visible(row_));
-                actions_ = false;
-            }
-            else if (action_row_ == 3)
-            {
-                model.refresh_guide();
-                actions_ = false;
-            }
-            else if (const auto *p = selected())
-            {
-                model.schedule_programme(model.visible(row_), *p, action_row_ == 0);
-                actions_ = false;
-            }
+            if (const auto *item = menu_.focused();
+                item && item->id >= 0 && static_cast<std::size_t>(item->id) < job_ids_.size())
+                model.cancel_programme_job(job_ids_[static_cast<std::size_t>(item->id)]);
+            sync_menu(false);
+            return;
         }
+        if (chosen == 2)
+        {
+            actions_ = false;
+            jobs_ = true;
+            sync_menu(true, 0);
+            return;
+        }
+        actions_ = false; // the sheet closed itself
+        if (chosen == 4 && row_ < model.visible_count())
+            model.edit_guide_mapping(model.visible(row_));
+        else if (chosen == 3)
+            model.refresh_guide();
+        else if (const auto *p = selected())
+            model.schedule_programme(model.visible(row_), *p, chosen == 0);
         return;
     }
     if (input.is_pressed(Action::back) || input.is_pressed(Action::r3))
@@ -135,7 +210,8 @@ void GuideSheet::handle(const InputFrame &input, ui::Feedback &feedback)
     if (input.is_pressed(Action::menu))
     {
         actions_ = true;
-        action_row_ = 0;
+        sync_menu(true, 0);
+        feedback.play(audio::Cue::open);
         return;
     }
     if (input.is_pressed(Action::north))
@@ -194,7 +270,13 @@ void GuideSheet::draw(ui::Canvas &canvas) const
     auto &list = canvas.list;
     const auto &fonts = canvas.fonts;
     const auto &theme = shared_.theme;
-    list.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::night.with_alpha(0.98f));
+    // A whole page over the screen: the layer frame, flat and edge to edge.
+    widgets::PanelLook look;
+    look.scrim = 0.0f;
+    look.glass = false;
+    look.fill = tone::night.with_alpha(0.98f);
+    look.radius = 0.0f;
+    page_.begin(canvas, theme, {0, 0, kWidth, kHeight}, look);
     ui::text(list, fonts.display, tr("Program guide"), kMargin, 155, 48, theme.text);
     ui::text(list, fonts.semibold, locale::date_time(time_), kWidth - kMargin, 155, 27,
              tone::accent_text, gfx::Align::right);
@@ -290,51 +372,8 @@ void GuideSheet::draw(ui::Canvas &canvas) const
         ui::text(list, fonts.regular,
                  tr("No channels match the current category, folder or search."), kMargin, 400, 26,
                  theme.text_muted);
-    if (actions_ || jobs_)
-    {
-        list.rounded_rect({420, 230, 1140, 650}, 16, tone::night);
-        ui::text(list, fonts.semibold, jobs_ ? tr("Scheduled programs") : tr("Program actions"),
-                 460, 290, 32, theme.text);
-        const auto jobs = model.programme_jobs();
-        const char *actions[] = {tr("Record to USB or cancel recording"),
-                                 tr("Set or cancel reminder"), tr("Scheduled programs"),
-                                 tr("Update guide"), tr("Match XMLTV channel")};
-        const char *states[] = {tr("Pending"), tr("Recording"), tr("Done"), tr("Failed"),
-                                tr("Canceled")};
-        const unsigned count = jobs_ ? static_cast<unsigned>(jobs.size()) : 5;
-        const unsigned top = action_row_ / 6 * 6;
-        for (unsigned i = top; i < count && i < top + 6; ++i)
-        {
-            const float y = 350 + static_cast<float>(i - top) * 68;
-            if (i == action_row_)
-            {
-                if (shared_.sheet_focused)
-                    draw_focus(list, {448, y - 33, 1078, 56}, 8, FocusKind::stacked,
-                               shared_.focus_pop.value());
-                list.rounded_rect({448, y - 33, 1078, 56}, 8, kWhite.with_alpha(0.16f));
-            }
-            std::string label;
-            if (jobs_)
-            {
-                const auto &job = jobs[i];
-                label = std::string(job.recording ? tr("Record") : tr("Remind")) + " · " +
-                        locale::isolate(locale::date_time(job.start)) + " · " +
-                        locale::isolate(job.title) + " · " + states[std::clamp(job.state, 0, 4)];
-            }
-            else
-                label = actions[i];
-            const auto &face = face_for(fonts, fonts.regular, label);
-            ui::text(list, face, face.font->fit(label, 24, 1040), 465, y, 24, theme.text);
-        }
-        if (jobs_ && action_row_ < jobs.size())
-            ui::text(
-                list, fonts.regular,
-                fonts.regular.font->fit(
-                    job_result_text(jobs[action_row_].state, jobs[action_row_].result), 21, 1040),
-                460, 760, 21, theme.text_muted);
-        ui::text(list, fonts.regular, tr("Keep ProsperoTV running for recordings and reminders."),
-                 460, 850, 22, theme.text_muted);
-    }
+    widgets::Panel::end(list);
+    menu_.draw(list, fonts, shared_.focus_pop.value(), shared_.sheet_focused);
 }
 void GuideSheet::hints(widgets::HintBar &bar) const
 {
@@ -342,7 +381,8 @@ void GuideSheet::hints(widgets::HintBar &bar) const
         return;
     if (actions_ || jobs_)
     {
-        bar.add(ui::Button::cross, jobs_ ? tr("Remove or stop selected job") : tr("Select"));
+        if (menu_.focus() >= 0)
+            bar.add(ui::Button::cross, jobs_ ? tr("Remove or stop the selected recording or reminder") : tr("Choose"));
         bar.add(ui::Button::circle, tr("Back"));
         return;
     }

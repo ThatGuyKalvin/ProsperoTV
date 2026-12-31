@@ -6,8 +6,10 @@
 #include "tv/widgets/grid.hpp"
 #include "tv/widgets/letter_jump.hpp"
 #include "tv/widgets/list.hpp"
+#include "tv/widgets/version_menu.hpp"
 #include "ui/glyphs.hpp"
 
+#include <tuple>
 #include <utility>
 namespace ptv
 {
@@ -37,6 +39,25 @@ class VodScreen
     {
         return details_open_;
     }
+    // The Version menu is open: it has the controller, Options and Back included.
+    bool versions_open() const
+    {
+        return versions_.is_open();
+    }
+    // Tests: the Version menu as drawn.
+    const widgets::Sheet &versions() const
+    {
+        return versions_;
+    }
+    // Options on a movie's page with several versions opens the Version menu.
+    bool takes_options() const
+    {
+        return details_open_ && versions_list_.size() > 1;
+    }
+    // The movie the page shows: its own, or the version chosen.
+    std::optional<unsigned> detail_item() const;
+    // The sheet over the screen, with the other layers.
+    void draw_layers(ui::Canvas &canvas) const;
     // Something to focus: the overview with no source has its button, one with none has not;
     // a wait has none until its Cancel (the tab bar holds the focus meanwhile, as in Live TV).
     bool takes_focus() const
@@ -209,5 +230,21 @@ class VodScreen
     int filter_focus_ = 0;
     float detail_scroll_ = 0;
     std::string detail_item_id_;
+    // Versions (3j): the movie's copies under the same title, until 4i groups them by TMDB id.
+    // The page's versions again when the library or the Model changed: the copies of its title
+    // the grid would show. False when the cached list still holds.
+    bool refresh_versions();
+    std::vector<widgets::VersionItem> version_rows() const;
+    std::vector<widgets::MenuItem> version_menu_items() const;
+    void open_versions(ui::Feedback &feedback);
+    std::vector<unsigned> versions_list_; // catalog indexes, in list order
+    std::optional<unsigned> detail_choice_;
+    std::string detail_choice_id_; // the chosen version's id: its index may move
+    // What versions_list_ was found for: the library's and the Model's revisions, the title.
+    std::tuple<unsigned, unsigned, std::string> versions_key_{};
+    std::vector<std::string> versions_ids_; // their catalog ids, the same order
+    std::optional<unsigned> page_item_;     // the page's title, found by detail_item_id_
+    mutable std::string version_source_;    // the source's name the items borrow
+    widgets::Sheet versions_;
 };
 } // namespace ptv

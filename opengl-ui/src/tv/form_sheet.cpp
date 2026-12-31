@@ -7,6 +7,7 @@
 #include "tv/i18n.hpp"
 #include "tv/status_text.hpp"
 #include "tv/stream_sniff.hpp"
+#include "tv/widgets/sheet.hpp"
 
 #include <algorithm>
 
@@ -166,7 +167,6 @@ void FormSheet::draw(ui::Canvas &canvas) const
     const auto &fonts = canvas.fonts;
     const auto &theme = shared_.theme;
     ui::Painter paint(list, fonts, theme, canvas.glass);
-    list.rounded_rect({0, 0, kWidth, kHeight}, 0, Color{0, 0, 0, 0.7f});
     const float left = kPanel.x + kPad, width = kPanel.w - 2 * kPad;
     const float x = left; // a right-to-left language mirrors the whole screen
     // As tall as what it holds, centred.
@@ -175,7 +175,10 @@ void FormSheet::draw(ui::Canvas &canvas) const
     const float height =
         kPad + 56 + field + (rows_.empty() ? 0 : 24 + rows) + 40 + kButtonHeight + kPad;
     const Rect panel{kPanel.x, (kHeight - height) / 2, kPanel.w, height};
-    draw_glass(canvas, theme, panel, 24);
+    widgets::PanelLook frame;
+    frame.scrim = 0.7f;
+    frame.radius = 24.0f;
+    widgets::Panel::begin(canvas, theme, panel, frame, 1.0f); // it follows the Model: no motion
     float y = panel.y + kPad + 30;
     ui::text(list, fonts.semibold, fonts.semibold.font->fit(title_, 34, width), x, y, 34,
              theme.text);
@@ -217,6 +220,7 @@ void FormSheet::draw(ui::Canvas &canvas) const
         paint.button(r, tr(i == 0 ? "Type" : "Cancel"),
                      i == 0 && focused ? ui::ButtonKind::primary : ui::ButtonKind::secondary, look);
     }
+    widgets::Panel::end(list);
 }
 
 void FormSheet::hints(widgets::HintBar &bar) const

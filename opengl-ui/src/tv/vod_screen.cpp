@@ -9,7 +9,9 @@
 #include "tv/persisted_text.hpp"
 #include "tv/title_text.hpp"
 #include "tv/widgets/focus.hpp"
+#include "tv/widgets/tokens.hpp"
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <set>
 #include <cstdlib>
@@ -37,6 +39,7 @@ constexpr int kSortCount = static_cast<int>(std::size(kSorts));
 } // namespace
 VodScreen::VodScreen(Shared &shared) : shared_(shared)
 {
+    versions_.set_fonts(shared.fonts);
     ui::GridStyle &style = grid_.style();
     style.theme = shared.theme;
     style.cell_height = kPosterH + kCaption;
@@ -306,6 +309,7 @@ void VodScreen::jump_to(int letter)
 void VodScreen::enter()
 {
     letters_.close();
+    versions_.dismiss();
     if (letters_sort_ >= 0)
     {
         shared_.model.view.vod_sort = letters_sort_;
@@ -595,6 +599,8 @@ void VodScreen::update(float dt)
         counts_revision_ != shared_.model.search_revision())
         sync();
     const bool reduced = shared_.settings.reduced_motion;
+    versions_.update(dt, reduced);
+    refresh_versions();
     follow_focus(false);
     if (columns() == 1)
         list_.update(dt, reduced, source_);
@@ -829,6 +835,11 @@ void VodScreen::refresh()
 bool VodScreen::back()
 {
     auto &view = shared_.model.view;
+    if (versions_.is_open())
+    {
+        versions_.close(); // the page that opened it keeps the focus
+        return true;
+    }
     if (details_open_)
     {
         details_open_ = false;
@@ -889,8 +900,38 @@ void VodScreen::handle_input(const InputFrame &input, ui::Feedback &feedback)
         handle_filters(input);
         return;
     }
+    // The library may have changed since the last update: no index is read stale.
+    refresh_versions();
+    if (versions_.is_open())
+    {
+        if (versions_.handle(input, feedback) == widgets::SheetEvent::chosen)
+        {
+            const int chosen = versions_.chosen();
+            if (chosen >= 0 && static_cast<std::size_t>(chosen) < versions_list_.size() &&
+                model.vod_allowed(versions_list_[static_cast<std::size_t>(chosen)]))
+            {
+                detail_choice_ = versions_list_[static_cast<std::size_t>(chosen)];
+                detail_choice_id_ = versions_ids_[static_cast<std::size_t>(chosen)];
+                model.vod().request_details(*detail_choice_);
+            }
+        }
+        return;
+    }
     if (details_open_)
     {
+        if (input.is_pressed(Action::menu) && takes_options())
+        {
+            open_versions(feedback);
+            return;
+        }
+        if (input.is_pressed(Action::confirm) && detail_choice_ && focused_plays())
+        {
+            // The chosen version plays; the grid's focus stays on the title.
+            details_open_ = false;
+            if (model.play_vod(*detail_choice_))
+                feedback.play(audio::Cue::select);
+            return;
+        }
         if (input.nav == Direction::down)
             detail_scroll_ = std::min(2400.0f, detail_scroll_ + 80);
         if (input.nav == Direction::up)
@@ -925,6 +966,11 @@ void VodScreen::handle_input(const InputFrame &input, ui::Feedback &feedback)
         details_open_ = true;
         detail_item_id_ = model.vod().catalog()[focused()->item].id;
         detail_scroll_ = 0;
+        detail_choice_.reset();
+        detail_choice_id_.clear();
+        versions_.dismiss();
+        versions_key_ = {};
+        refresh_versions();
         model.vod().request_details(focused()->item);
         return;
     }
@@ -1084,6 +1130,10 @@ std::vector<ArtWant> VodScreen::image_urls() const
                                            [&](const ArtWant &want) { return want.url == image; }))
             urls.emplace_back(std::move(image), ArtRole::poster, priority);
     };
+    // A details page shows the version chosen on it, its poster with it.
+    if (const auto chosen = details_open_ ? detail_choice_ : std::nullopt;
+        chosen && *chosen < shared_.model.vod().catalog().size())
+        add(art_of(Row{Kind::item, {}, {}, *chosen}), ArtPriority::focused);
     if (const auto *row = focused())
         add(art_of(*row), ArtPriority::focused);
     if (columns() > 2)
@@ -1308,6 +1358,13 @@ int VodScreen::hints(ui::Hint *out, int capacity) const
         return only({{ui::Button::dpad, tr("Change")},
                      {ui::Button::square, tr("Reset")},
                      {ui::Button::cross, tr("Close")}});
+    if (versions_.is_open())
+        return only({{ui::Button::cross, tr("Choose")}, {ui::Button::circle, tr("Back")}});
+    if (details_open_ && takes_options())
+        return only({{ui::Button::dpad, tr("Scroll")},
+                     {ui::Button::cross, focused_plays() ? tr("Watch") : tr("Open")},
+                     {ui::Button::options, tr("Version")},
+                     {ui::Button::circle, tr("Back")}});
     if (details_open_)
         return only({{ui::Button::dpad, tr("Scroll")},
                      {ui::Button::cross, focused_plays() ? tr("Watch") : tr("Open")},
@@ -1453,11 +1510,11 @@ void VodScreen::draw_filters(ui::Canvas &canvas) const
 }
 void VodScreen::draw_details(ui::Canvas &canvas) const
 {
-    const auto *row = focused();
-    if (!row || row->kind != Kind::item)
+    const auto shown = detail_item();
+    if (!shown)
         return;
     const auto &model = shared_.model;
-    const auto item = model.vod().catalog()[row->item];
+    const auto item = model.vod().catalog()[*shown];
     const auto &details = model.vod().details(item.id);
     auto &list = canvas.list;
     list.rounded_rect({90, 120, 1740, 815}, 24, tone::vod_panel);
@@ -1472,6 +1529,22 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
     const auto &summary_face = face_for(canvas.fonts, canvas.fonts.regular, summary);
     ui::text(list, summary_face, summary_face.font->fit(readable(summary_face, summary), 24, 1560),
              140, 230, 24, tone::accent_text);
+    if (versions_list_.size() > 1)
+    {
+        // Which version the page is: Options changes it.
+        // Its category and tell too: the name alone is the same on each.
+        std::string tell;
+        for (const auto &version : version_rows())
+            if (version.current)
+                for (const std::string *part : {&version.category, &version.tell})
+                    if (!part->empty())
+                        tell += (tell.empty() ? "" : " · ") + locale::isolate(*part);
+        const std::string label =
+            widgets::version_label(version_source_, item.name, false, tell);
+        const auto &face = face_for(canvas.fonts, canvas.fonts.regular, label);
+        ui::text(list, face, face.font->fit(readable(face, label), 24, 1560), 140, 800, 24,
+                 tone::muted);
+    }
     const auto urls = image_urls();
     const auto image =
         urls.empty() ? ImageTexture{} : shared_.art.find(urls.front().url, ArtRole::poster);
@@ -1505,4 +1578,174 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
     }
     list.pop_clip();
 }
+std::optional<unsigned> VodScreen::detail_item() const
+{
+    const auto size = shared_.model.vod().catalog().size();
+    const auto shown = detail_choice_ ? detail_choice_ : page_item_;
+    return shown && *shown < size ? shown : std::nullopt;
+}
+
+bool VodScreen::refresh_versions()
+{
+    const auto &model = shared_.model;
+    if (!details_open_)
+    {
+        if (versions_list_.empty() && !page_item_)
+            return false;
+        versions_list_.clear();
+        versions_ids_.clear();
+        page_item_.reset();
+        detail_choice_.reset();
+        versions_.dismiss();
+        versions_key_ = {};
+        return true;
+    }
+    auto key = std::tuple{model.vod().revision(), model.revision(), detail_item_id_};
+    if (key == versions_key_)
+        return false;
+    versions_key_ = std::move(key);
+    // The page's title by its id, never the grid's focus: a re-sort moves that.
+    const auto &catalog = model.vod().catalog();
+    const auto before = versions_ids_;
+    versions_list_.clear();
+    versions_ids_.clear();
+    page_item_.reset();
+    for (unsigned i = 0; i < catalog.size() && !page_item_; ++i)
+        if (catalog[i].id == detail_item_id_)
+            page_item_ = i;
+    if (page_item_ && model.view.vod_kind == static_cast<int>(VodKind::movies))
+    {
+        // The same title, byte for byte (the exact rule for titles without an id), and only
+        // where the grid would show it: never a locked title or one in a hidden category.
+        const std::string name(catalog[*page_item_].name);
+        for (unsigned i = 0; i < catalog.size(); ++i)
+            if (catalog[i].name == name && model.vod_allowed(i) &&
+                !model.category_hidden(catalog[i].group_title))
+            {
+                versions_list_.push_back(i);
+                versions_ids_.emplace_back(catalog[i].id);
+            }
+    }
+    detail_choice_.reset();
+    for (std::size_t at = 0; at < versions_ids_.size(); ++at)
+        if (!detail_choice_id_.empty() && versions_ids_[at] == detail_choice_id_)
+            detail_choice_ = versions_list_[at];
+    if (!detail_choice_)
+        detail_choice_id_.clear();
+    if (versions_.is_open())
+    {
+        // The menu again, on the version it was on; gone, or nothing left to choose: closed.
+        const int focus = versions_.focus();
+        const std::string focused_id =
+            focus >= 0 && static_cast<std::size_t>(focus) < before.size() ? before[focus] : "";
+        const auto found = std::find(versions_ids_.begin(), versions_ids_.end(), focused_id);
+        if (versions_list_.size() < 2 || found == versions_ids_.end())
+            versions_.dismiss();
+        else
+        {
+            versions_.set_items(version_menu_items());
+            versions_.set_focus(static_cast<int>(found - versions_ids_.begin()));
+        }
+    }
+    else if (versions_list_.size() < 2)
+        versions_.dismiss();
+    return true;
+}
+
+namespace
+{
+// "MKV" from an address ending in .mkv, before any query; empty when it has no such ending.
+std::string container_of(std::string_view url)
+{
+    url = url.substr(0, url.find_first_of("?#"));
+    const auto slash = url.rfind('/');
+    const auto dot = url.rfind('.');
+    if (dot == std::string_view::npos || (slash != std::string_view::npos && dot < slash))
+        return {};
+    std::string ext(url.substr(dot + 1));
+    if (ext.empty() || ext.size() > 5)
+        return {};
+    for (char &c : ext)
+    {
+        if (!std::isalnum(static_cast<unsigned char>(c)))
+            return {};
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return ext;
+}
+} // namespace
+
+std::vector<widgets::VersionItem> VodScreen::version_rows() const
+{
+    const auto &model = shared_.model;
+    const auto &catalog = model.vod().catalog();
+    const auto *source = model.saved_source(model.selected_source_id());
+    version_source_ = source ? source_display_name(*source) : std::string();
+    const auto shown = detail_item();
+    std::vector<widgets::VersionItem> versions;
+    for (const unsigned i : versions_list_)
+    {
+        if (i >= catalog.size())
+            break;
+        const auto entry = catalog[i];
+        widgets::VersionItem version;
+        version.title = std::string(entry.name);
+        version.source = version_source_;
+        version.category = label_text(category_leaf(entry.group_title));
+        version.dot = tone::source_dot(0);
+        version.current = shown && i == *shown;
+        // What tells the copies apart: the container and the date added, else the place.
+        std::string tell = container_of(entry.url);
+        if (const auto added = model.vod().added(i); added != 0)
+            tell += (tell.empty() ? "" : " · ") +
+                    locale::fill(tr("Added %s"), {locale::day_month(added)});
+        version.tell = std::move(tell);
+        versions.push_back(std::move(version));
+    }
+    // Still alike (no container or date, or the same in the same category): their place.
+    // Which are alike is worked out first, before any tell gains its number.
+    std::vector<bool> alike(versions.size());
+    for (std::size_t a = 0; a < versions.size(); ++a)
+    {
+        alike[a] = versions[a].tell.empty();
+        for (std::size_t b = 0; b < versions.size() && !alike[a]; ++b)
+            alike[a] = b != a && versions[b].category == versions[a].category &&
+                       versions[b].tell == versions[a].tell;
+    }
+    for (std::size_t a = 0; a < versions.size(); ++a)
+    {
+        if (!alike[a])
+            continue;
+        const std::string copy =
+            locale::fill(tr("Copy %s"), {locale::number(static_cast<unsigned>(a + 1))});
+        versions[a].tell = versions[a].tell.empty() ? copy : versions[a].tell + " · " + copy;
+    }
+    return versions;
+}
+
+std::vector<widgets::MenuItem> VodScreen::version_menu_items() const
+{
+    auto items = widgets::version_items(version_rows());
+    for (auto &item : items)
+        provider_text(shared_.fonts, item, true); // the provider's title and category
+    return items;
+}
+
+void VodScreen::open_versions(ui::Feedback &feedback)
+{
+    refresh_versions();
+    const auto shown = detail_item();
+    if (versions_list_.size() < 2 || !shown)
+        return;
+    const std::string title(shared_.model.vod().catalog()[*shown].name);
+    widgets::open_versions(versions_, readable(shared_.fonts.regular, title), version_rows());
+    versions_.set_items(version_menu_items());
+    feedback.play(audio::Cue::open);
+}
+
+void VodScreen::draw_layers(ui::Canvas &canvas) const
+{
+    versions_.draw(canvas.list, canvas.fonts, shared_.focus_pop.value(), shared_.sheet_focused);
+}
+
 } // namespace ptv

@@ -5,6 +5,7 @@
 #include "tv/share_tls.hpp"
 #include "tv/backup.hpp"
 #include "tv/text_input.hpp"
+#include "tv/widgets/sheet.hpp"
 
 namespace ptv
 {
@@ -23,6 +24,7 @@ class ShareSheet
         return open_;
     }
     void handle(const InputFrame &input, ui::Feedback &feedback);
+    void update(float dt);
     void draw(ui::Canvas &canvas) const;
     void hints(widgets::HintBar &bar) const;
     StorageRequest take_request();
@@ -49,6 +51,7 @@ class ShareSheet
     std::string own_address_, address_, message_;
     Page page_ = Page::choose;
     bool open_ = false, receive_ = false;
+    widgets::Panel panel_;
     unsigned choice_ = 0;
 };
 } // namespace ptv

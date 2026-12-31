@@ -25,6 +25,15 @@ void draw_chevron(gfx::DrawList &list, float cx, float cy, Chevron chevron, Colo
     }
 }
 
+void draw_check(gfx::DrawList &list, float left, float cy)
+{
+    // Its shape is not mirrored in RTL (mirrored, it reads as a chevron).
+    const bool flip = list.rtl_width() > 0.0f;
+    const auto at = [&](float dx) { return flip ? left + 20.0f - dx : left + dx; };
+    list.line(at(0.0f), cy + 1.0f, at(6.0f), cy + 7.0f, 3.0f, tone::accent);
+    list.line(at(6.0f), cy + 7.0f, at(20.0f), cy - 7.0f, 3.0f, tone::accent);
+}
+
 void draw_row(gfx::DrawList &list, const ui::Fonts &fonts, const Rect &r, const RowLook &look,
               bool focused, float pop)
 {
@@ -48,12 +57,7 @@ void draw_row(gfx::DrawList &list, const ui::Fonts &fonts, const Rect &r, const 
     }
     if (look.chosen)
     {
-        // Its shape is not mirrored in RTL (mirrored, it reads as a chevron).
-        const float cy = r.cy(), left = end - 20.0f;
-        const bool flip = list.rtl_width() > 0.0f;
-        const auto at = [&](float dx) { return flip ? left + 20.0f - dx : left + dx; };
-        list.line(at(0.0f), cy + 1.0f, at(6.0f), cy + 7.0f, 3.0f, tone::accent);
-        list.line(at(6.0f), cy + 7.0f, at(20.0f), cy - 7.0f, 3.0f, tone::accent);
+        draw_check(list, end - 20.0f, r.cy());
         end -= 20.0f + 14.0f;
     }
     const ui::FontRef &face = look.header ? fonts.semibold : fonts.regular;
