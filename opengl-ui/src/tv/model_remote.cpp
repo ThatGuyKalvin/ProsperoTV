@@ -5,7 +5,6 @@
 #include "tv/model.hpp"
 #include "tv/local_tv.hpp"
 #include "iptv_json.h"
-#include "iptv_ime.h"
 #include <charconv>
 #include <map>
 
@@ -72,7 +71,7 @@ int Model::remote_sources(std::string_view input, std::string &output)
         output += ']';
         return 200;
     }
-    if (refreshing() || account_step_ != AccountStep::none)
+    if (refreshing() || form_.open())
     {
         output = "Wait for the source update or TV source form to finish.";
         return 409;
@@ -82,17 +81,29 @@ int Model::remote_sources(std::string_view input, std::string &output)
         return 400;
     iptv::json::JsonReader json(input);
     std::map<std::string, std::string> fields;
+    struct Wipe // the password and headers among them
+    {
+        std::map<std::string, std::string> &fields;
+        ~Wipe()
+        {
+            for (auto &field : fields)
+                wipe_text(field.second);
+        }
+    } wipe{fields};
     if (!json.Consume('{') || json.Consume('}'))
         return 400;
     do
     {
         std::string key, value;
-        if (!json.String(&key, 32) || !json.Consume(':') ||
-            !(key == "extraHeaders" ? json.String(&value, 4096, true)
-                                    : json.StringOrScalar(&value, 4096)) ||
-            fields.contains(key) || fields.size() >= 13)
+        const bool bad = !json.String(&key, 32) || !json.Consume(':') ||
+                         !(key == "extraHeaders" ? json.String(&value, 4096, true)
+                                                 : json.StringOrScalar(&value, 4096)) ||
+                         fields.contains(key) || fields.size() >= 13;
+        if (!bad)
+            fields.emplace(std::move(key), value);
+        wipe_text(value);
+        if (bad)
             return 400;
-        fields.emplace(std::move(key), std::move(value));
     } while (json.Consume(','));
     if (!json.Consume('}') || !json.Finished())
         return 400;
@@ -112,7 +123,7 @@ int Model::remote_sources(std::string_view input, std::string &output)
     {
         if (!previous || previous->kind == 0 || previous->url.empty())
             return 400;
-        iptv_ime_cancel();
+        give_up_text();
         use_saved_source(id);
         output = selected_source_id_ == id ? "Source selected" : "The source could not be selected";
         return selected_source_id_ == id ? 200 : 500;
@@ -121,7 +132,7 @@ int Model::remote_sources(std::string_view input, std::string &output)
     {
         if (id <= 4)
             return 400;
-        iptv_ime_cancel();
+        give_up_text();
         const bool removed = remove_source(id);
         output = removed ? "Source removed" : "The source could not be removed";
         return removed ? 200 : 500;
@@ -170,8 +181,10 @@ int Model::remote_sources(std::string_view input, std::string &output)
     source.url = std::move(normalized);
     if (!valid_source(source))
         return 400;
-    iptv_ime_cancel();
+    give_up_text();
     const bool saved = commit_source(std::move(source));
+    wipe_text(source.password);
+    wipe_text(source.extra_headers);
     ++revision_;
     output = saved ? "Source saved on the TV" : "The source could not be saved";
     return saved ? 200 : 500;

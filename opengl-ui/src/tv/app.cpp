@@ -170,7 +170,8 @@ App::App(Model &model, UiSession &session, const ui::Fonts &fonts, std::uint32_t
     : shared_(model, session, fonts, settings), text_(model), multiview_(shared_), browse_(shared_),
       sources_(shared_), vod_(shared_), home_(shared_), search_(shared_),
       library_sheet_(shared_, text_), guide_sheet_(shared_), share_sheet_(shared_, text_),
-      update_(shared_), glass_texture_(glass_texture), version_(std::move(version))
+      form_sheet_(shared_), update_(shared_), glass_texture_(glass_texture),
+      version_(std::move(version))
 {
     shared_.session.attach();
     const ui::Theme &theme = shared_.theme;
@@ -1012,9 +1013,15 @@ void App::play_intro()
 
 bool App::accepts_remote_search() const
 {
-    return !shared_.model.pin_prompt() && !storage_busy_ && !storage_open() &&
-           (browsing() || tabs_.active() == kHome) && !update_.is_open() && !failure_.is_open() &&
-           !library_sheet_.is_open() && !guide_sheet_.is_open();
+    const auto &model = shared_.model;
+    if (model.pin_prompt() || storage_busy_ || storage_open() || update_.is_open() ||
+        failure_.is_open())
+        return false;
+    // Typed on the phone, it fills a form's step; never its password.
+    if (model.form().open())
+        return !FormFlow::password(model.form().field());
+    return (browsing() || tabs_.active() == kHome) && !library_sheet_.is_open() &&
+           !guide_sheet_.is_open();
 }
 
 bool App::remote_search(const char *query)
@@ -1023,6 +1030,8 @@ bool App::remote_search(const char *query)
         return false;
     idle_seconds_ = 0;
     sleeping_ = false;
+    if (shared_.model.form().open())
+        return shared_.model.type_form(query);
     // Typed on the phone: it answers the open search, or replaces whatever was asked.
     if (!text_.answer(TextField::channel_search, query))
     {
@@ -1182,7 +1191,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
             storage_found(std::exchange(storage_wanted_, StorageAction::none), feedback);
     }
     // A form the Model opened this frame has this frame's press too.
-    const bool typing = was_typing || text_.text_pending();
+    const bool typing = was_typing || text_.text_pending() || model.text_asked();
     for (const Notice &notice : model.take_notices())
     {
         auto text = notice_text(notice);
@@ -1226,6 +1235,8 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
         open_failure(feedback);
     }
 
+    form_sheet_.sync(typing, feedback);
+
     // ---- input goes to whatever is on top ----
     if (input.pressed != 0 || input.nav != Direction::none)
         model.resume_last(false);
@@ -1233,6 +1244,8 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     {
         // The keyboard owns the input; nothing under it moves.
     }
+    else if (form_sheet_.is_open())
+        form_sheet_.handle(input, feedback); // Back keeps the draft; Cancel throws it away
     else if (share_sheet_.is_open())
     {
         share_sheet_.handle(input, feedback);
@@ -1400,14 +1413,14 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     tabs_.set_focused(tabs_focused_ && !search_focused_ && !search_.is_open() &&
                       !library_sheet_.is_open() && !guide_sheet_.is_open() && !failure_.is_open() &&
                       !update_.is_open() && !storage_dialog_.is_open() && !share_sheet_.is_open() &&
-                      !pairing_open_);
+                      !form_sheet_.is_open() && !pairing_open_);
     tabs_.update(settle);
     search_focus_.target = search_focused_ ? 1.0f : 0.0f;
     search_focus_.update(dt, 18.0f);
     // One ring: the screen's only while nothing above it has the focus.
     shared_.sheet_focused = !failure_.is_open() && !update_.is_open() &&
-                            !storage_dialog_.is_open() && !share_sheet_.is_open() &&
-                            !storage_busy_ && !pairing_open_;
+                            !storage_dialog_.is_open() && !form_sheet_.is_open() &&
+                            !share_sheet_.is_open() && !storage_busy_ && !pairing_open_;
     shared_.screen_focused = shared_.sheet_focused && !tabs_focused_ && !search_focused_ &&
                              !search_.is_open() && !library_sheet_.is_open() &&
                              !guide_sheet_.is_open();
@@ -1799,6 +1812,8 @@ void App::draw_tuning(Frame &frame, const std::string &channel_id, float t,
 
 void App::draw_hints(ui::Canvas &canvas) const
 {
+    if (form_sheet_.is_open())
+        return; // the sheet has its own
     ui::Hint hints[9];
     int count = 0;
     if (search_focused_)
@@ -1943,6 +1958,7 @@ void App::draw(Frame &frame, bool themed) const
     failure_.draw(over);
     update_.draw(over);
     storage_dialog_.draw(over);
+    form_sheet_.draw(over);
     share_sheet_.draw(over);
     if (storage_wanted_ != StorageAction::none)
     {

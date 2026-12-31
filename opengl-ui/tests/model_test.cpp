@@ -451,18 +451,23 @@ TEST_F(ModelTest, APlaylistAddressIsTypedSavedAndUsed)
 
     // Choosing a source that is not set up opens its form.
     model.use_source(iptv::SourceKind::Custom);
+    test::typing_frame(keys, model);
     EXPECT_EQ(host::keyboard_requests(), 1);
     EXPECT_EQ(host::keyboard_title(), "Playlist address");
     host::set_keyboard_text("not an address");
     test::typing_frame(keys, model);
     EXPECT_FALSE(model.is_set_up(iptv::SourceKind::Custom));
-    std::vector<ptv::Notice> notices = model.take_notices();
-    ASSERT_EQ(notices.size(), 1u);
-    EXPECT_EQ(notices[0].level, ptv::Level::error);
+    // Said on the step, which is asked again with what was typed; no notice.
+    EXPECT_TRUE(model.take_notices().empty());
+    EXPECT_EQ(model.form().error(), ptv::NoticeCode::field_needs_scheme);
+    host::KeyboardPrompt asked{};
+    ASSERT_TRUE(host::keyboard_prompt(&asked));
+    EXPECT_EQ(asked.title, "Playlist: Start with http:// or https://");
+    EXPECT_EQ(asked.initial, "not an address");
 
-    model.edit_source(iptv::SourceKind::Custom);
     host::set_keyboard_text("https://lists.example.invalid/mine.m3u");
     test::typing_frame(keys, model);
+    EXPECT_FALSE(model.form().open());
     EXPECT_EQ(model.custom_url(), "https://lists.example.invalid/mine.m3u");
     EXPECT_EQ(model.active_source(), iptv::SourceKind::Custom);
     EXPECT_TRUE(model.refreshing());

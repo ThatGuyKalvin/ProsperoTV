@@ -16,6 +16,7 @@
 #include "tv/backup.hpp"
 #include "tv/multiview.hpp"
 #include "tv/share_sheet.hpp"
+#include "tv/form_sheet.hpp"
 #include "tv/text_input.hpp"
 #include "ui/components/dialog.hpp"
 #include "ui/components/form.hpp"
@@ -189,6 +190,10 @@ class App
     {
         return failure_.is_open();
     }
+    const FormSheet &form_sheet() const
+    {
+        return form_sheet_;
+    }
     bool guide_open() const
     {
         return guide_sheet_.is_open();
@@ -307,6 +312,8 @@ class App
     ui::Form form_;
     ui::Dialog failure_;
     ui::Dialog storage_dialog_;
+    // A source form resumed from its draft.
+    FormSheet form_sheet_;
     std::string usb_root_ = "/mnt";
     std::vector<std::string> usb_drives_;
     StorageAction storage_wanted_ = StorageAction::none;  // asked for; its scan runs

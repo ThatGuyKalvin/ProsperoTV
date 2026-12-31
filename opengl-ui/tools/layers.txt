@@ -48,6 +48,7 @@ theme               ui
 shared              ui      # the screens' hub header: UiContext plus Model, UiSession, the preview
 ui_session          ui      # the interface state that outlives each App
 text_input          ui      # the one keyboard owner, per App
+form_sheet          ui      # a source form resumed from its draft
 soft_raster         ui
 font_shape          ui
 qr                  ui      # the pairing panel's QR code
@@ -78,6 +79,7 @@ translations_plural i18n
 locale_format       i18n    # numbers, counts and dates in the interface's language
 
 model*              model   # model.hpp and every model_*.cpp
+form_flow           model   # a source's form and its drafts
 play_request        model   # PlayRequest carries PortalCredentials (net), so not domain
 vod                 model   # whole file: VodLibrary state with its fetch and save
 source_check        model   # whole file: SourceCheck job with its CheckStore
@@ -161,9 +163,7 @@ allow app.hpp -> backup.hpp x1  # USB backup dialog reads usb_drives() (audit 1.
 allow share_sheet.hpp -> backup.hpp x1  # share sheet builds the bundle itself (audit 1.4)
 allow share_sheet.hpp -> share_tls.hpp x1  # share sheet owns the TLS server thread (audit 1.4)
 
-allow model.cpp -> i18n.hpp x1  # keyboard prompts; the IME leaves Model in L3/L5
 allow model_home.cpp -> i18n.hpp x1  # a Home row's "No programme information"
-allow model_library.cpp -> i18n.hpp x1  # keyboard prompts; the IME leaves Model in L3/L5
 allow model_library.cpp -> settings.hpp x1  # interface settings in Model (audit 1.4)
 
 allow model.cpp -> iptv_origin.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
@@ -199,10 +199,8 @@ cycle-allowed ps5/elevation/elevation ps5/elevation/protocol  # the storage help
 # --- Forbidden symbols -----------------------------------------------------
 
 forbid tr( model store net domain  # text is a presenter's job; model says codes (2d)
-allow model.cpp -> tr( x19  # keyboard prompts; the IME leaves Model in L3/L5
 allow model_home.cpp -> tr( x1  # a Home row's "No program information"
-allow model_library.cpp -> tr( x3  # keyboard prompts; the IME leaves Model in L3/L5
-forbid iptv_ime_ store net domain  # the keyboard belongs to the interface
+forbid iptv_ime_ model presenter widgets store net domain  # the keyboard belongs to the interface
 forbid Color::rgb( ui widgets presenter  # colours are tokens (3e)
 allow widgets/tokens.cpp -> Color::rgb( x1  # the one place a colour is made
 forbid locale:: model store net domain  # formatting is the interface's job (3a)

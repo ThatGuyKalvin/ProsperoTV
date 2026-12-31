@@ -254,13 +254,29 @@ model -> store
         self.assertIn("text_request.hpp -> model.hpp not allowed: text_request.hpp:1 (domain -> model)", result.stderr)
         self.assertNotIn("text_input.hpp -> model.hpp", result.stderr)
 
-    # 3g1 moved the simple prompts to TextInput (ui); what is left is the forms (3g2). Only shrinks.
-    IME_IN_MODEL = {"model.cpp": 16, "model_library.cpp": 7, "model_remote.cpp": 3}
+    # 3g1 moved the simple prompts to TextInput (ui), 3g2 the forms: none is left.
+    IME_IN_MODEL = {}
 
     def test_no_ime_calls_in_model_after_part1(self):
         for path in sorted((ROOT / "opengl-ui/src/tv").glob("model*.[ch]pp")):
             count = path.read_text(encoding="utf-8").count("iptv_ime_")
             self.assertLessEqual(count, self.IME_IN_MODEL.get(path.name, 0), path.name)
+
+    # The project's own rule: the keyboard is the interface's, never Model's.
+    def test_ime_in_model_fails(self):
+        config = (ROOT / "opengl-ui/tools/layers.txt").read_text(encoding="utf-8")
+        files = {"opengl-ui/src/tv/model_remote.cpp": "void f() { iptv_ime_cancel(); }\n",
+                 "opengl-ui/src/tv/form_flow.cpp": "bool b = iptv_ime_busy();\n",
+                 "opengl-ui/src/tv/status_text.cpp": "// iptv_ime_poll() in a comment\nvoid g() { iptv_ime_poll(); }\n",
+                 "opengl-ui/src/tv/text_input.cpp": "void h() { iptv_ime_init(); }\n"}
+        result = self.run_layers(files, config)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("model_remote.cpp -> iptv_ime_ not allowed: model_remote.cpp:1 ('iptv_ime_' in model)",
+                      result.stderr)
+        self.assertIn("form_flow.cpp -> iptv_ime_ not allowed: form_flow.cpp:1 ('iptv_ime_' in model)", result.stderr)
+        self.assertIn("status_text.cpp -> iptv_ime_ not allowed: status_text.cpp:2 ('iptv_ime_' in presenter)",
+                      result.stderr)
+        self.assertNotIn("text_input.cpp", result.stderr)
 
     def test_repository_layers_pass(self):
         result = subprocess.run([sys.executable, str(ROOT / "opengl-ui/tools/check-layers.py")],
