@@ -263,14 +263,12 @@ void ShareSheet::draw(ui::Canvas &canvas) const
     }
     else if (page_ == Page::result)
         line(message_, 22);
-    const ui::Hint hints[] = {{ui::Button::cross, tr("Continue")},
-                              {ui::Button::circle, tr("Cancel")}};
-    ui::HintLayout layout;
-    layout.size = 32.0f;
-    layout.text_size = 22.0f;
-    layout.item_gap = 34.0f;
-    layout.cy = 912.0f;
-    draw_hint_row(list, fonts, hints, 2, 280, 1360, layout);
     list.pop_clip();
+}
+
+void ShareSheet::hints(widgets::HintBar &bar) const
+{
+    bar.add(ui::Button::cross, tr("Continue"));
+    bar.add(ui::Button::circle, tr("Cancel"));
 }
 } // namespace ptv

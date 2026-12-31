@@ -15,6 +15,7 @@
 #   --no-video-preview    no moving test picture where a channel's live preview plays
 #   --intro               play the opening when the first page connects
 #   --large               55,000 more channels and 55,000 more movies in the demo playlist
+#   --slow-sources        two more saved playlists; a search reaches the other sources 2 s apart
 #
 # HOST_SANITIZE=1 runs it under AddressSanitizer and UBSan.
 # KIT, TV, HOST_CXX, BUILD_JOBS as for tools/host-snapshots.sh.

@@ -8,6 +8,7 @@
 #include "tv/platform.hpp"
 #include "iptv_store.h"
 #include <algorithm>
+#include <iterator>
 
 namespace ptv
 {
@@ -22,6 +23,8 @@ void Model::begin_search()
     search_shows_.configure_like(vod_);
     search_movies_.select(VodKind::movies);
     search_shows_.select(VodKind::series);
+    if (!provider_category_.empty() && group_ != Group::favorites)
+        rebuild_visible(); // without Live TV's category chip while Search is open
 }
 void Model::end_search()
 {
@@ -29,6 +32,13 @@ void Model::end_search()
     searching_ = false;
     stop_discovery();
     leave_search_lists();
+    // A search left on replaces Live TV's category chip; with nothing searched it comes back.
+    if (!provider_category_.empty() && group_ != Group::favorites)
+    {
+        if (narrowed())
+            provider_category_.clear();
+        rebuild_visible();
+    }
 }
 // Nobody looks at the two lists now: the counts are enough, or nothing at all. A download on
 // its way goes on for its counts and the cache, as a refetch that anything asked for stops.
@@ -288,6 +298,8 @@ void Model::stop_discovery()
     if (discovery_job_)
         jobs_.cancel(std::exchange(discovery_job_, {}));
     discovery_matches_.clear();
+    ++discovery_generation_;
+    discovery_rest_.clear();
     discovery_query_.clear();
     discovery_requested_.clear();
     discovery_missing_ = 0;
@@ -305,11 +317,22 @@ bool Model::reap_discovery()
         job->missing = static_cast<unsigned>(job->sources.size()); // no thread to be had
     if (!job->let_go() && job->query == query_)
     {
-        discovery_matches_ = std::move(job->matches);
+        if (discovery_query_ != job->query)
+        {
+            discovery_matches_.clear();
+            ++discovery_generation_;
+            discovery_missing_ = 0;
+            discovery_truncated_ = false;
+        }
+        std::move(job->matches.begin(), job->matches.end(),
+                  std::back_inserter(discovery_matches_));
+        std::copy(std::begin(job->counts), std::end(job->counts), std::begin(discovery_counts_));
         discovery_query_ = job->query;
-        discovery_missing_ = job->missing;
-        discovery_truncated_ = job->truncated;
+        discovery_missing_ += job->missing;
+        discovery_truncated_ = discovery_truncated_ || job->truncated;
         ++discovery_revision_;
+        if (!discovery_rest_.empty())
+            discovery_due_ = platform::monotonic_us() + discovery_pace_us_;
     }
     return true;
 }
@@ -327,15 +350,44 @@ void Model::poll_discovery()
         if (discovery_job_)
             jobs_.cancel(std::exchange(discovery_job_, {}));
         discovery_matches_.clear();
+        ++discovery_generation_;
+        discovery_rest_.clear();
         discovery_missing_ = 0;
         discovery_truncated_ = false;
-        discovery_due_ = platform::monotonic_us() + 150000;
+        discovery_due_ = platform::monotonic_us() + 150000 + discovery_pace_us_;
         ++discovery_revision_;
     }
-    if (!reap_discovery() || query_.empty() || discovery_query_ == query_ ||
-        platform::monotonic_us() < discovery_due_)
+    if (!reap_discovery() || query_.empty() || platform::monotonic_us() < discovery_due_)
         return;
+    if (discovery_query_ == query_ && discovery_rest_.empty())
+        return; // every source is in
     auto job = std::make_shared<DiscoveryJob>();
+    if (discovery_query_ != query_ && discovery_rest_.empty())
+    {
+        collect_discovery_sources();
+        std::fill(std::begin(discovery_counts_), std::end(discovery_counts_), 0u);
+        if (discovery_rest_.empty())
+        {
+            discovery_query_ = query_; // no other source to search
+            ++discovery_revision_;
+            return;
+        }
+    }
+    job->sources.push_back(std::move(discovery_rest_.front()));
+    discovery_rest_.erase(discovery_rest_.begin());
+    std::copy(std::begin(discovery_counts_), std::end(discovery_counts_), std::begin(job->counts));
+    job->query = query_;
+    job->country = country_;
+    job->category = category_;
+    job->language = language_;
+    job->quality = quality_;
+    job->gate = &cache_gate_;
+    discovery_job_ = job;
+    jobs_.submit(std::move(job));
+}
+
+void Model::collect_discovery_sources()
+{
     for (const auto &source : sources_)
     {
         if (source.id == selected_source_id_ || source.url.empty() || source.kind < 1 ||
@@ -365,21 +417,12 @@ void Model::poll_discovery()
             config.empty()
                 ? saved.fingerprint
                 : iptv::CustomSourceId(std::to_string(saved.fingerprint) + "\n" + config);
-        job->sources.push_back(std::move(saved));
+        discovery_rest_.push_back(std::move(saved));
     }
-    job->query = query_;
-    job->country = country_;
-    job->category = category_;
-    job->language = language_;
-    job->quality = quality_;
-    job->gate = &cache_gate_;
-    discovery_job_ = job;
-    jobs_.submit(std::move(job));
 }
 
 void Model::DiscoveryJob::run()
 {
-    unsigned counts[4]{};
     const auto allowed = [](const DiscoverySource &source, const iptv::ChannelView &item)
     {
         bool visible = source.valid && !source.hidden_channels.contains(std::string(item.id));
@@ -432,6 +475,7 @@ void Model::DiscoveryJob::run()
     {
         if (cancelled())
             break;
+        bool lacking = false; // a list of it not saved: counted once for the source
         iptv::Catalog catalog;
         iptv::StoreLimits limits;
         limits.allow_empty = true;
@@ -452,7 +496,7 @@ void Model::DiscoveryJob::run()
         const bool live_saved = read(source.paths.catalog);
         if (!live_saved)
         {
-            ++missing;
+            lacking = true;
             catalog.Clear();
         }
         Guide guide;
@@ -507,7 +551,7 @@ void Model::DiscoveryJob::run()
                 const auto file = source.paths.vod(static_cast<VodKind>(kind), {});
                 if (!read(file))
                 {
-                    ++missing;
+                    lacking = true;
                     continue;
                 }
                 for (const auto item : catalog)
@@ -519,6 +563,7 @@ void Model::DiscoveryJob::run()
                 }
             }
         }
+        missing += lacking ? 1u : 0u;
     }
 }
 

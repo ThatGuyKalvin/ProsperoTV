@@ -290,23 +290,6 @@ void GuideSheet::draw(ui::Canvas &canvas) const
         ui::text(list, fonts.regular,
                  tr("No channels match the current category, folder or search."), kMargin, 400, 26,
                  theme.text_muted);
-    // What the buttons do, in two rows along the bottom.
-    const ui::Hint keys[] = {{ui::Button::cross, tr("Watch")},
-                             {ui::Button::dpad, tr("Channel or program")},
-                             {ui::Button::l1, tr("Day"), ui::Button::r1},
-                             {ui::Button::l2, tr("Page"), ui::Button::r2},
-                             {ui::Button::square, tr("Now")},
-                             {ui::Button::triangle, tr("Search")},
-                             {ui::Button::circle, tr("Back")}};
-    const ui::Hint options[] = {{ui::Button::options, tr("Options")}};
-    ui::HintLayout layout;
-    layout.size = 30.0f;
-    layout.text_size = 21.0f;
-    layout.item_gap = 30.0f;
-    layout.cy = 983.0f;
-    draw_hint_row(list, fonts, keys, 7, kMargin, kWidth - 2 * kMargin, layout);
-    layout.cy = 1023.0f;
-    draw_hint_row(list, fonts, options, 1, kMargin, kWidth - 2 * kMargin, layout);
     if (actions_ || jobs_)
     {
         list.rounded_rect({420, 230, 1140, 650}, 16, tone::night);
@@ -349,17 +332,25 @@ void GuideSheet::draw(ui::Canvas &canvas) const
                 fonts.regular.font->fit(
                     job_result_text(jobs[action_row_].state, jobs[action_row_].result), 21, 1040),
                 460, 760, 21, theme.text_muted);
-        const ui::Hint hints[] = {
-            {ui::Button::cross, jobs_ ? tr("Remove or stop selected job") : tr("Select")},
-            {ui::Button::circle, tr("Back")}};
-        ui::HintLayout row;
-        row.size = 30.0f;
-        row.text_size = 22.0f;
-        row.item_gap = 30.0f;
-        row.cy = 798.0f;
-        draw_hint_row(list, fonts, hints, 2, 460, 1060, row);
         ui::text(list, fonts.regular, tr("Keep ProsperoTV running for recordings and reminders."),
                  460, 850, 22, theme.text_muted);
     }
+}
+void GuideSheet::hints(widgets::HintBar &bar) const
+{
+    if (!is_open())
+        return;
+    if (actions_ || jobs_)
+    {
+        bar.add(ui::Button::cross, jobs_ ? tr("Remove or stop selected job") : tr("Select"));
+        bar.add(ui::Button::circle, tr("Back"));
+        return;
+    }
+    bar.add(ui::Button::cross, tr("Watch"));
+    bar.add(ui::Button::l1, tr("Day"), ui::Button::r1);
+    bar.add(ui::Button::l2, tr("Page"), ui::Button::r2);
+    bar.add(ui::Button::triangle, tr("Search"));
+    bar.add(ui::Button::options, tr("Options"));
+    bar.add(ui::Button::circle, tr("Back")); // six at most: Now (Square) gives way
 }
 } // namespace ptv

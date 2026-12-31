@@ -198,6 +198,12 @@ class App
     {
         return search_.is_open();
     }
+    const SearchSheet &search_sheet() const
+    {
+        return search_;
+    }
+    // The one hint bar's hints: the top layer's (true), else the screen's.
+    bool fill_hints(widgets::HintBar &bar) const;
     bool asking() const
     {
         return failure_.is_open();
@@ -315,6 +321,7 @@ class App
     void focus_tabs(bool focused, ui::Feedback &feedback);
     void handle_tabs(const InputFrame &input, ui::Feedback &feedback);
     void open_search(ui::Feedback &feedback);
+    void start_search(ui::Feedback &feedback); // on the type of the screen
     void apply_settings();
     void follow_channel(float dt);
 
@@ -323,7 +330,11 @@ class App
     void draw_settings(ui::Canvas &canvas) const;
     void draw_pairing(ui::Canvas &canvas) const;
     void draw_about(ui::Canvas &canvas) const;
-    float draw_hints(ui::Canvas &canvas) const; // the hints' width
+    void fill_screen_hints(widgets::HintBar &bar) const;
+    // The remote's hint and the diagnostic sign along the bottom.
+    void draw_status_line(ui::Canvas &canvas) const;
+    float draw_hints(ui::Canvas &canvas, const widgets::HintBar &bar) const; // the hints' width
+    SearchType search_type() const;
     void draw_intro(ui::Canvas &canvas) const;
     void step(const InputFrame &input, float dt, ui::Feedback &feedback);
     void open_storage(StorageAction action);

@@ -24,6 +24,7 @@ class ShareSheet
     }
     void handle(const InputFrame &input, ui::Feedback &feedback);
     void draw(ui::Canvas &canvas) const;
+    void hints(widgets::HintBar &bar) const;
     StorageRequest take_request();
 
   private:

@@ -513,7 +513,7 @@ TEST(Status, ModelCountsAreFormattedByThePresenter)
               "The server took too long to answer. Showing the 12,886 channels saved on this "
               "console.");
     EXPECT_EQ(ptv::status_text(VodStatus::saving_films, {"203000"}), "Saving 203,000 films…");
-    EXPECT_EQ(ptv::status_text(VodStatus::saving_shows, {"1"}), "Saving 1 TV show…");
+    EXPECT_EQ(ptv::status_text(VodStatus::saving_shows, {"1"}), "Saving 1 series…");
     EXPECT_EQ(ptv::status_text(VodStatus::downloading_films_count, {"12000"}),
               "Downloading films: 12,000 so far");
     EXPECT_EQ(ptv::status_text(VodStatus::first_titles, {"50000"}),

@@ -218,7 +218,7 @@ App::App(Model &model, UiSession &session, const ui::Fonts &fonts, std::uint32_t
     form_.add_header(tr("CHANNEL LIST"));
     form_.add_value(kRowChannels, tr("Channels"), "");
     form_.add_value(kRowMovies, tr("Movies"), "");
-    form_.add_value(kRowShows, tr("TV shows"), "");
+    form_.add_value(kRowShows, tr("Series"), "");
     form_.add_action(kRowUpdate, tr("Download it again now"));
     form_.add_toggle(kRowHideFailed, tr("Hide channels that failed"), settings.hide_failed);
     form_.add_toggle(kRowResume, tr("Start on the last channel"), settings.resume_last);
@@ -482,22 +482,9 @@ void App::draw_pairing(ui::Canvas &canvas) const
     {
         ui::text(list, fonts.semibold, tr("Code expired or unavailable"), 825, 602, 28,
                  tone::accent);
-        const ui::Hint renew[] = {{ui::Button::cross, tr("New code")}};
-        ui::HintLayout layout;
-        layout.size = 36.0f;
-        layout.text_size = 26.0f;
-        layout.cy = 643.0f;
-        draw_hint_row(list, fonts, renew, 1, 825, 755, layout);
     }
     ui::text(list, fonts.regular, tr("Your browser reconnects automatically on future visits."),
              380, 800, 26, theme.text_muted);
-    const ui::Hint close[] = {{ui::Button::circle, tr("Close")}};
-    ui::HintLayout layout;
-    layout.size = 34.0f;
-    layout.text_size = 24.0f;
-    layout.font = &fonts.semibold;
-    layout.cy = 842.0f;
-    draw_hint_row(list, fonts, close, 1, 1580, 1200, layout, true);
 }
 
 void App::show_tab(int index, bool glide)
@@ -574,7 +561,30 @@ void App::focus_tabs(bool focused, ui::Feedback &feedback)
 void App::open_search(ui::Feedback &feedback)
 {
     focus_tabs(false, feedback);
-    search_.open(feedback);
+    start_search(feedback);
+}
+
+void App::start_search(ui::Feedback &feedback)
+{
+    search_.open(feedback, search_type());
+}
+
+// Search starts on the type of the screen it was opened from; On demand uses it too (Triangle
+// is Search on every screen), on Movies or Series.
+SearchType App::search_type() const
+{
+    switch (tabs_.active())
+    {
+    case kLive:
+    case kFavorites:
+        return SearchType::live;
+    case kVod:
+        return shared_.model.view.vod_kind == static_cast<int>(VodKind::movies) ? SearchType::movies
+               : shared_.model.view.vod_kind >= 0                               ? SearchType::series
+                                                                                : SearchType::all;
+    default:
+        return SearchType::all;
+    }
 }
 
 // The TV remote has no L1, R1 or Triangle: arrows reach the tabs and search.
@@ -582,7 +592,9 @@ void App::handle_tabs(const InputFrame &input, ui::Feedback &feedback)
 {
     // Over a Favorites list with nothing in it, however the tab bar was reached, Triangle
     // still opens the search, as the screen's own Triangle would.
-    if (searchable_from_tabs() && input.is_pressed(Action::north))
+    // Triangle is Search on the tab bar too, on the tab's type as the Search button opens it
+    // (Home: All).
+    if (input.is_pressed(Action::north))
     {
         open_search(feedback);
         return;
@@ -948,7 +960,7 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
             break;
         }
         case BrowseScreen::Result::search:
-            search_.open(feedback);
+            start_search(feedback);
             break;
         case BrowseScreen::Result::sources:
             show_tab(kSources, true);
@@ -959,7 +971,7 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
         break;
     case kHome:
         if (input.is_pressed(Action::north))
-            search_.open(feedback);
+            start_search(feedback);
         else
             home_.handle(input, feedback);
         break;
@@ -968,7 +980,7 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
         break;
     case kVod:
         if (input.is_pressed(Action::north))
-            search_.open(feedback);
+            start_search(feedback);
         else
             vod_.handle(input, feedback);
         break;
@@ -1652,7 +1664,7 @@ void App::draw_settings(ui::Canvas &canvas) const
     fact(tr("Channels"),
          model.has_catalog() ? locale::number(model.counts().channels) : tr("None yet"));
     fact(tr("Movies"), title_count(model.counts().movies));
-    fact(tr("TV shows"), title_count(model.counts().shows));
+    fact(tr("Series"), title_count(model.counts().shows));
     fact(tr("Favorites"), locale::number(model.group_size(Group::favorites)));
     fact(tr("Recent channels"), locale::number(model.group_size(Group::recent)));
     ui::paragraph(list, fonts.regular,
@@ -1876,11 +1888,43 @@ void App::draw_tuning(Frame &frame, const std::string &channel_id, float t,
     apply_appearance(frame, shared_.settings);
 }
 
-float App::draw_hints(ui::Canvas &canvas) const
+bool App::fill_hints(widgets::HintBar &bar) const
 {
-    if (form_sheet_.is_open())
-        return 0.0f; // the sheet has its own
-    ui::Hint hints[9];
+    // A dialog's buttons say it all; so do the waits and the intro.
+    if (intro_ >= 0.0f || storage_busy_ || storage_wanted_ != StorageAction::none ||
+        message_dialog_.is_open() || failure_.is_open() || storage_dialog_.is_open())
+        return true;
+    if (pairing_open_)
+    {
+        if (pair_code_.empty())
+            bar.add(ui::Button::cross, tr("New code"));
+        bar.add(ui::Button::circle, tr("Close"));
+        return true;
+    }
+    // The top layer's, never the screen's under it.
+    if (share_sheet_.is_open())
+        share_sheet_.hints(bar);
+    else if (form_sheet_.is_open())
+        form_sheet_.hints(bar);
+    else if (update_.is_open())
+        update_.hints(bar);
+    else if (guide_sheet_.is_open())
+        guide_sheet_.hints(bar);
+    else if (library_sheet_.is_open())
+        library_sheet_.hints(bar);
+    else if (search_.is_open())
+        search_.hints(bar);
+    else
+    {
+        fill_screen_hints(bar);
+        return false;
+    }
+    return true;
+}
+
+void App::fill_screen_hints(widgets::HintBar &bar) const
+{
+    ui::Hint hints[8];
     int count = 0;
     if (search_focused_)
         hints[count++] = {ui::Button::cross, tr("Search")};
@@ -1889,8 +1933,7 @@ float App::draw_hints(ui::Canvas &canvas) const
         hints[count++] = {ui::Button::dpad, tr("Switch tab")};
         if (screen_takes_focus())
             hints[count++] = {ui::Button::cross, tr("Open")};
-        if (searchable_from_tabs())
-            hints[count++] = {ui::Button::triangle, tr("Search")};
+        hints[count++] = {ui::Button::triangle, tr("Search")};
     }
     else
     {
@@ -1914,10 +1957,10 @@ float App::draw_hints(ui::Canvas &canvas) const
                                                       : tr("Multiview")};
             break;
         case kSources:
-            count = sources_.hints(hints, 7);
+            count = sources_.hints(hints, 6);
             break;
         case kVod:
-            count = vod_.hints(hints, 7);
+            count = vod_.hints(hints, 6);
             break;
         case kSettings:
             if (form_.uses_horizontal())
@@ -1933,27 +1976,28 @@ float App::draw_hints(ui::Canvas &canvas) const
         tabs_focused_ || letters_open() || (tabs_.active() == kSources && sources_.owns_input());
     if (!own_hints && tabs_.active() < kSettings && tabs_.active() != kVod)
         hints[count++] = {ui::Button::options, tr("Update")};
-    ui::HintLayout layout;
-    layout.size = 36.0f;
-    layout.text_size = 23.0f;
-    layout.cy = kHintsY;
-    layout.item_gap = 34.0f;
-    float width = 0.0f;
-    if (shared_.settings.larger_text && count > 4)
-    {
-        canvas.list.rounded_rect({0, 962, kWidth, 118}, 0, tone::night);
-        const int first_row = (count + 1) / 2;
-        layout.cy = 982;
-        width = ui::draw_hints(canvas.list, canvas.fonts, ui::GlyphStyle::dark(), hints,
-                               first_row, kWidth - kMargin, true, layout);
-        layout.cy = kHintsY;
-        width = std::max(width, ui::draw_hints(canvas.list, canvas.fonts,
-                                               ui::GlyphStyle::dark(), hints + first_row,
-                                               count - first_row, kWidth - kMargin, true, layout));
-    }
-    else
-        width = ui::draw_hints(canvas.list, canvas.fonts, ui::GlyphStyle::dark(), hints, count,
-                               kWidth - kMargin, true, layout);
+    // Six at most: Page gives way first (the tabs' cue shows it), then Update (Options still
+    // updates, and Sources says it). Circle is never left out.
+    for (const ui::Button gives_way : {ui::Button::l2, ui::Button::options})
+        for (int i = 0; i < count && count > widgets::HintBar::kMost; ++i)
+            if (hints[i].button == gives_way)
+            {
+                std::move(hints + i + 1, hints + count, hints + i);
+                --count;
+                break;
+            }
+    for (int i = 0; i < count; ++i)
+        bar.add(hints[i].button, hints[i].label, hints[i].second);
+}
+
+float App::draw_hints(ui::Canvas &canvas, const widgets::HintBar &bar) const
+{
+    return bar.draw(canvas.list, canvas.fonts, kWidth - kMargin, kWidth - 2.0f * kMargin,
+                    shared_.settings.larger_text);
+}
+
+void App::draw_status_line(ui::Canvas &canvas) const
+{
     if (!remote_hint_.empty())
         ui::text(canvas.list, canvas.fonts.regular, remote_hint_, kMargin, 1062.0f, 20.0f,
                  shared_.theme.text_muted);
@@ -1968,7 +2012,6 @@ float App::draw_hints(ui::Canvas &canvas) const
         ui::text(canvas.list, canvas.fonts.semibold, kSign, right, 1062.0f, 20.0f,
                  tone::accent_text, gfx::Align::right);
     }
-    return width;
 }
 
 void App::draw(Frame &frame, bool themed) const
@@ -1987,6 +2030,8 @@ void App::draw(Frame &frame, bool themed) const
     // The screens: nothing here frosts anything, so no blurred copy is needed.
     ui::Canvas canvas{frame.scene, shared_.fonts, 0, shared_.clock};
     float hints_width = 0.0f;
+    widgets::HintBar bar;
+    const bool layer_hints = fill_hints(bar);
     if (multiview_.is_open())
         multiview_.draw(canvas);
     else
@@ -2014,7 +2059,12 @@ void App::draw(Frame &frame, bool themed) const
             draw_about(canvas);
             break;
         }
-        hints_width = draw_hints(canvas);
+        if (!layer_hints)
+            hints_width = draw_hints(canvas, bar);
+        else // the layer's bar, drawn over it later, keeps the corner clear too
+            hints_width = bar.measure(canvas.fonts, kWidth - 2.0f * kMargin,
+                                      shared_.settings.larger_text);
+        draw_status_line(canvas);
     }
     // Over every screen, detail pages too; the player (multiview) has none.
     if (!multiview_.is_open())
@@ -2059,6 +2109,9 @@ void App::draw(Frame &frame, bool themed) const
     }
     if (pairing_open_)
         draw_pairing(over);
+    // Over the layers: one bar, the top layer's.
+    if (layer_hints && !multiview_.is_open())
+        draw_hints(over, bar);
     // Last: a toast is never behind a sheet.
     if (const auto toast = shared_.messages.toast())
         widgets::draw_toast(over.list, over.fonts, *toast, shared_.settings.reduced_motion);

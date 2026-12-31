@@ -5,13 +5,18 @@
 #include "live_demo.hpp"
 
 #include "host_platform.hpp"
+#include "iptv_catalog.h"
+#include "iptv_store.h"
 #include "iptv_xtream.h"
 #include "tv/library.hpp"
+#include "tv/model.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string_view>
 
 namespace live
@@ -223,6 +228,45 @@ bool add_demo_sources(const std::string &data_dir)
     provider.password = account().password;
     return library.save_source(&playlist) && library.save_source(&provider) &&
            library.select_source(2) && library.close();
+}
+
+bool add_slow_sources(const std::string &data_dir, const std::string &folder)
+{
+    std::ifstream in(folder + "/playlist.m3u", std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    ptv::Library library;
+    if (!in || !library.open(data_dir + "/prosperotv-library.sqlite3"))
+        return false;
+    bool ok = true;
+    int n = 0;
+    for (const char *name : {"Willow", "Kestrel"})
+    {
+        // Its own row again on a later start, else the first id no source has.
+        ptv::SavedSource source;
+        source.kind = 1;
+        source.name = name;
+        source.url = "https://list" + std::to_string(++n) + ".slow.example.invalid/list.m3u";
+        std::int64_t id = 1;
+        for (const auto &row : library.sources())
+            id = std::max(id, row.id + 1);
+        for (const auto &row : library.sources())
+            if (row.url == source.url)
+                id = row.id;
+        source.id = id;
+        if (!library.save_source(&source))
+            return false;
+        const auto all = library.sources();
+        const auto saved = std::find_if(all.begin(), all.end(),
+                                        [&](const auto &row) { return row.id == id; });
+        if (saved == all.end())
+            return false;
+        const auto catalog = iptv::ParseExtendedM3u(text.str(), saved->fingerprint);
+        const auto paths =
+            ptv::SourcePaths::of(data_dir, id, static_cast<iptv::SourceKind>(source.kind));
+        ok = ok && iptv::SaveCatalog(paths.catalog, catalog) == iptv::StoreStatus::ok;
+    }
+    return library.close() && ok;
 }
 
 } // namespace live

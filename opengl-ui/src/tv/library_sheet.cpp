@@ -15,20 +15,6 @@
 
 namespace ptv
 {
-namespace
-{
-// The hint rows of the sheet, centred on cy.
-ui::HintLayout hint_layout(float cy, float size = 30.0f, float text_size = 21.0f)
-{
-    ui::HintLayout layout;
-    layout.size = size;
-    layout.text_size = text_size;
-    layout.item_gap = 30.0f;
-    layout.cy = cy;
-    return layout;
-}
-} // namespace
-
 LibrarySheet::LibrarySheet(Shared &shared, TextInput &text) : shared_(shared), text_(text)
 {
     list_.style.theme = shared.theme;
@@ -470,10 +456,6 @@ void LibrarySheet::draw_number_pad(ui::Canvas &canvas) const
         ui::text(draw, fonts.semibold, keys[i], x + 100, y + 56, 30,
                  i == number_key_ ? tone::ink : shared_.theme.text, gfx::Align::center);
     }
-    const ui::Hint hints[] = {{ui::Button::cross, tr("Choose")},
-                              {ui::Button::square, tr("Delete")},
-                              {ui::Button::circle, tr("Back")}};
-    draw_hint_row(draw, fonts, hints, 3, 630, 660, hint_layout(917));
 }
 
 void LibrarySheet::update(float dt)
@@ -516,29 +498,43 @@ void LibrarySheet::draw(ui::Canvas &canvas) const
                 ui::text(draw, face, face.font->fit(name, 22, 1080), 400, 225, 22,
                          shared_.theme.text_muted);
             }
-        const ui::Hint hints[] = {
-            {ui::Button::cross, hidden_list_ ? tr("Show channel") : tr("Choose")},
-            {ui::Button::circle, tr("Back")}};
-        draw_hint_row(draw, fonts, hints, 2, 400, 1120, hint_layout(908));
         return;
     }
-    const ui::Hint options[] = {{ui::Button::l1, tr("Channel options")}};
-    draw_hint_row(draw, fonts, options, 1, 400, 1120, hint_layout(218, 26));
-    if (allow_play_)
+}
+
+void LibrarySheet::hints(widgets::HintBar &bar) const
+{
+    if (!open_)
+        return;
+    if (number_pad_)
     {
-        const ui::Hint number[] = {{ui::Button::r1, tr("Channel number")}};
-        draw_hint_row(draw, fonts, number, 1, 1180, 340, hint_layout(182, 30, 24));
+        bar.add(ui::Button::cross, tr("Choose"));
+        bar.add(ui::Button::square, tr("Delete"));
+        bar.add(ui::Button::circle, tr("Back"));
+        return;
     }
-    const ui::Hint folder_hints[] = {{ui::Button::cross, tr("Open")},
-                                     {ui::Button::square, tr("Add or remove channel")},
-                                     {ui::Button::triangle, tr("New favorite folder")},
-                                     {ui::Button::options, tr("Delete")},
-                                     {ui::Button::circle, tr("Back")}};
-    const ui::Hint category_hints[] = {{ui::Button::cross, tr("Open")},
-                                       {ui::Button::square, tr("Show or hide")},
-                                       {ui::Button::triangle, tr("Protection")},
-                                       {ui::Button::circle, tr("Back")}};
-    draw_hint_row(draw, fonts, folders_ ? folder_hints : category_hints, folders_ ? 5 : 4, 400,
-                  1120, hint_layout(908));
+    if (channel_options_)
+    {
+        bar.add(ui::Button::cross, hidden_list_ ? tr("Show channel") : tr("Choose"));
+        bar.add(ui::Button::circle, tr("Back"));
+        return;
+    }
+    bar.add(ui::Button::cross, tr("Open"));
+    if (folders_)
+    {
+        bar.add(ui::Button::square, tr("Add or remove channel"));
+        bar.add(ui::Button::triangle, tr("New favorite folder"));
+        bar.add(ui::Button::options, tr("Delete"));
+    }
+    else
+    {
+        bar.add(ui::Button::square, tr("Show or hide"));
+        bar.add(ui::Button::triangle, tr("Protection"));
+    }
+    bar.add(ui::Button::l1, tr("Channel options"));
+    // Six at most, Back always: folders' own three leave no room for the number.
+    if (allow_play_ && !folders_)
+        bar.add(ui::Button::r1, tr("Channel number"));
+    bar.add(ui::Button::circle, tr("Back"));
 }
 } // namespace ptv

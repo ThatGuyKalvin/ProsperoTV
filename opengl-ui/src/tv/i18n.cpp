@@ -78,8 +78,10 @@ const char *tr(const char *english)
     const unsigned index = selected.load();
     if (!english)
         return "";
+    const char *bar = std::strchr(english, '|');
+    const char *shown = bar != nullptr ? bar + 1 : english; // past a context
     if (!index)
-        return english;
+        return shown;
     if (index >= 7)
     {
         static const std::map<std::string_view, std::array<const char *, 2>, std::less<>>
@@ -87,7 +89,7 @@ const char *tr(const char *english)
 #include "tv/translations_rtl.inc"
             };
         const auto found = rtl_entries.find(english);
-        return found == rtl_entries.end() ? english : found->second[index - 7];
+        return found == rtl_entries.end() ? shown : found->second[index - 7];
     }
     static const std::map<std::string_view, std::array<const char *, 6>, std::less<>> entries = {
 #include "tv/translations.inc"
@@ -95,9 +97,9 @@ const char *tr(const char *english)
     };
     const auto found = entries.find(english);
     if (found == entries.end())
-        return english;
+        return shown;
     const auto text = found->second[index - 1];
-    return text && *text ? text : english;
+    return text && *text ? text : shown;
 }
 
 Plural plural_of(const char *language, std::uint64_t n)

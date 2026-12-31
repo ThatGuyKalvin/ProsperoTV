@@ -14,6 +14,8 @@ const char *interface_language();
 void set_interface_language(unsigned choice);
 bool interface_rtl();
 // Only presentation text belongs here, never source IDs or provider metadata.
+// "context|English" keys one English word used two ways ("result tag|Series", a singular
+// elsewhere); English shows what follows the bar.
 const char *tr(const char *english);
 
 // CLDR's plural categories, for whole numbers.

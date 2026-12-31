@@ -217,16 +217,13 @@ void FormSheet::draw(ui::Canvas &canvas) const
         paint.button(r, tr(i == 0 ? "Type" : "Cancel"),
                      i == 0 && focused ? ui::ButtonKind::primary : ui::ButtonKind::secondary, look);
     }
-    const ui::Hint hints[] = {{ui::Button::cross, tr(focus_ < type    ? "Change"
-                                                     : focus_ == type ? "Type"
-                                                                      : "Cancel")},
-                              {ui::Button::circle, tr("Back")}};
-    ui::HintLayout layout;
-    layout.size = 32.0f;
-    layout.text_size = 22.0f;
-    layout.item_gap = 34.0f;
-    layout.cy = 1000.0f;
-    draw_hint_row(list, fonts, hints, 2, kPanel.x, kPanel.w, layout);
+}
+
+void FormSheet::hints(widgets::HintBar &bar) const
+{
+    const int type = type_button();
+    bar.add(ui::Button::cross, tr(focus_ < type ? "Change" : focus_ == type ? "Type" : "Cancel"));
+    bar.add(ui::Button::circle, tr("Back"));
 }
 
 } // namespace ptv

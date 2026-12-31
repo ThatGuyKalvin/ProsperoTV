@@ -953,7 +953,7 @@ TEST_F(VodTest, OverviewCountsTitlesAndDisablesOnlyConfirmedEmptyLists)
     ASSERT_TRUE(model.vod().catalog().empty()) << model.vod().status();
     ASSERT_TRUE(screen.back()); // Poster grid back to categories.
     EXPECT_FALSE(model.view.vod_all);
-    ASSERT_TRUE(screen.back()); // Categories back to Movies / TV shows.
+    ASSERT_TRUE(screen.back()); // Categories back to Movies or Series.
     ASSERT_EQ(model.view.vod_kind, -1);
     settle_counts(model);
     EXPECT_EQ(model.vod_count(ptv::VodKind::movies), 0u);
@@ -3483,6 +3483,48 @@ TEST_F(VodTest, ViewingLimitStopsFontlessControlsQualityReopenHomeAndNextEpisode
     EXPECT_FALSE(model.viewing_tick(true));
     EXPECT_EQ(model.viewing_control(), 2);
     model.close();
+}
+
+TEST_F(VodTest, SavedSourcesAnswerASearchOneByOne)
+{
+    for (const int id : {6, 7})
+    {
+        const std::string url = "https://s" + std::to_string(id) + ".invalid/list.m3u";
+        const auto cached = iptv::ParseExtendedM3u(
+            "#EXTINF:-1 group-title=\"Cinema\",Kestrel movie " + std::to_string(id) +
+                "\nhttps://s.invalid/movie/u/p/" + std::to_string(id) + ".mp4\n",
+            iptv::CustomSourceId(url));
+        ASSERT_EQ(iptv::SaveCatalog(dir + "/prosperotv-source-" + std::to_string(id) + ".sqlite3",
+                                    cached),
+                  iptv::StoreStatus::ok);
+        ptv::Library library;
+        ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+        ptv::SavedSource source{id, 1, id == 6 ? "Willow" : "Basalt", url, {},
+                                {}, {}, ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&source));
+    }
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.set_discovery_pace(1000000); // wide enough for a sanitizer build
+    model.begin_search();
+    model.set_query("Kestrel");
+    size_t first = 0;
+    for (int i = 0; i < 3000 && first == 0; ++i)
+    {
+        model.poll();
+        first = model.search_results("Kestrel").size();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(first, 1u);
+    EXPECT_TRUE(model.search_loading()); // the second source is still to come
+    for (int i = 0; i < 3000 && model.search_loading(); ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto results = model.search_results("Kestrel");
+    ASSERT_EQ(results.size(), 2u);
+    EXPECT_NE(results[0].saved_source_id, results[1].saved_source_id);
 }
 
 TEST_F(VodTest, SearchFindsSavedProvidersWithoutSwitchingAndRoutesMovieToItsSource)

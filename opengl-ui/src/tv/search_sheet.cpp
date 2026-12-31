@@ -26,6 +26,30 @@ constexpr float kSheetWidth = 820.0f;
 constexpr float kFieldHeight = 68.0f;
 constexpr float kRowHeight = 64.0f;
 constexpr float kRowGap = 12.0f;
+// The results panel: its chips, then the rows.
+constexpr Rect kResults{kMargin, 120.0f, 960.0f, 850.0f};
+constexpr float kTypesY = 262.0f, kSourcesY = 346.0f;
+constexpr float kResultH = 84.0f;
+constexpr const char *kTypeKeys[] = {"all", "live", "movies", "series"};
+constexpr const char *kAllSources = "all"; // the source chips' first; the others are ids
+
+SearchType type_of(const Model::SearchResult &result)
+{
+    switch (result.kind)
+    {
+    case Model::SearchResult::Kind::movie:
+        return SearchType::movies;
+    case Model::SearchResult::Kind::show:
+        return SearchType::series;
+    default:
+        return SearchType::live;
+    }
+}
+
+std::string source_key(const Model::SearchResult &result)
+{
+    return std::to_string(result.saved_source_id);
+}
 
 } // namespace
 
@@ -104,7 +128,8 @@ SearchSheet::SearchSheet(Shared &shared) : shared_(shared)
     field_.style.max_rows = 0;
     field_.style.exits.down = true;
     field_.style.exits.left = true; // to the results, for a remote without L1
-    field_.set_placeholder(tr("Channels, movies, shows, programs"));
+    field_.style.clear_button = false; // nothing to trap the focus: Square resets, as hinted
+    field_.set_placeholder(tr("Channels, movies, series, programs"));
     field_.set_bounds({area.x, y, area.w, kFieldHeight});
     y += kFieldHeight + 46.0f;
 
@@ -131,6 +156,20 @@ SearchSheet::SearchSheet(Shared &shared) : shared_(shared)
     quality_.set_tabs(std::move(sizes));
     quality_.set_bounds({area.x, y, area.w, 58.0f});
     quality_.set_focused(false);
+
+    for (widgets::Chips *chips : {&types_, &sources_})
+    {
+        chips->set_fonts(&shared.fonts);
+        chips->style.max_width = 300.0f;
+    }
+    types_.set_bounds({kResults.x + 24.0f, kTypesY - metric::chip_h * 0.5f, kResults.w - 48.0f,
+                       metric::chip_h});
+    sources_.set_bounds({kResults.x + 24.0f, kSourcesY - metric::chip_h * 0.5f,
+                         kResults.w - 48.0f, metric::chip_h});
+    sources_.style.least = 3; // All sources and two sources
+    types_.style.follow = sources_.style.follow = true;
+    types_.select(kTypeKeys[0]);
+    sources_.select(kAllSources);
 
     count_.snap(0.0f);
     sync();
@@ -182,9 +221,12 @@ void SearchSheet::sync()
         field_.set_text(model.query());
 }
 
-void SearchSheet::open(ui::Feedback &feedback)
+void SearchSheet::open(ui::Feedback &feedback, SearchType type)
 {
     shared_.model.begin_search();
+    types_.select(kTypeKeys[static_cast<int>(type)]);
+    sources_.select(kAllSources);
+    results_revision_ = ~0u; // the chips again, for this type
     sync();
     sync_results();
     zone_ = Zone::field;
@@ -253,36 +295,74 @@ void SearchSheet::handle(const InputFrame &input, ui::Feedback &feedback)
         sync();
 
     sync_results();
-    if (input.is_pressed(Action::page_prev))
+    const bool listing = country_.is_open() || category_.is_open() || language_.is_open();
+    // L1 and R1 go through the types, wherever the focus is (an open list keeps them); a type
+    // with nothing is skipped. The type chips are the same route for a remote without them.
+    if (!listing && (input.is_pressed(Action::page_prev) || input.is_pressed(Action::page_next)))
     {
-        country_.dismiss();
-        category_.dismiss();
-        language_.dismiss();
-        go(Zone::results, feedback);
+        if (types_.cycle(input.is_pressed(Action::page_next) ? 1 : -1, interface_rtl()))
+            chosen(feedback);
+        else
+            feedback.play(audio::Cue::error, 1.0f, 0.4f, 0.6f);
         return;
     }
-    if (input.is_pressed(Action::page_next))
+    if (zone_ == Zone::types || zone_ == Zone::sources)
     {
-        go(Zone::field, feedback);
+        // Chips choose as the focus moves, as Live TV's do.
+        widgets::Chips &chips = zone_ == Zone::types ? types_ : sources_;
+        if (input.is_pressed(Action::back) || input.is_pressed(Action::north))
+            sheet_.close(feedback);
+        else if (input.nav == Direction::left || input.nav == Direction::right)
+        {
+            if (chips.move(input.nav == Direction::right ? 1 : -1))
+                chosen(feedback);
+            else if (input.nav == Direction::right)
+                go(Zone::field, feedback);
+            else
+                feedback.play(audio::Cue::error, 1.0f, 0.4f, 0.6f);
+        }
+        else if (input.nav == Direction::down && zone_ == Zone::types && !sources_.hidden())
+        {
+            sources_.focus(sources_.selected());
+            go(Zone::sources, feedback);
+        }
+        else if ((input.nav == Direction::down || input.is_pressed(Action::confirm)) &&
+                 !shown_.empty())
+            go(Zone::results, feedback);
+        else if (input.nav == Direction::up && zone_ == Zone::sources)
+        {
+            types_.focus(types_.selected());
+            go(Zone::types, feedback);
+        }
+        else if ((input.nav != Direction::none && !input.nav_repeat) ||
+                 input.is_pressed(Action::confirm))
+            feedback.play(audio::Cue::error, 1.0f, 0.4f, 0.6f);
         return;
     }
     if (zone_ == Zone::results)
     {
+        const int last = std::max(0, static_cast<int>(shown_.size()) - 1);
         if (input.is_pressed(Action::back) || input.is_pressed(Action::north))
             sheet_.close(feedback);
         else if (input.nav == Direction::right)
             go(Zone::field, feedback);
+        else if (input.nav == Direction::up && result_focus_ == 0)
+        {
+            widgets::Chips &chips = sources_.hidden() ? types_ : sources_;
+            chips.focus(chips.selected());
+            go(sources_.hidden() ? Zone::types : Zone::sources, feedback);
+        }
         else if (input.nav == Direction::up)
             result_focus_ = std::max(0, result_focus_ - 1);
         else if (input.nav == Direction::down)
-            result_focus_ = std::min(std::max(0, int(results_.size()) - 1), result_focus_ + 1);
+            result_focus_ = std::min(last, result_focus_ + 1);
         else if (input.is_pressed(Action::jump_prev))
-            result_focus_ = std::max(0, result_focus_ - 7);
+            result_focus_ = std::max(0, result_focus_ - rows());
         else if (input.is_pressed(Action::jump_next))
-            result_focus_ = std::min(std::max(0, int(results_.size()) - 1), result_focus_ + 7);
-        else if (input.is_pressed(Action::confirm) && !results_.empty())
+            result_focus_ = std::min(last, result_focus_ + rows());
+        else if (input.is_pressed(Action::confirm) && !shown_.empty())
         {
-            const auto result = results_[result_focus_];
+            const auto result = results_[shown_[static_cast<std::size_t>(result_focus_)]];
             const bool accepted = model.activate_search_result(result);
             if (accepted && (result.kind == Model::SearchResult::Kind::show ||
                              result.kind == Model::SearchResult::Kind::programme))
@@ -292,7 +372,7 @@ void SearchSheet::handle(const InputFrame &input, ui::Feedback &feedback)
             else
                 feedback.play(audio::Cue::error);
         }
-        result_top_ = std::clamp(result_top_, std::max(0, result_focus_ - 6), result_focus_);
+        result_top_ = std::clamp(result_top_, std::max(0, result_focus_ - rows() + 1), result_focus_);
         return;
     }
 
@@ -339,6 +419,8 @@ void SearchSheet::handle(const InputFrame &input, ui::Feedback &feedback)
     switch (zone_)
     {
     case Zone::results:
+    case Zone::types:
+    case Zone::sources:
         break;
     case Zone::field:
     {
@@ -354,7 +436,11 @@ void SearchSheet::handle(const InputFrame &input, ui::Feedback &feedback)
         if (field_.exit() == Direction::down)
             step(1, feedback);
         else if (field_.exit() == Direction::left)
-            go(Zone::results, feedback);
+        {
+            if (shown_.empty())
+                types_.focus(types_.selected());
+            go(shown_.empty() ? Zone::types : Zone::results, feedback);
+        }
         break;
     }
     case Zone::country:
@@ -463,6 +549,52 @@ void SearchSheet::update(float dt)
     reset_focus_.update(dt, omega);
     press_.update(dt, 10.0f);
     count_.update(dt, reduced ? 60.0f : 10.0f);
+    types_.update(dt, reduced);
+    sources_.update(dt, reduced);
+}
+
+void SearchSheet::hints(widgets::HintBar &bar) const
+{
+    if (!sheet_.is_open())
+        return;
+    if (country_.is_open() || category_.is_open() || language_.is_open())
+    {
+        bar.add(ui::Button::cross, tr("Choose"));
+        bar.add(ui::Button::circle, tr("Close the list"));
+        return;
+    }
+    switch (zone_)
+    {
+    case Zone::results:
+        if (!shown_.empty())
+            bar.add(ui::Button::cross, tr("Open"));
+        break;
+    case Zone::types:
+    case Zone::sources:
+        bar.add(ui::Button::dpad, zone_ == Zone::types ? tr("Change type") : tr("Change source"));
+        break;
+    case Zone::field:
+        bar.add(ui::Button::cross, tr("Type"));
+        break;
+    case Zone::country:
+    case Zone::category:
+    case Zone::language:
+        bar.add(ui::Button::cross, tr("Open the list"));
+        break;
+    case Zone::quality:
+        bar.add(ui::Button::dpad, tr("Change"));
+        break;
+    case Zone::show:
+    case Zone::reset:
+        bar.add(ui::Button::cross, tr("Choose"));
+        break;
+    }
+    if (zone_ != Zone::types)
+        bar.add(ui::Button::l1, tr("Change type"), ui::Button::r1);
+    const bool chips = zone_ == Zone::results || zone_ == Zone::types || zone_ == Zone::sources;
+    if (!chips && shared_.model.filtering())
+        bar.add(ui::Button::square, tr("Reset"));
+    bar.add(ui::Button::circle, tr("Close"));
 }
 
 void SearchSheet::draw_unlisted(ui::Canvas &canvas, const Rect &row, const char *label) const
@@ -515,7 +647,7 @@ void SearchSheet::draw_content(ui::Canvas &canvas, float) const
     const float number =
         ui::text(list, fonts.mono, locale::number(shown), area.x, answer, 56.0f, theme.text);
     ui::text(list, fonts.regular,
-             locale::count("channel matches", "channels match", model.visible_count()),
+             locale::count("channel matches", "channels match", shown), // as the number reads
              area.x + number + 18.0f, answer - 4.0f, 26.0f, theme.text_muted);
 
     // ---- what to do with it ----
@@ -531,49 +663,6 @@ void SearchSheet::draw_content(ui::Canvas &canvas, float) const
     paint.button(
         reset, tr("Reset"), ui::ButtonKind::secondary,
         {reset_focus_.value, zone_ == Zone::reset ? press_.value : 0.0f, !model.filtering()});
-
-    // ---- the drawer's own hints ----
-    ui::Hint hints[4];
-    int count = 0;
-    const bool listing = country_.is_open() || category_.is_open() || language_.is_open();
-    if (listing)
-    {
-        hints[count++] = {ui::Button::cross, tr("Choose")};
-        hints[count++] = {ui::Button::circle, tr("Close the list")};
-    }
-    else
-    {
-        switch (zone_)
-        {
-        case Zone::results:
-            hints[count++] = {ui::Button::cross, tr("Open")};
-            break;
-        case Zone::field:
-            hints[count++] = {ui::Button::cross, tr("Type")};
-            break;
-        case Zone::country:
-        case Zone::category:
-        case Zone::language:
-            hints[count++] = {ui::Button::cross, tr("Open the list")};
-            break;
-        case Zone::quality:
-            hints[count++] = {ui::Button::dpad, tr("Change")};
-            break;
-        case Zone::show:
-        case Zone::reset:
-            hints[count++] = {ui::Button::cross, tr("Choose")};
-            break;
-        }
-        if (model.filtering())
-            hints[count++] = {ui::Button::square, tr("Reset")};
-        hints[count++] = {ui::Button::circle, tr("Close")};
-    }
-    ui::HintLayout layout;
-    layout.size = 36.0f;
-    layout.text_size = 23.0f;
-    layout.cy = kHintsY;
-    layout.item_gap = 34.0f;
-    ui::draw_hints(list, fonts, ui::GlyphStyle::dark(), hints, count, area.x, false, layout);
 
     // The lists open over everything else in the drawer.
     country_.draw_popover(canvas);
@@ -597,74 +686,232 @@ std::optional<Model::SearchResult> SearchSheet::take_navigation()
 void SearchSheet::sync_results()
 {
     const auto &model = shared_.model;
-    if (results_revision_ == model.revision() && catalog_revision_ == model.search_revision() &&
-        results_query_ == model.query())
+    const bool same = results_revision_ == model.revision() &&
+                      local_revision_ == model.local_search_revision() &&
+                      results_query_ == model.query() &&
+                      discovery_generation_ == model.discovery_generation();
+    if (same && discovery_revision_ == model.discovery_revision())
         return;
     std::optional<Model::SearchResult> focused;
-    if (!results_.empty() && results_query_ == model.query())
-        focused = results_[result_focus_];
-    results_ = model.search_results(model.query(), &truncated_);
+    if (!shown_.empty() && results_query_ == model.query())
+        focused = results_[shown_[static_cast<std::size_t>(result_focus_)]];
+    std::size_t next = 0;
+    bool cut = false;
+    auto more = model.discovery_results(model.query(), same ? discovery_next_ : 0, &next, &cut);
+    if (!same)
+    {
+        // Another query, filter, list or round of the other sources: all of it again.
+        results_ = model.local_search_results(model.query(), &truncated_);
+        std::fill(std::begin(kind_counts_), std::end(kind_counts_), 0u);
+        for (const auto &result : results_)
+            ++kind_counts_[static_cast<unsigned>(result.kind)];
+    }
+    // A source that answers is added to what is held: nothing is searched again.
+    for (auto &result : more)
+        if (++kind_counts_[static_cast<unsigned>(result.kind)] <= Model::kSearchLimit)
+            results_.push_back(std::move(result));
+        else
+            truncated_ = true;
+    truncated_ = truncated_ || cut;
+    discovery_next_ = next;
     results_query_ = model.query();
     results_revision_ = model.revision();
-    catalog_revision_ = model.search_revision();
+    local_revision_ = model.local_search_revision();
+    discovery_revision_ = model.discovery_revision();
+    discovery_generation_ = model.discovery_generation();
+    refilter(focused);
+}
+
+// The chips and the rows they show, from the results held; the focused result stays.
+void SearchSheet::refilter(const std::optional<Model::SearchResult> &focused)
+{
+    sync_chips();
     result_focus_ = 0;
     if (focused)
-        for (unsigned i = 0; i < results_.size(); ++i)
-            if (results_[i].id == focused->id && results_[i].kind == focused->kind &&
-                results_[i].programme_start == focused->programme_start &&
-                results_[i].source_id == focused->source_id &&
-                results_[i].saved_source_id == focused->saved_source_id)
-                result_focus_ = i;
-    result_top_ = std::clamp(result_top_, std::max(0, result_focus_ - 6), result_focus_);
+        for (unsigned i = 0; i < shown_.size(); ++i)
+        {
+            const auto &result = results_[shown_[i]];
+            if (result.id == focused->id && result.kind == focused->kind &&
+                result.programme_start == focused->programme_start &&
+                result.source_id == focused->source_id &&
+                result.saved_source_id == focused->saved_source_id)
+                result_focus_ = static_cast<int>(i);
+        }
+    result_top_ = std::clamp(result_top_, std::max(0, result_focus_ - rows() + 1), result_focus_);
+    if ((zone_ == Zone::sources && sources_.hidden()) ||
+        (zone_ == Zone::results && shown_.empty()))
+    {
+        types_.focus(types_.selected());
+        zone_ = Zone::types;
+    }
 }
+
+// A chip chosen: the held results again under it, from the top.
+void SearchSheet::chosen(ui::Feedback &feedback)
+{
+    feedback.play(audio::Cue::focus, 1.0f, 0.4f);
+    refilter({});
+    result_top_ = 0;
+}
+
+bool SearchSheet::shows(const Model::SearchResult &result) const
+{
+    const std::string &type = types_.selected();
+    if (type != kTypeKeys[0] && type != kTypeKeys[static_cast<int>(type_of(result))])
+        return false;
+    return sources_.selected() == kAllSources || sources_.hidden() ||
+           sources_.selected() == source_key(result);
+}
+
+void SearchSheet::sync_chips()
+{
+    // A source chip for each source with results of the chosen type, in source order.
+    const Model &model = shared_.model;
+    unsigned counts[4]{};
+    // All sources turns while other sources are still to answer.
+    std::vector<widgets::Chip> sources{
+        {kAllSources, tr("All sources"),
+         model.search_loading() ? widgets::ChipState::loading : widgets::ChipState::on}};
+    const auto add_source = [&](std::int64_t id, const std::string &name, int kind)
+    {
+        const std::string key = std::to_string(id);
+        for (const auto &chip : sources)
+            if (chip.key == key)
+                return;
+        sources.push_back({key, source_display_name(id, kind, name)});
+    };
+    const std::string &type = types_.selected();
+    for (const auto &source : model.saved_sources())
+        for (const auto &result : results_)
+            if (result.saved_source_id == source.id &&
+                (type == kTypeKeys[0] || type == kTypeKeys[static_cast<int>(type_of(result))]))
+            {
+                add_source(source.id, source.name, source.kind);
+                break;
+            }
+    for (const auto &result : results_)
+        ++counts[static_cast<int>(type_of(result))];
+    counts[0] = static_cast<unsigned>(results_.size());
+    // The chosen source with nothing of this type: all of them again, never a neighbour (the
+    // chips choose as the focus moves, so this comes before the chip goes).
+    if (std::none_of(sources.begin(), sources.end(),
+                     [&](const widgets::Chip &chip) { return chip.key == sources_.selected(); }))
+        sources_.select(kAllSources);
+    sources_.set(std::move(sources));
+
+    // Before a query every type a source can hold stays open, for its own prompt; after one,
+    // only the types with matches. Tuners hold no films or series.
+    bool on_demand = false;
+    for (const auto &source : model.saved_sources())
+        on_demand = on_demand || (source.kind >= 1 && source.kind <= 3);
+    const bool open = model.query().empty();
+    std::vector<widgets::Chip> types;
+    const char *names[] = {tr("All"), tr("Live TV"), tr("Movies"), tr("Series")};
+    for (int i = 0; i < 4; ++i)
+        types.push_back({kTypeKeys[i], names[i],
+                         i == 0 || counts[i] > 0 || types_.selected() == kTypeKeys[i] ||
+                                 (open && (i == 1 || on_demand))
+                             ? widgets::ChipState::on
+                             : widgets::ChipState::disabled});
+    types_.set(std::move(types));
+
+    shown_.clear();
+    for (unsigned i = 0; i < results_.size(); ++i)
+        if (shows(results_[i]))
+            shown_.push_back(i);
+}
+
+std::string SearchSheet::empty_text() const
+{
+    const Model &model = shared_.model;
+    if (!results_.empty())
+        return tr("Nothing of this type. Other types have matches: choose one above, or press L1 "
+                  "or R1.");
+    if (model.query().empty())
+    {
+        // The prompt names the type Search is on.
+        const std::string &type = types_.selected();
+        if (type == kTypeKeys[1])
+            return tr("Enter a channel or program name to search Live TV.");
+        if (type == kTypeKeys[2])
+            return tr("Enter a movie title to search Movies.");
+        if (type == kTypeKeys[3])
+            return tr("Enter a series title to search Series.");
+    }
+    return model.search_empty_text();
+}
+
+std::vector<Model::SearchResult> SearchSheet::shown_results() const
+{
+    std::vector<Model::SearchResult> out;
+    for (const unsigned i : shown_)
+        out.push_back(results_[i]);
+    return out;
+}
+
+float SearchSheet::results_top() const
+{
+    // With two saved sources or more the source chips' row is kept, so the rows never jump.
+    int saved = 0;
+    for (const auto &source : shared_.model.saved_sources())
+        saved += source.kind >= 1 && source.kind <= 5 ? 1 : 0;
+    const bool row = !sources_.hidden() || saved > 1;
+    return (row ? kSourcesY : kTypesY) + metric::chip_h * 0.5f + 18.0f;
+}
+
+int SearchSheet::rows() const
+{
+    return static_cast<int>((820.0f - results_top()) / kResultH);
+}
+
 void SearchSheet::draw_results(ui::Canvas &canvas) const
 {
     const auto &theme = shared_.theme;
-    draw_glass(canvas, theme, {kMargin, 120, 960, 850}, 24);
-    ui::text(canvas.list, canvas.fonts.semibold, tr("Search results"), kMargin + 24, 170, 32,
-             theme.text);
-    ui::text(canvas.list, canvas.fonts.regular,
+    gfx::DrawList &list = canvas.list;
+    draw_glass(canvas, theme, kResults, 24);
+    ui::text(list, canvas.fonts.semibold, tr("Search results"), kMargin + 24, 170, 32, theme.text);
+    ui::text(list, canvas.fonts.regular,
              tr("All saved sources · Channel filters apply to live channels"), kMargin + 24, 205,
              20, theme.text_muted);
-    const char *kinds[] = {tr("Live"), tr("Movie"), tr("TV show"), tr("Program")};
-    for (int i = result_top_; i < int(results_.size()) && i < result_top_ + 7; ++i)
+    types_.draw(list, canvas.fonts, zone_ == Zone::types, shared_.focus_pop.value(),
+                shared_.clock);
+    sources_.draw(list, canvas.fonts, zone_ == Zone::sources, shared_.focus_pop.value(),
+                  shared_.clock);
+    const char *kinds[] = {tr("Live"), tr("Movie"), tr("result tag|Series"), tr("Program")};
+    const float top = results_top();
+    for (int i = result_top_; i < static_cast<int>(shown_.size()) && i < result_top_ + rows(); ++i)
     {
-        const auto &result = results_[i];
-        const float y = 230 + (i - result_top_) * 84;
+        const auto &result = results_[shown_[static_cast<std::size_t>(i)]];
+        const float y = top + static_cast<float>(i - result_top_) * kResultH;
         const bool focused = zone_ == Zone::results && i == result_focus_;
         if (focused)
-            draw_focus(canvas.list, {kMargin + 12, y, 936, 78}, 12, FocusKind::stacked,
+            draw_focus(list, {kMargin + 12, y, 936, 78}, 12, FocusKind::stacked,
                        shared_.focus_pop.value());
-        canvas.list.rounded_rect({kMargin + 12, y, 936, 78}, 12,
-                                 kWhite.with_alpha(focused ? .15f : .03f));
-        ui::text(canvas.list, canvas.fonts.semibold, kinds[unsigned(result.kind)], kMargin + 26,
-                 y + 32, 18, tone::accent_text);
+        list.rounded_rect({kMargin + 12, y, 936, 78}, 12, kWhite.with_alpha(focused ? .15f : .03f));
+        ui::text(list, canvas.fonts.semibold, kinds[unsigned(result.kind)], kMargin + 26, y + 32,
+                 18, tone::accent_text);
         const auto &title = face_for(canvas.fonts, canvas.fonts.semibold, result.title);
         const auto description = search_result_line(result);
         const auto &detail = face_for(canvas.fonts, canvas.fonts.regular, description);
-        ui::text(canvas.list, title, title.font->fit(readable(title, result.title), 26, 748),
+        ui::text(list, title, title.font->fit(readable(title, result.title), 26, 748),
                  kMargin + 174, y + 32, 26, theme.text);
-        ui::text(canvas.list, detail, detail.font->fit(readable(detail, description), 19, 748),
+        ui::text(list, detail, detail.font->fit(readable(detail, description), 19, 748),
                  kMargin + 174, y + 61, 19, theme.text_muted);
     }
-    if (results_.empty())
-        ui::paragraph(canvas.list, canvas.fonts.regular, shared_.model.search_empty_text(),
-                      kMargin + 24, 300, 27, 900, 38, theme.text, 3);
-    ui::paragraph(canvas.list, canvas.fonts.regular, shared_.model.search_status(), kMargin + 24,
-                  850, 18, 900, 26, theme.text_muted, 3);
-    ui::text(canvas.list, canvas.fonts.regular,
-             truncated_ ? tr("First 250 matches per kind. Narrow the search.")
-                        : locale::count("%s result", "%s results", results_.size()),
-             kMargin + 24, 951, 19, theme.text_muted);
-    const ui::Hint hints[] = {{ui::Button::l1, tr("Results")},
-                              {ui::Button::r1, tr("Search and filter")},
-                              {ui::Button::cross, tr("Open")}};
-    ui::HintLayout layout;
-    layout.size = 36.0f;
-    layout.text_size = 23.0f;
-    layout.cy = kHintsY;
-    layout.item_gap = 34.0f;
-    draw_hint_row(canvas.list, canvas.fonts, hints, 3, kMargin + 24, 912, layout);
+    if (shown_.empty())
+        ui::paragraph(list, canvas.fonts.regular, empty_text(), kMargin + 24, top + 40, 27, 900,
+                      38, theme.text, 3);
+    ui::paragraph(list, canvas.fonts.regular, shared_.model.search_status(), kMargin + 24, 850, 18,
+                  900, 26, theme.text_muted, 3);
+    // No count before a search; one that may still grow says so.
+    const bool asked = !shared_.model.query().empty();
+    const std::string footer =
+        truncated_ ? std::string(tr("First 250 matches per kind. Narrow the search."))
+        : !asked   ? std::string()
+        : shared_.model.search_loading()
+            ? locale::count("%s result so far", "%s results so far", shown_.size())
+            : locale::count("%s result", "%s results", shown_.size());
+    ui::text(list, canvas.fonts.regular, footer, kMargin + 24, 951, 19, theme.text_muted);
 }
 
 } // namespace ptv
