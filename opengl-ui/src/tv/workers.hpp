@@ -137,13 +137,15 @@ enum class JobClass : std::uint8_t
     remove_files,
     source_check,
     preview,
-    image,
+    art,
     recording,
     portal_link,
     share,
     free,
     count,
 };
+// Art jobs (ArtService, and Model's admission): at most kArtJobs not let go, kArtLiveJobs alive.
+inline constexpr unsigned kArtJobs = 3, kArtLiveJobs = 4;
 // finish: runs on. interrupt: saves end early, the old file stays. cancel: let go.
 enum class OnClose : std::uint8_t
 {
@@ -390,10 +392,22 @@ class Scheduler
     }
     // Live threads: jobs and the free worker.
     unsigned alive() const;
+    // Job threads of the class, until each has let go of its job.
+    unsigned alive(JobClass job_class) const;
     // Job threads of the classes with `flag`, until each has let go of its job (~Job included).
     unsigned alive_with(bool ClassInfo::*flag) const;
     // The live threads by name, for the log: "ptv-vod x2, ptv-free".
     std::string alive_names() const;
+    // Bytes jobs reserve until they end (an art job's download, decode and output), any thread:
+    // what ending them could free, for the player's start.
+    const std::shared_ptr<std::atomic<std::size_t>> &reserve_counter() const
+    {
+        return reserved_;
+    }
+    std::size_t reserved_bytes() const
+    {
+        return reserved_->load(std::memory_order_relaxed);
+    }
     struct Stats
     {
         unsigned queued, running, stopping, saving, alive;
@@ -442,6 +456,8 @@ class Scheduler
     template <class Test> unsigned count_started(Test test) const;
     Policy *policy_;
     std::shared_ptr<Core> core_;
+    std::shared_ptr<std::atomic<std::size_t>> reserved_ =
+        std::make_shared<std::atomic<std::size_t>>(0);
     std::vector<std::shared_ptr<Job>> queue_;
     std::vector<std::weak_ptr<Job>> active_; // weak: ~Job runs on its thread, not here
     std::uint64_t sequence_ = 0;

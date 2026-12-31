@@ -19,6 +19,14 @@ enum class ArtRole : std::uint8_t
     logo,         // a channel logo
 };
 
+// Which pictures come first: the focused one, then what is in view, then the page ahead.
+enum class ArtPriority : std::uint8_t
+{
+    focused,
+    visible,
+    prefetch,
+};
+
 // The TMDB image size for a role; empty for a logo, which is never rewritten.
 std::string_view tmdb_size(ArtRole role);
 

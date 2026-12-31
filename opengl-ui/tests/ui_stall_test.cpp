@@ -6,7 +6,7 @@
 #include "ui_thread_check.hpp"
 #include "iptv_store.h"
 #include "tv/diag.hpp"
-#include "tv/images.hpp"
+#include "tv/art_service.hpp"
 #include "tv/model.hpp"
 #include "tv/parental.hpp"
 #include "tv/portal.hpp"
@@ -582,17 +582,17 @@ TEST_F(UiStall, ClearingImagesDoesNotWaitForADownload)
     ASSERT_TRUE(model.open());
     const std::string url = "https://logos.invalid/held.png";
     reply(url, "not a picture");
-    ptv::ImageCache cache;
+    ptv::ArtService cache;
     unsigned uploads = 0;
-    cache.configure(
+    cache.resume(
         [&](const ptv::ImagePixels &)
         {
             ++uploads;
             return 1u;
         },
         [](std::uint32_t) {}, &model.jobs());
-    host::hold_worker("ptv-image", host::HoldAt::start);
-    cache.update({url});
+    host::hold_worker("ptv-art", host::HoldAt::start);
+    cache.want_each({url});
     ASSERT_TRUE(hold(model));
     EXPECT_TRUE(returns_while_held([&] { cache.clear(); }));
     EXPECT_EQ(model.job_stats().stopping, 1u); // let go, still held
@@ -600,11 +600,11 @@ TEST_F(UiStall, ClearingImagesDoesNotWaitForADownload)
     ASSERT_TRUE(poll_until(model,
                            [&]
                            {
-                               cache.update({url});
+                               cache.want_each({url});
                                return model.job_stats().alive == 0;
                            }));
     EXPECT_EQ(uploads, 0u);
-    EXPECT_EQ(cache.find(url).id, 0u);
+    EXPECT_EQ(cache.find(url, ptv::ArtRole::logo).id, 0u);
     model.close();
 }
 
@@ -4154,18 +4154,17 @@ TEST_F(UiRetired, ARefreshDoesNotWaitForAPreviewOrPictureLetGo)
     ptv::LivePreview preview;
     preview.configure([](std::uint32_t, const ptv::ImagePixels &) { return 1u; },
                       [](std::uint32_t) {}, false, {}, &model.jobs());
-    ptv::ImageCache cache;
-    cache.configure([](const ptv::ImagePixels &) { return 1u; }, [](std::uint32_t) {},
-                    &model.jobs());
+    ptv::ArtService cache;
+    cache.resume([](const ptv::ImagePixels &) { return 1u; }, [](std::uint32_t) {}, &model.jobs());
     const std::string url = "https://logos.invalid/held.png";
     reply(url, "not a picture");
     const auto previewing = host::hold({"ptv-preview", "start"});
-    const auto fetching = host::hold({"ptv-image", "start"});
+    const auto fetching = host::hold({"ptv-art", "start"});
     ptv::PlayRequest request;
     request.channel_id = "one";
     request.urls = {"https://stream.invalid/1.ts"};
     preview.update(request, 1.2f);
-    cache.update({url});
+    cache.want_each({url});
     ASSERT_TRUE(poll_until(model, [&] { return host::held(previewing) && host::held(fetching); }));
     preview.clear();
     cache.clear();
@@ -4181,7 +4180,7 @@ TEST_F(UiRetired, ARefreshDoesNotWaitForAPreviewOrPictureLetGo)
     ASSERT_TRUE(poll_until(model,
                            [&]
                            {
-                               cache.update({});
+                               cache.want_each({});
                                return !model.refreshing() && model.job_stats().alive == 0;
                            }));
     host::set_preview(false);
@@ -4198,42 +4197,35 @@ TEST_F(UiRetired, APictureNotFetchedIsFetchedAgainAtOnce)
     ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
     const std::string url = "https://logos.invalid/held.png";
     reply(url, "not a picture");
-    ptv::ImageCache cache;
-    cache.configure([](const ptv::ImagePixels &) { return 1u; }, [](std::uint32_t) {},
-                    &model.jobs());
-    const auto fetches = [] { return threads_named("ptv-image"); };
-    // Scrolled away, then back.
-    auto held = host::hold({"ptv-image", "start"});
-    cache.update({url});
-    ASSERT_TRUE(poll_until(model, [&] { return host::held(held); }));
-    cache.update({});
-    cache.update({url});
-    EXPECT_EQ(fetches(), 1); // one fetch at a time: the next waits for the one let go
-    host::release(held);
-    held = host::hold({"ptv-image", "start"});
-    ASSERT_TRUE(poll_until(model,
-                           [&]
-                           {
-                               cache.update({url});
-                               return host::held(held);
-                           }));
+    ptv::ArtService cache;
+    cache.resume([](const ptv::ImagePixels &) { return 1u; }, [](std::uint32_t) {}, &model.jobs());
+    const auto fetches = [] { return threads_named("ptv-art"); };
+    // Scrolled away, then back: the one let go is not waited for.
+    const auto first = host::hold({"ptv-art", "start"});
+    cache.want_each({url});
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(first); }));
+    cache.want_each({});
+    auto held = host::hold({"ptv-art", "start"});
+    cache.want_each({url});
     EXPECT_EQ(fetches(), 2);
+    ASSERT_TRUE(poll_until(model, [&] { return host::held(held); }));
+    host::release(first);
     // Cut by close().
     model.close();
     host::release(held);
     ASSERT_TRUE(poll_until(model,
                            [&]
                            {
-                               cache.update({url});
+                               cache.want_each({url});
                                return model.job_stats().alive == 0;
                            }));
     EXPECT_EQ(fetches(), 2); // closed: not let in
     ASSERT_TRUE(model.open());
-    held = host::hold({"ptv-image", "start"});
+    held = host::hold({"ptv-art", "start"});
     ASSERT_TRUE(poll_until(model,
                            [&]
                            {
-                               cache.update({url});
+                               cache.want_each({url});
                                return host::held(held);
                            }));
     EXPECT_EQ(fetches(), 3);
@@ -4241,14 +4233,98 @@ TEST_F(UiRetired, APictureNotFetchedIsFetchedAgainAtOnce)
     ASSERT_TRUE(poll_until(model,
                            [&]
                            {
-                               cache.update({url});
+                               cache.want_each({url});
                                return model.job_stats().alive == 0;
                            }));
     // Tried: not again for a while.
-    cache.update({url});
+    cache.want_each({url});
     polls(model);
     EXPECT_EQ(fetches(), 3);
     model.close();
+}
+
+// 3m: the art service lets its jobs go and never waits for one, from want() to teardown.
+TEST_F(UiRetired, ArtNeverJoinsOnTheUiThread)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    const std::string one = "https://logos.invalid/one.png", two = "https://logos.invalid/two.png";
+    reply(one, "not a picture");
+    reply(two, "not a picture");
+    {
+        ptv::ArtService art;
+        const auto resume = [&] {
+            art.resume([](const ptv::ImagePixels &) { return 1u; }, [](std::uint32_t) {},
+                       &model.jobs());
+        };
+        resume();
+        const auto held = host::hold({"ptv-art", "network.transfer"});
+        art.want_each({one, two});
+        ASSERT_TRUE(poll_until(model, [&] { return host::held(held); }));
+        art.want_each({two});
+        art.suspend();
+        resume();
+        art.want_each({one});
+        art.clear();
+        art.suspend();
+        host::release(held);
+    }
+    ASSERT_TRUE(poll_until(model, [&] { return model.job_stats().alive == 0; }));
+    model.close();
+}
+
+// 3m: art jobs let go at the player's start reserve their download, decode and output; the
+// player waits for them only while the heap is short and ending them would make the room.
+TEST_F(UiRetired, PlayerStartWithArtJobsInFlight)
+{
+    small_lists();
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    ASSERT_TRUE(poll_until(model, [&] { return idle(model); }));
+    ptv::ArtService art;
+    art.resume([](const ptv::ImagePixels &) { return 1u; }, [](std::uint32_t) {}, &model.jobs());
+    std::vector<ptv::ArtWant> wants;
+    std::vector<unsigned> holds;
+    for (int i = 0; i < 3; ++i)
+    {
+        wants.emplace_back("https://logos.invalid/" + std::to_string(i) + ".png");
+        reply(wants.back().url, "\xff\xd8\xff" + std::string(64 * 1024, 'x')); // a JPEG's start
+        holds.push_back(host::hold({"ptv-art", "decode"}));
+    }
+    art.want_each(wants);
+    ASSERT_TRUE(poll_until(model,
+                           [&] {
+                               return std::all_of(holds.begin(), holds.end(),
+                                                  [](unsigned h) { return host::held(h); });
+                           }));
+    EXPECT_EQ(art.bytes(), 3 * ptv::ArtService::kJobReserveBytes); // reserved at their start
+    art.suspend();                                                 // the App goes
+    model.close();
+    EXPECT_EQ(model.job_stats().stopping, 3u);
+    constexpr std::size_t kGiB = 1024u * 1024u * 1024u, kMiB = 1024u * 1024u;
+    EXPECT_EQ(model.jobs().reserved_bytes(), 3 * ptv::ArtService::kJobReserveBytes);
+    const auto quick = [&]
+    {
+        const auto from = Clock::now();
+        const bool ready = model.settle_for_player(2000);
+        return ready && Clock::now() - from < std::chrono::milliseconds(500);
+    };
+    // Short, and ending them would make the room: waited for.
+    host::set_heap(kGiB - 350 * kMiB, kGiB);
+    EXPECT_FALSE(model.settle_for_player(50));
+    // Short by more than they reserved: no use waiting.
+    host::set_heap(kGiB - 300 * kMiB, kGiB);
+    EXPECT_TRUE(quick());
+    host::set_heap(100 * kMiB, kGiB); // room
+    EXPECT_TRUE(quick());
+    for (const auto h : holds)
+        EXPECT_TRUE(host::held(h));
+    for (const auto h : holds)
+        host::release(h);
+    ASSERT_TRUE(soon([&] { return model.job_stats().alive == 0; }));
+    EXPECT_EQ(art.bytes(), 0u);
 }
 
 // 1h, S3: quitting reaches a portal link's request, let go or not, until it has ended.

@@ -173,9 +173,10 @@ class Model final : private jobs::Policy
     // What close() let go, taken in once it has ended: the lists it cut are queued again once.
     // Never waits; true once nothing close() cut is alive. open() and poll() call it too.
     bool settle();
-    // Before the player: settles until no job with big results or a decoder is alive, or the heap
-    // has kPlayerNeed free, or `budget_ms` has gone by. No menu frame is drawn meanwhile. False
-    // when the budget ran out.
+    // Before the player: settles until no decoder is alive and no job with big results, nor an
+    // art job whose reserve would make kPlayerNeed free, or until the heap has kPlayerNeed free
+    // with no decoder, or `budget_ms` has gone by. No
+    // menu frame is drawn meanwhile. False when the budget ran out.
     bool settle_for_player(unsigned budget_ms = 3000);
     // After an address failed. again: its decoder would not open before its first picture while
     // one settle_for_player() left open was alive, and that one has ended within 250 ms: the

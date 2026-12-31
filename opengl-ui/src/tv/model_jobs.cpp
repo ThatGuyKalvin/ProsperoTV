@@ -133,6 +133,13 @@ jobs::Admit Model::admit(const jobs::Job &job, const jobs::View &view)
                        0
                    ? Admit::start
                    : Admit::wait;
+    case JobClass::art:
+        // ArtService's own limits.
+        return view.running(JobClass::art) < jobs::kArtJobs &&
+                       view.running(JobClass::art) + view.stopping(JobClass::art) <
+                           jobs::kArtLiveJobs
+                   ? Admit::start
+                   : Admit::wait;
     case JobClass::remove_files:
         // Nothing alive has a file of the source, a refresh let go before its save included.
         return view.touching(job.files().front()) == 0 ? Admit::start : Admit::wait;

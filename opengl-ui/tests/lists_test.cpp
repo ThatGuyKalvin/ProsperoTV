@@ -184,11 +184,11 @@ TEST(Lists, OnlyVisibleRowsAndOnePageAreShaped)
 }
 
 // The art's order: the focus, the rows in view, the row each side, the page ahead.
-std::vector<std::size_t> art_indices(const std::vector<std::string> &urls)
+std::vector<std::size_t> art_indices(const std::vector<ptv::widgets::ArtAsk> &asks)
 {
     std::vector<std::size_t> indices;
-    for (const auto &url : urls)
-        indices.push_back(std::stoul(url.substr(url.rfind('/') + 1)));
+    for (const auto &ask : asks)
+        indices.push_back(std::stoul(ask.url.substr(ask.url.rfind('/') + 1)));
     return indices;
 }
 
@@ -226,6 +226,13 @@ TEST(Lists, ArtIsAskedOnlyForVisibleAndPrefetch)
                                                span(30010, 30015),
                                                span(30015, 30025)}));
     // Paging back: the page ahead is the one above.
+    // Its priorities: the focus, the rows in view, then the rest ahead of time.
+    const auto asks = grid.art();
+    for (std::size_t i = 0; i < asks.size(); ++i)
+        EXPECT_EQ(asks[i].priority, i == 0   ? ptv::ArtPriority::focused
+                                    : i < 10 ? ptv::ArtPriority::visible
+                                             : ptv::ArtPriority::prefetch)
+            << i;
     hui::ui::Feedback feedback;
     grid.handle(pressed(Action::jump_prev), feedback);
     grid.update(kDt, true);
@@ -275,6 +282,15 @@ TEST(Grid, APageGlideKeepsThePageItLeaves)
             if (cell.y + cell.h > view.y + 10.0f && cell.y < view.y + view.h - 10.0f)
                 EXPECT_NE(grid.row(static_cast<std::size_t>(i)), nullptr)
                     << "frame " << frame << " cell " << i;
+        }
+        // What the glide shows is asked for as if in view.
+        for (const auto &ask : grid.art())
+        {
+            const auto index = std::stoul(ask.url.substr(ask.url.rfind('/') + 1));
+            const hui::gfx::Rect cell = grid.cell_rect(static_cast<int>(index));
+            if (cell.y + cell.h > view.y + 10.0f && cell.y < view.y + view.h - 10.0f)
+                EXPECT_NE(ask.priority, ptv::ArtPriority::prefetch)
+                    << "frame " << frame << " cell " << index;
         }
         grid.update(kDt, false);
         grid.fetch(titles);

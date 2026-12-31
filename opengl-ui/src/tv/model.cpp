@@ -509,7 +509,13 @@ bool Model::settle_for_player(unsigned budget_ms)
         const auto live = platform::heap_live_bytes();
         const auto capacity = platform::heap_capacity_bytes();
         const bool room = capacity > live && capacity - live >= kPlayerNeed;
-        const bool big = jobs_.alive_with(&jobs::ClassInfo::big_results) != 0 || jobs_.freeing();
+        // Art jobs let go hold at most what they reserved: waited for only while ending them
+        // could make the room, as big results are while the heap is short.
+        const bool art = jobs_.alive(jobs::JobClass::art) != 0 &&
+                         capacity + jobs_.reserved_bytes() > live &&
+                         capacity + jobs_.reserved_bytes() - live >= kPlayerNeed;
+        const bool big =
+            jobs_.alive_with(&jobs::ClassInfo::big_results) != 0 || jobs_.freeing() || art;
         if (jobs_.alive_with(&jobs::ClassInfo::decoder) == 0 && (!big || room))
         {
             ready = true;

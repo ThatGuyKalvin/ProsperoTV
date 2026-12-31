@@ -348,6 +348,7 @@ App::App(Model &model, UiSession &session, const ui::Fonts &fonts, std::uint32_t
 App::~App()
 {
     text_.cancel_all();
+    shared_.art.suspend();
     shared_.session.detach();
 }
 
@@ -1436,7 +1437,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
         vod_.update(dt);
     if (tabs_.active() == kHome)
         home_.update();
-    shared_.images.update(browsing()                ? browse_.image_urls()
+    shared_.art.want_each(browsing()                ? browse_.image_urls()
                           : tabs_.active() == kVod  ? vod_.image_urls()
                           : tabs_.active() == kHome ? home_.image_urls()
                                                     : std::vector<ArtWant>{});
@@ -1760,7 +1761,7 @@ void App::draw_tuning(Frame &frame, const std::string &channel_id, float t,
                 tone::black.with_alpha(0.55f));
     if (channel)
         draw_channel_art(list, fonts, kTuningArt, theme.radius_card, *channel,
-                         shared_.images.find(channel->tvg_logo));
+                         shared_.art.find(channel->tvg_logo, ArtRole::logo));
     list.pop_transform();
 
     // What is opening.

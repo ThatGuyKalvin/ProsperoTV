@@ -8,7 +8,7 @@
 #include "tv/model.hpp"
 #include "tv/settings.hpp"
 #include "tv/theme.hpp"
-#include "tv/images.hpp"
+#include "tv/art_service.hpp"
 #include "tv/preview.hpp"
 #include "tv/ui_session.hpp"
 #include "tv/widgets/focus.hpp"
@@ -23,7 +23,7 @@ struct Shared : UiContext
 {
     Shared(Model &the_model, UiSession &the_session, const ui::Fonts &the_fonts,
            const Settings &the_settings)
-        : UiContext(the_fonts, dusk()), model(the_model), session(the_session)
+        : UiContext(the_fonts, dusk()), model(the_model), session(the_session), art(the_session.art)
     {
         set_settings(the_settings);
     }
@@ -38,6 +38,7 @@ struct Shared : UiContext
 
     Model &model;
     UiSession &session;
+    ArtService &art; // session.art
     Settings settings;
     // False while the tab bar, search or a layer has the focus: the screen shows no ring.
     bool screen_focused = true;
@@ -46,7 +47,6 @@ struct Shared : UiContext
     // The app-drawn rings fade in as the focus arrives (widgets/focus.hpp).
     FocusPop focus_pop;
     ui::ToastStack toasts;
-    ImageCache images;
     LivePreview preview;
 };
 

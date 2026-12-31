@@ -55,7 +55,8 @@ settings            ui      # interface choices (audit 1.4: "UI settings")
 language_codes      ui      # track menus' language names
 remote_input        ui      # phone buttons as menu input
 tv_remote_input     ui      # HDMI remote as menu input
-images              ui      # ImageCache uploads textures
+images              ui      # ImageCache, the art service's old name (until 3o)
+art_service         ui      # art jobs on the scheduler, textures within a budget
 preview             ui      # LivePreview draws into a texture
 
 kit                 widgets # the kit bundle: short names, Frame, the screen's metrics
@@ -111,6 +112,7 @@ guide               domain  # whole file: programmes, with their SQLite file for
 art_url             domain  # which address to fetch for a picture's role
 art_decode          domain  # a picture decoded to its role's box, within fixed memory
 art_pixels          domain  # ImagePixels
+art_port            domain  # the disk behind the art jobs; 3n implements it
 
 platform            infra
 workers             infra   # jobs, CacheGate

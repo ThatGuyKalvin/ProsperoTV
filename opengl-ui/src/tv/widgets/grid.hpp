@@ -67,7 +67,7 @@ class Grid
         return window_;
     }
     // Art in the window's order (Window::art): nothing outside it.
-    std::vector<std::string> art() const
+    std::vector<ArtAsk> art() const
     {
         return window_.art();
     }

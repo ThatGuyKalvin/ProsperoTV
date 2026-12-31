@@ -116,7 +116,10 @@ std::vector<ArtWant> HomeScreen::image_urls() const
              ++row)
             if (!rows_[column][row].logo.empty())
                 result.emplace_back(rows_[column][row].logo,
-                                    rows_[column][row].on_demand ? ArtRole::poster : ArtRole::logo);
+                                    rows_[column][row].on_demand ? ArtRole::poster : ArtRole::logo,
+                                    int(column) == column_ && row == focus_[column]
+                                        ? ArtPriority::focused
+                                        : ArtPriority::visible);
     return result;
 }
 void HomeScreen::draw(ui::Canvas &canvas) const
@@ -156,7 +159,8 @@ void HomeScreen::draw(ui::Canvas &canvas) const
             list.rounded_rect({x, y, 552, 112}, 15, kWhite.with_alpha(selected ? .12f : .035f));
             if (selected)
                 list.rounded_rect({x + 7, y + 14, 5, 84}, 2, tone::accent);
-            const auto image = shared_.images.find(item.logo);
+            const auto image =
+                shared_.art.find(item.logo, item.on_demand ? ArtRole::poster : ArtRole::logo);
             if (image.id)
             {
                 const float scale = std::min(60.f / image.width, 68.f / image.height);

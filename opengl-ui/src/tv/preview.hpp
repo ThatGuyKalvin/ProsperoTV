@@ -2,7 +2,7 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "tv/images.hpp"
+#include "tv/art_service.hpp"
 #include "tv/play_request.hpp"
 #include "tv/preview_decode.hpp"
 #include "iptv_native_backend.h"
@@ -48,7 +48,7 @@ class LivePreview
     LivePreview(const LivePreview &) = delete;
     LivePreview &operator=(const LivePreview &) = delete;
     // Null jobs: a scheduler of its own (tests), which ~LivePreview waits for.
-    void configure(Upload upload, ImageCache::Release release, bool multiview = false,
+    void configure(Upload upload, ArtService::Release release, bool multiview = false,
                    std::function<bool()> permit_start = {}, jobs::Scheduler *jobs = nullptr);
     bool running() const;
     void update(std::optional<PlayRequest> request, float dt);
@@ -80,7 +80,7 @@ class LivePreview
     std::unique_ptr<jobs::Scheduler> own_;
     std::function<bool()> permit_start_;
     Upload upload_;
-    ImageCache::Release release_;
+    ArtService::Release release_;
     ImageTexture texture_;
     std::optional<PlayRequest> wanted_;
     std::string playing_; // the channel job_ shows

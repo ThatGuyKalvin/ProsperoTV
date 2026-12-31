@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/art_fetch.hpp"
 #include "tv/art_url.hpp"
-#include "tv/images.hpp"
+#include "tv/art_service.hpp"
 #include "host_platform.hpp"
 
 #include <gtest/gtest.h>
@@ -250,16 +250,16 @@ TEST_F(ArtFetch, A404OnTheRewriteFallsBackOnceAndCachesUnderTheOriginal)
     // In the cache: the picture is kept under the original, and the rewrite's not_found sends
     // the next lookup straight to the original.
     unsigned uploads = 0;
-    ptv::ImageCache cache;
-    cache.configure([&](const ptv::ImagePixels &) { return ++uploads; }, [](std::uint32_t) {});
+    ptv::ArtService cache;
+    cache.resume([&](const ptv::ImagePixels &) { return ++uploads; }, [](std::uint32_t) {});
     const auto shown = [&]
     {
-        for (int wait = 0; wait < 500 && cache.find(original).id == 0; ++wait)
+        for (int wait = 0; wait < 500 && cache.find(original, ArtRole::poster).id == 0; ++wait)
         {
-            cache.update({{original, ArtRole::poster}});
+            cache.want_each({{original, ArtRole::poster}});
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        return cache.find(original).id != 0;
+        return cache.find(original, ArtRole::poster).id != 0;
     };
     const auto before = host::art_connections().urls.size();
     ASSERT_TRUE(shown());
@@ -267,7 +267,7 @@ TEST_F(ArtFetch, A404OnTheRewriteFallsBackOnceAndCachesUnderTheOriginal)
     ASSERT_EQ(urls.size(), before + 2);
     EXPECT_EQ(urls[before], rewritten);
     EXPECT_EQ(urls[before + 1], original);
-    EXPECT_EQ(cache.find(rewritten).id, 0u);
+    EXPECT_EQ(cache.find(rewritten, ArtRole::poster).id, 0u);
     cache.clear();
     ASSERT_TRUE(shown());
     urls = host::art_connections().urls;
@@ -563,21 +563,22 @@ TEST_F(ArtFetch, TheCacheWaitsOutEachFailureAndShowsPostersAtTheirSize)
     const std::string logo = std::string(kArt) + "/logo.png";
     serve(logo, png_picture(16, 16));
     unsigned uploads = 0;
-    ptv::ImageCache cache;
-    cache.configure([&](const ptv::ImagePixels &) { return ++uploads; }, [](std::uint32_t) {});
+    ptv::ArtService cache;
+    cache.resume([&](const ptv::ImagePixels &) { return ++uploads; }, [](std::uint32_t) {});
     const std::vector<ptv::ArtWant> wants{{poster, ArtRole::poster}, dead, logo};
-    for (int wait = 0; wait < 1000 && (cache.find(poster).id == 0 || cache.find(logo).id == 0);
+    for (int wait = 0; wait < 1000 && (cache.find(poster, ArtRole::poster).id == 0 ||
+                                       cache.find(logo, ArtRole::logo).id == 0);
          ++wait)
     {
-        cache.update(wants);
+        cache.want_each(wants);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    EXPECT_NE(cache.find(poster).id, 0u);
-    EXPECT_NE(cache.find(logo).id, 0u);
+    EXPECT_NE(cache.find(poster, ArtRole::poster).id, 0u);
+    EXPECT_NE(cache.find(logo, ArtRole::logo).id, 0u);
     // The 404 is not asked for again within the day, however often the screen asks.
     for (int i = 0; i < 50; ++i)
     {
-        cache.update(wants);
+        cache.want_each(wants);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const auto urls = host::art_connections().urls;
@@ -590,22 +591,22 @@ TEST_F(ArtFetch, TheCacheWaitsOutEachFailureAndShowsPostersAtTheirSize)
 namespace
 {
 using Uploads = unsigned;
-void configure(ptv::ImageCache &cache, Uploads &uploads, Uploads &released)
+void configure(ptv::ArtService &cache, Uploads &uploads, Uploads &released)
 {
-    cache.configure([&](const ptv::ImagePixels &) { return ++uploads; },
-                    [&](std::uint32_t) { ++released; });
+    cache.resume([&](const ptv::ImagePixels &) { return ++uploads; },
+                 [&](std::uint32_t) { ++released; });
 }
 // Asks for `wants` each millisecond until `done` or a second has passed.
 template <class Done>
-void ask(ptv::ImageCache &cache, const std::vector<ptv::ArtWant> &wants, Done done)
+void ask(ptv::ArtService &cache, const std::vector<ptv::ArtWant> &wants, Done done)
 {
     for (int wait = 0; wait < 1000 && !done(); ++wait)
     {
-        cache.update(wants);
+        cache.want_each(wants);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
-void ask_times(ptv::ImageCache &cache, const std::vector<ptv::ArtWant> &wants, int times)
+void ask_times(ptv::ArtService &cache, const std::vector<ptv::ArtWant> &wants, int times)
 {
     int asked = 0;
     ask(cache, wants, [&] { return ++asked > times; });
@@ -614,7 +615,13 @@ long image_jobs()
 {
     const auto passed = host::checkpoints_passed();
     return std::count_if(passed.begin(), passed.end(), [](const host::Pass &pass)
-                         { return pass.job == "ptv-image" && pass.point == "start"; });
+                         { return pass.job == "ptv-art" && pass.point == "start"; });
+}
+long smaller_passes()
+{
+    const auto passed = host::checkpoints_passed();
+    return std::count_if(passed.begin(), passed.end(), [](const host::Pass &pass)
+                         { return pass.job == "ptv-art" && pass.point == "network.smaller"; });
 }
 long requests_of(const std::string &url)
 {
@@ -631,7 +638,7 @@ TEST_F(ArtFetch, TheCacheDownloadsNoMoreThanTheDecoderTakes)
     serve(big, jpeg_like(5 * mib));
     serve(broken, jpeg_like(3 * mib));
     Uploads uploads = 0, released = 0;
-    ptv::ImageCache cache;
+    ptv::ArtService cache;
     configure(cache, uploads, released);
     ask(cache, {big}, [&] { return cache.failures().find(big) != nullptr; });
     ASSERT_NE(cache.failures().find(big), nullptr);
@@ -701,7 +708,7 @@ TEST_F(ArtFetch, ABlockedRewriteIsNotFetchedAndDoesNotFallBack)
         serve(rewritten, png_picture(20, 30));
         host::set_host_status("https://image.tmdb.org", status);
         Uploads uploads = 0, released = 0;
-        ptv::ImageCache cache;
+        ptv::ArtService cache;
         configure(cache, uploads, released);
         const std::vector<ptv::ArtWant> wants{{poster, ArtRole::poster}};
         ask(cache, wants, [&] { return cache.failures().find(rewritten) != nullptr; });
@@ -711,8 +718,8 @@ TEST_F(ArtFetch, ABlockedRewriteIsNotFetchedAndDoesNotFallBack)
         // Once its wait is over, the rewrite is asked for again, and shows.
         host::set_host_status("https://image.tmdb.org", 0);
         host::set_unix_time(1000 + 600);
-        ask(cache, wants, [&] { return cache.find(poster).id != 0; });
-        EXPECT_NE(cache.find(poster).id, 0u) << status;
+        ask(cache, wants, [&] { return cache.find(poster, ArtRole::poster).id != 0; });
+        EXPECT_NE(cache.find(poster, ArtRole::poster).id, 0u) << status;
         EXPECT_EQ(requests_of(rewritten), 2) << status;
         EXPECT_EQ(requests_of(poster), 0) << status;
     }
@@ -721,7 +728,8 @@ TEST_F(ArtFetch, ABlockedRewriteIsNotFetchedAndDoesNotFallBack)
 TEST_F(ArtFetch, ATextureIsEvictedOnlyForAPictureThatArrived)
 {
     Uploads uploads = 0, released = 0;
-    ptv::ImageCache cache;
+    // 64 logos of 8x8, and the pixels of the one in view.
+    ptv::ArtService cache(65 * 8 * 8 * 4);
     configure(cache, uploads, released);
     const auto logo = std::string(kArt) + "/logo.png";
     serve(logo, png_picture(8, 8));
@@ -730,8 +738,8 @@ TEST_F(ArtFetch, ATextureIsEvictedOnlyForAPictureThatArrived)
     {
         const auto url = "https://more.example.test/logo.png?" + std::to_string(i);
         serve(url, png_picture(8, 8));
-        ask(cache, {url}, [&] { return cache.find(url).id != 0; });
-        ASSERT_NE(cache.find(url).id, 0u) << i;
+        ask(cache, {url}, [&] { return cache.find(url, ArtRole::logo).id != 0; });
+        ASSERT_NE(cache.find(url, ArtRole::logo).id, 0u) << i;
         shown.push_back(url);
     }
     // A failed fetch makes no room.
@@ -740,28 +748,33 @@ TEST_F(ArtFetch, ATextureIsEvictedOnlyForAPictureThatArrived)
     ask_times(cache, {dead}, 5);
     EXPECT_EQ(released, 0u);
     for (const auto &url : shown)
-        EXPECT_NE(cache.find(url).id, 0u) << url;
+        EXPECT_NE(cache.find(url, ArtRole::logo).id, 0u) << url;
     // A picture that arrives takes the oldest one's place.
-    ask(cache, {logo}, [&] { return cache.find(logo).id != 0; });
-    EXPECT_NE(cache.find(logo).id, 0u);
+    ask(cache, {logo}, [&] { return cache.find(logo, ArtRole::logo).id != 0; });
+    EXPECT_NE(cache.find(logo, ArtRole::logo).id, 0u);
     EXPECT_EQ(released, 1u);
-    EXPECT_EQ(cache.find(shown.front()).id, 0u);
-    // One that arrives with every picture in view takes no place, and waits.
+    EXPECT_EQ(cache.find(shown.front(), ArtRole::logo).id, 0u);
+    // With every picture in view, the one free place goes to one of two that arrive; the other
+    // takes no place, and waits.
     shown.erase(shown.begin());
-    const auto late = std::string(kArt) + "/late.png";
+    const auto late = std::string(kArt) + "/late.png", later = std::string(kArt) + "/later.png";
     serve(late, png_picture(8, 8));
+    serve(later, png_picture(8, 8));
     host::set_network(true, "", 50);
     std::vector<ptv::ArtWant> wants(shown.begin(), shown.end());
     wants.emplace_back(late);
-    cache.update(wants); // the logo is out of view: the fetch starts
+    wants.emplace_back(later);
+    cache.want_each(wants); // the logo is out of view, its pixels dropped: the fetches start
     wants.emplace_back(logo);
     ask_times(cache, wants, 200);
     EXPECT_EQ(requests_of(late), 1);
-    EXPECT_EQ(cache.find(late).id, 0u);
+    EXPECT_EQ(requests_of(later), 1);
+    EXPECT_EQ(
+        (cache.find(late, ArtRole::logo).id != 0) + (cache.find(later, ArtRole::logo).id != 0), 1);
     EXPECT_EQ(released, 1u);
-    EXPECT_NE(cache.find(logo).id, 0u);
+    EXPECT_NE(cache.find(logo, ArtRole::logo).id, 0u);
     for (const auto &url : shown)
-        EXPECT_NE(cache.find(url).id, 0u) << url;
+        EXPECT_NE(cache.find(url, ArtRole::logo).id, 0u) << url;
 }
 
 TEST_F(ArtFetch, AnUnsizedBodyThatDoesNotDecodeIsTransientOnce)
@@ -771,7 +784,7 @@ TEST_F(ArtFetch, AnUnsizedBodyThatDoesNotDecodeIsTransientOnce)
     serve(url, jpeg_like(100));
     serve(sized, jpeg_like(100));
     Uploads uploads = 0, released = 0;
-    ptv::ImageCache cache;
+    ptv::ArtService cache;
     configure(cache, uploads, released);
     ask(cache, {sized}, [&] { return cache.failures().find(sized) != nullptr; });
     ASSERT_NE(cache.failures().find(sized), nullptr);
@@ -795,8 +808,8 @@ TEST_F(ArtFetch, AHeaderStillOfAboutOnePointFiveMbGetsAPicture)
     EXPECT_LT(bytes.size(), 2500u * 1000u);
     serve(tmdb("original", "still.jpg"), bytes);
     int width = 0, height = 0;
-    ptv::ImageCache cache;
-    cache.configure(
+    ptv::ArtService cache;
+    cache.resume(
         [&](const ptv::ImagePixels &pixels)
         {
             width = pixels.width;
@@ -804,8 +817,9 @@ TEST_F(ArtFetch, AHeaderStillOfAboutOnePointFiveMbGetsAPicture)
             return 1u;
         },
         [](std::uint32_t) {});
-    ask(cache, {{asked, ArtRole::still_header}}, [&] { return cache.find(asked).id != 0; });
-    EXPECT_NE(cache.find(asked).id, 0u);
+    ask(cache, {{asked, ArtRole::still_header}},
+        [&] { return cache.find(asked, ArtRole::still_header).id != 0; });
+    EXPECT_NE(cache.find(asked, ArtRole::still_header).id, 0u);
     EXPECT_EQ(width, 480);
     EXPECT_EQ(height, 270);
     EXPECT_EQ(requests_of(tmdb("original", "still.jpg")), 1);
@@ -835,20 +849,21 @@ TEST_F(ArtFetch, AHeaderStillTooLargeFallsBackToTheRowSizeOnce)
         serve(tmdb("original", file), original);
         serve(tmdb("w300", file), png_picture(30, 17));
         Uploads uploads = 0, released = 0;
-        ptv::ImageCache cache;
+        ptv::ArtService cache;
         configure(cache, uploads, released);
         const std::vector<ptv::ArtWant> wants{{asked, ArtRole::still_header}};
-        const auto jobs_before = image_jobs();
-        ask(cache, wants, [&] { return cache.find(asked).id != 0; });
-        EXPECT_NE(cache.find(asked).id, 0u) << file;
+        const auto jobs_before = image_jobs(), smaller_before = smaller_passes();
+        ask(cache, wants, [&] { return cache.find(asked, ArtRole::still_header).id != 0; });
+        EXPECT_NE(cache.find(asked, ArtRole::still_header).id, 0u) << file;
         EXPECT_EQ(image_jobs() - jobs_before, 1) << file; // the fallback is in the same job
+        EXPECT_EQ(smaller_passes() - smaller_before, 1) << file; // after its own checkpoint
         ASSERT_NE(cache.failures().find(tmdb("original", file)), nullptr) << file;
         EXPECT_EQ(requests_of(tmdb("original", file)), 1) << file;
         EXPECT_EQ(requests_of(tmdb("w300", file)), 1) << file;
         // Asked again, it goes straight to w300.
         cache.clear();
-        ask(cache, wants, [&] { return cache.find(asked).id != 0; });
-        EXPECT_NE(cache.find(asked).id, 0u) << file;
+        ask(cache, wants, [&] { return cache.find(asked, ArtRole::still_header).id != 0; });
+        EXPECT_NE(cache.find(asked, ArtRole::still_header).id, 0u) << file;
         EXPECT_EQ(requests_of(tmdb("original", file)), 1) << file;
         EXPECT_EQ(requests_of(tmdb("w300", file)), 2) << file;
     }
@@ -857,7 +872,7 @@ TEST_F(ArtFetch, AHeaderStillTooLargeFallsBackToTheRowSizeOnce)
     serve(tmdb("w342", "poster.jpg"), jpeg_like(5 * mib));
     serve(tmdb("w300", "poster.jpg"), png_picture(30, 45));
     Uploads uploads = 0, released = 0;
-    ptv::ImageCache cache;
+    ptv::ArtService cache;
     configure(cache, uploads, released);
     ask(cache, {{poster, ArtRole::poster}},
         [&] { return cache.failures().find(tmdb("w342", "poster.jpg")) != nullptr; });
@@ -873,10 +888,11 @@ TEST_F(ArtFetch, AHeaderStillThatDoesNotDecodeFallsBackToTheRowSize)
     serve(tmdb("original", "broken.jpg"), jpeg_like(100 * 1024)); // sized, and not a picture
     serve(tmdb("w300", "broken.jpg"), png_picture(30, 17));
     Uploads uploads = 0, released = 0;
-    ptv::ImageCache cache;
+    ptv::ArtService cache;
     configure(cache, uploads, released);
-    ask(cache, {{asked, ArtRole::still_header}}, [&] { return cache.find(asked).id != 0; });
-    EXPECT_NE(cache.find(asked).id, 0u);
+    ask(cache, {{asked, ArtRole::still_header}},
+        [&] { return cache.find(asked, ArtRole::still_header).id != 0; });
+    EXPECT_NE(cache.find(asked, ArtRole::still_header).id, 0u);
     ASSERT_NE(cache.failures().find(tmdb("original", "broken.jpg")), nullptr);
     EXPECT_EQ(cache.failures().find(tmdb("original", "broken.jpg"))->cls,
               FetchClass::decode_failed);
@@ -890,7 +906,7 @@ TEST_F(ArtFetch, AHeaderStillWhoseRowSizeFailsTooWaitsForBoth)
     serve(tmdb("original", "both.jpg"), jpeg_like(5 * mib));
     serve(tmdb("w300", "both.jpg"), jpeg_like(1000));
     Uploads uploads = 0, released = 0;
-    ptv::ImageCache cache;
+    ptv::ArtService cache;
     configure(cache, uploads, released);
     const std::vector<ptv::ArtWant> wants{{asked, ArtRole::still_header}};
     ask(cache, wants,
@@ -914,10 +930,11 @@ TEST_F(ArtFetch, AHeaderStillWaitingOutAPassingFailureShowsTheRowSize)
     serve(tmdb("original", "busy.jpg"), bytes_of("<html>busy</html>"));
     serve(tmdb("w300", "busy.jpg"), png_picture(30, 17));
     Uploads uploads = 0, released = 0;
-    ptv::ImageCache cache;
+    ptv::ArtService cache;
     configure(cache, uploads, released);
-    ask(cache, {{asked, ArtRole::still_header}}, [&] { return cache.find(asked).id != 0; });
-    EXPECT_NE(cache.find(asked).id, 0u);
+    ask(cache, {{asked, ArtRole::still_header}},
+        [&] { return cache.find(asked, ArtRole::still_header).id != 0; });
+    EXPECT_NE(cache.find(asked, ArtRole::still_header).id, 0u);
     EXPECT_EQ(cache.failures().find(tmdb("original", "busy.jpg"))->cls, FetchClass::transient);
     EXPECT_EQ(requests_of(tmdb("original", "busy.jpg")), 1);
     EXPECT_EQ(requests_of(tmdb("w300", "busy.jpg")), 1);
@@ -929,15 +946,15 @@ TEST_F(ArtFetch, AMissingHeaderOriginalGoesBackToTheAskedAddress)
     serve(asked, png_picture(78, 44)); // the original is not served: 404
     serve(tmdb("w300", "gone.jpg"), png_picture(30, 17));
     Uploads uploads = 0, released = 0;
-    ptv::ImageCache cache;
+    ptv::ArtService cache;
     configure(cache, uploads, released);
     const std::vector<ptv::ArtWant> wants{{asked, ArtRole::still_header}};
-    ask(cache, wants, [&] { return cache.find(asked).id != 0; });
-    EXPECT_NE(cache.find(asked).id, 0u);
+    ask(cache, wants, [&] { return cache.find(asked, ArtRole::still_header).id != 0; });
+    EXPECT_NE(cache.find(asked, ArtRole::still_header).id, 0u);
     EXPECT_EQ(cache.failures().find(tmdb("original", "gone.jpg"))->cls, FetchClass::not_found);
     cache.clear();
-    ask(cache, wants, [&] { return cache.find(asked).id != 0; });
-    EXPECT_NE(cache.find(asked).id, 0u);
+    ask(cache, wants, [&] { return cache.find(asked, ArtRole::still_header).id != 0; });
+    EXPECT_NE(cache.find(asked, ArtRole::still_header).id, 0u);
     EXPECT_EQ(requests_of(tmdb("original", "gone.jpg")), 1);
     EXPECT_EQ(requests_of(asked), 2);
     EXPECT_EQ(requests_of(tmdb("w300", "gone.jpg")), 0);

@@ -5,7 +5,7 @@
 #pragma once
 
 #include "iptv_catalog.h"
-#include "tv/images.hpp"
+#include "tv/art_service.hpp"
 #include "tv/widgets/marquee.hpp"
 #include "tv/widgets/ui_context.hpp"
 #include "ui/glyphs.hpp"

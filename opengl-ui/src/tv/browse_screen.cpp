@@ -215,8 +215,8 @@ std::vector<ArtWant> BrowseScreen::image_urls() const
 {
     // The focused channel first, then the grid's window: the rows in view and the page ahead.
     std::vector<ArtWant> urls;
-    for (std::string &url : grid_.art())
-        urls.emplace_back(std::move(url));
+    for (auto &ask : grid_.art())
+        urls.emplace_back(std::move(ask.url), ArtRole::logo, ask.priority);
     return urls;
 }
 
@@ -958,7 +958,7 @@ void BrowseScreen::draw_hero_art(ui::Canvas &canvas, const iptv::ChannelView &ch
     }
     else
         draw_channel_art(list, canvas.fonts, kHeroArt, kHeroRadius, channel,
-                         shared_.images.find(channel.tvg_logo));
+                         shared_.art.find(channel.tvg_logo, ArtRole::logo));
     list.pop_opacity();
 }
 

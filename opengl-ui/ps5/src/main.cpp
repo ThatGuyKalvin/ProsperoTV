@@ -482,7 +482,7 @@ bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *setting
                     ptv::usb_drives(mounts).size());
             }
         }
-        app.configure_images(
+        app.resume_art(
             [&renderer](const ptv::ImagePixels &pixels) {
                 return renderer.batch().create_texture(pixels.width, pixels.height,
                                                        pixels.rgba.data());
