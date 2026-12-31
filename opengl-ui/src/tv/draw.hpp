@@ -6,7 +6,9 @@
 
 #include "iptv_catalog.h"
 #include "tv/art_service.hpp"
+#include "tv/widgets/art_view.hpp"
 #include "tv/widgets/marquee.hpp"
+#include "tv/widgets/tile.hpp"
 #include "tv/widgets/menu_item.hpp"
 #include "tv/widgets/ui_context.hpp"
 #include "ui/glyphs.hpp"
@@ -52,16 +54,28 @@ ArtColors art_colors(std::string_view channel_id);
 // the shell with its screen and knobs. tv_body() is the shell's
 // place in r, for whoever puts a shadow or a light behind it.
 Rect tv_body(const Rect &r);
-void draw_channel_art(gfx::DrawList &list, const ui::Fonts &fonts, const Rect &r, float radius,
-                      const iptv::ChannelView &channel, ImageTexture image = {});
+// The set with `art` (a logo, its plate, or the missing ground) on its screen.
+void draw_tv_set(gfx::DrawList &list, const UiContext &ui, const Rect &r, float radius,
+                 const ArtColors &colors, const widgets::ArtView &art);
 // The set without a picture: rods, shell, knobs. Returns where its screen is
 // (the corner radius of a screen is 0.13 of its height).
 Rect draw_tv_shell(gfx::DrawList &list, const Rect &r, float radius, const ArtColors &colors);
-// Only the screen: the channel's ground and initials behind curved glass.
-void draw_channel_screen(gfx::DrawList &list, const ui::Fonts &fonts, const Rect &r, float radius,
-                         const iptv::ChannelView &channel, ImageTexture image = {});
-// The pair of rods of a set whose top edge is at base_y.
-void draw_antenna(gfx::DrawList &list, float cx, float base_y, float height, Color color);
+using widgets::draw_antenna;
+
+// A picture's ArtService::state as a tile shows it: its fade from now on, idle out of focus.
+widgets::ArtView art_view(const Shared &shared, const ArtState &state, ArtRole role,
+                          bool focused = true);
+// By address; none is missing at once.
+widgets::ArtView art_view(const Shared &shared, std::string_view url, ArtRole role,
+                          bool focused = true);
+// A channel's tile: its name, programme or category, picture size and logo, as the faces write
+// them. `text` keeps the words the view points into.
+struct ChannelTileText
+{
+    std::string name, meta, corner;
+};
+widgets::TileView channel_tile(const Shared &shared, const iptv::ChannelView &channel, float focus,
+                               ChannelTileText &text, const widgets::Marquee *marquee = nullptr);
 
 // The app's mark: a sun setting behind a horizon.
 void draw_mark(gfx::DrawList &list, float cx, float cy, float size);
@@ -70,12 +84,5 @@ void draw_mark(gfx::DrawList &list, float cx, float cy, float size);
 // what is behind it; inside a screen it is a tint with a hairline of light,
 // which over the soft sky reads the same.
 void draw_glass(ui::Canvas &canvas, const ui::Theme &theme, const Rect &r, float radius = -1.0f);
-
-// One channel of a grid. focus is 0..1. `marquee`: the focused tile's, its long name scrolls.
-void draw_channel_tile(ui::Canvas &canvas, const Shared &shared, const Rect &cell,
-                       const iptv::ChannelView &channel, float focus,
-                       const widgets::Marquee *marquee = nullptr);
-// The shape of a tile that has nothing to show yet.
-void draw_tile_placeholder(ui::Canvas &canvas, const Shared &shared, const Rect &cell);
 
 } // namespace ptv

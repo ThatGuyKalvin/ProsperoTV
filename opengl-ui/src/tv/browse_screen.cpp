@@ -9,6 +9,7 @@
 #include "tv/widgets/focus.hpp"
 
 #include "tv/draw.hpp"
+#include "tv/widgets/skeleton.hpp"
 #include "tv/locale_format.hpp"
 #include "tv/persisted_text.hpp"
 #include "tv/title_text.hpp"
@@ -113,7 +114,7 @@ BrowseScreen::BrowseScreen(Shared &shared) : shared_(shared), channels_(shared.m
         const Model &model = shared_.model;
         if (row == nullptr || index >= model.visible_count())
         {
-            draw_tile_placeholder(canvas, shared_, cell);
+            widgets::draw_tile_skeleton(canvas.list, cell, shared_.clock, shared_.reduce_motion);
             return;
         }
         // Only while the grid has focus: the kit fades an idle grid's focus out slowly.
@@ -121,9 +122,11 @@ BrowseScreen::BrowseScreen(Shared &shared) : shared_(shared), channels_(shared.m
             draw_focus(canvas.list, cell, kTileRadius, FocusKind::large, focus);
         const bool here = zone_ == Zone::grid && shared_.screen_focused &&
                           static_cast<int>(index) == grid_.focus();
-        draw_channel_tile(canvas, shared_, cell,
-                          model.channel(model.visible(static_cast<unsigned>(index))), focus,
-                          here ? &marquee_ : nullptr);
+        ChannelTileText text;
+        const auto view =
+            channel_tile(shared_, model.channel(model.visible(static_cast<unsigned>(index))),
+                         focus, text, here ? &marquee_ : nullptr);
+        widgets::draw_tile(canvas.list, shared_, cell, widgets::TileShape::channel, view, focus);
     };
 
     // The chosen list is the focused chip; no counts (UX: "No counts").
@@ -940,8 +943,13 @@ void BrowseScreen::draw_hero_art(ui::Canvas &canvas, const iptv::ChannelView &ch
                    kWhite);
     }
     else
-        draw_channel_art(list, canvas.fonts, kHeroArt, kHeroRadius, channel,
-                         shared_.art.find(channel.tvg_logo, ArtRole::logo));
+    {
+        auto art = art_view(shared_, channel.tvg_logo, ArtRole::logo);
+        const std::string name = shown_name(canvas.fonts, channel);
+        art.title = name;
+        art.face = &face_for(canvas.fonts, canvas.fonts.semibold, name);
+        draw_tv_set(list, shared_, kHeroArt, kHeroRadius, art_colors(channel.id), art);
+    }
     list.pop_opacity();
 }
 
@@ -1053,14 +1061,15 @@ void BrowseScreen::draw_waiting(ui::Canvas &canvas) const
     list.rounded_rect({kMargin, 140.0f, 300.0f, 18.0f}, 8.0f, bone);
     list.rounded_rect({kMargin, 180.0f, 820.0f, 64.0f}, 16.0f, bone);
     list.rounded_rect({kMargin, 262.0f, 480.0f, 26.0f}, 10.0f, bone);
-    list.rounded_rect(kHeroArt, kHeroRadius, bone);
+    widgets::draw_skeleton_block(list, kHeroArt, kHeroRadius, shared_.clock, shared_.reduce_motion);
     const float w = (kGridWidth - (kColumns - 1) * kGapX) / kColumns;
     for (int i = 0; i < kColumns * kRowsInView; ++i)
-        draw_tile_placeholder(
-            canvas, shared_,
+        widgets::draw_tile_skeleton(
+            list,
             {kMargin + static_cast<float>(i % kColumns) * (w + kGapX),
              kGridTop + kGridPad + static_cast<float>(i / kColumns) * (kTileHeight + kGapY), w,
-             kTileHeight});
+             kTileHeight},
+            shared_.clock, shared_.reduce_motion);
 }
 
 void BrowseScreen::draw(ui::Canvas &canvas) const

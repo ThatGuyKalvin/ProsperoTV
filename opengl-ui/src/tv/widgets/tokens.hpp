@@ -73,11 +73,18 @@ extern const Color plate_light; // behind dark logos
 extern const Color plate_dark;  // behind light logos
 extern const Color art_dim;     // over all art
 extern const Color missing_tint;
+extern const Color art_fill;  // behind contained art with no fill picture of its own
+extern const Color art_grain; // the noise over low-resolution art
+extern const Color art_badge; // a stand-in picture's label, behind cream text
 extern const std::array<Color, 3> backdrop_grade;
 inline constexpr float art_idle = 0.88f; // art out of focus
 inline constexpr float backdrop_bri = 0.9f;
 inline constexpr float backdrop_sat = 0.8f;
 inline constexpr float hero_opacity = 0.7f;
+inline constexpr float art_ratio_slack = 0.08f; // within it of the box's ratio: cover
+inline constexpr float logo_scale = 0.78f;      // a logo contained on its plate
+inline constexpr float low_res_blur = 0.6f;     // px
+inline constexpr float low_res_grain = 0.22f;
 
 // A channel without a logo: its ground, picked by id.
 struct Ground
@@ -134,6 +141,10 @@ inline constexpr float lift = 1.05f;
 inline constexpr float field_error_line = 2.0f;
 inline constexpr float shadow_offset = 12.0f;
 inline constexpr float shadow_blur = 34.0f;
+// Missing art writes its title in only when at least this tall.
+inline constexpr float art_title_min_h = 180.0f;
+inline constexpr float backdrop_w = 1440.0f, backdrop_h = 810.0f; // details pages
+inline constexpr float hero_w = 1500.0f, hero_h = 700.0f;         // Home
 } // namespace metric
 
 // Pace, in seconds; reduce motion makes every tween 0.
@@ -147,6 +158,7 @@ inline constexpr float toast = 7.0f;
 inline constexpr float marquee_delay = 1.0f;
 inline constexpr float marquee_speed = 70.0f; // px/s
 inline constexpr float shimmer = 1.4f;
+inline constexpr float art_fade = 0.15f; // a picture that arrives after its tile showed
 inline constexpr float spring_omega = 18.0f;
 inline constexpr float spring_damping = 1.0f;
 } // namespace motion

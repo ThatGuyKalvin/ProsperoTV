@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "tv/shared.hpp"
+#include "tv/widgets/art_view.hpp"
 #include "tv/widgets/grid.hpp"
 #include "tv/widgets/letter_jump.hpp"
 #include "tv/widgets/list.hpp"
@@ -137,8 +138,17 @@ class VodScreen
         }
         const VodScreen &screen;
     };
-    // Where a row's picture comes from, or "".
-    std::string art_of(const Row &row) const;
+    // Where a row's picture comes from: its key in the art service and its candidates. An
+    // episode's is its own picture, then its series' poster; none: grp "".
+    struct ArtRef
+    {
+        std::string grp, own, fallback;
+        bool episode = false;
+    };
+    ArtRef art_ref(const Row &row) const;
+    // The row's picture as its tile shows it, in every state (title: the words missing art
+    // writes, as the face writes them).
+    widgets::ArtView poster_art(const Row &row, std::string_view title, bool focused) const;
     void draw_poster(ui::Canvas &canvas, const Row &row, const Rect &box, float ring) const;
     // The grid or the list follow view.vod_focus, and it follows them back. A snap puts the
     // focused row `offset` rows down the view (-1: the screen's usual place).

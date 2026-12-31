@@ -20,6 +20,7 @@
 #include <ctime>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
@@ -91,6 +92,7 @@ Keyboard g_keyboard;
 Network g_network;
 host::ArtConnections g_art; // under g_network.mutex
 bool g_art_unsized = false; // under g_network.mutex
+std::map<std::string, unsigned> g_art_delays; // under g_network.mutex; "" for every other
 Update g_update;
 // 0: the PC's own clock. The catalog store stamps its files with that clock,
 // so a test moves this one forward from it.
@@ -464,6 +466,12 @@ int fetch_count()
     return g_network.fetches.load();
 }
 
+void set_art_delay(const std::string &url, unsigned delay_ms)
+{
+    const std::lock_guard<std::mutex> lock(g_network.mutex);
+    g_art_delays[url] = delay_ms;
+}
+
 void serve_art_unsized(bool unsized)
 {
     const std::lock_guard<std::mutex> lock(g_network.mutex);
@@ -687,6 +695,7 @@ void reset()
         g_network.encodings.clear();
         g_art = {};
         g_art_unsized = false;
+        g_art_delays.clear();
     }
     set_network_piece(0);
     g_network.fetches.store(0);
@@ -977,6 +986,10 @@ ArtTransfer art_transfer(ArtConnection *connection, const char *url, unsigned co
         answer = answer_for(url);
         known = g_network.responses.contains(url);
         delay = g_network.delay_ms;
+        if (const auto own = g_art_delays.find(url); own != g_art_delays.end())
+            delay = own->second;
+        else if (const auto all = g_art_delays.find(""); all != g_art_delays.end())
+            delay = all->second;
         sized = !g_art_unsized;
     }
     const auto cancelled = [&]

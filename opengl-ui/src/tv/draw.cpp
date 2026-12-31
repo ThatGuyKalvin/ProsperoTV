@@ -8,7 +8,6 @@
 #include "tv/title_text.hpp"
 
 #include "ui/components/overlay.hpp"
-#include "ui/components/progress.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -179,30 +178,18 @@ Rect tv_body(const Rect &r)
     return {r.x, r.y + antenna, r.w, r.h - antenna};
 }
 
-void draw_antenna(gfx::DrawList &list, float cx, float base_y, float height, Color color)
+void draw_tv_set(gfx::DrawList &list, const UiContext &ui, const Rect &r, float radius,
+                 const ArtColors &colors, const widgets::ArtView &art)
 {
-    const float thick = std::max(2.0f, height * 0.085f);
-    const float tip = thick * 1.15f;
-    // Two rods, the left one leaning further, as on a set that has been tuned by hand.
-    const float left_x = cx - height * 0.95f;
-    const float left_y = base_y - height * 0.86f;
-    const float right_x = cx + height * 0.78f;
-    const float right_y = base_y - height;
-    list.line(cx - height * 0.1f, base_y, left_x, left_y, thick, color);
-    list.line(cx + height * 0.1f, base_y, right_x, right_y, thick, color);
-    list.circle(left_x, left_y, tip, color);
-    list.circle(right_x, right_y, tip, color);
-    // The mount they turn in.
-    const float mount = height * 0.56f;
-    list.rounded_rect({cx - mount * 0.5f, base_y - mount * 0.3f, mount, mount * 0.6f}, mount * 0.3f,
-                      color);
-}
-
-void draw_channel_art(gfx::DrawList &list, const ui::Fonts &fonts, const Rect &r, float radius,
-                      const iptv::ChannelView &channel, ImageTexture image)
-{
-    const Rect screen = draw_tv_shell(list, r, radius, art_colors(channel.id));
-    draw_channel_screen(list, fonts, screen, screen.h * 0.13f, channel, image);
+    const Rect screen = draw_tv_shell(list, r, radius, colors);
+    const float corner = screen.h * 0.13f;
+    widgets::draw_art(list, ui, screen, corner, art);
+    // The glass: light from above, fading before the middle.
+    list.gradient_rect({screen.x, screen.y, screen.w, screen.h * 0.46f}, corner,
+                       kWhite.with_alpha(0.11f), kWhite.with_alpha(0.0f));
+    // A hairline of light is what makes a flat rectangle read as an object.
+    list.bordered_rect(screen, corner, kClear, std::max(1.5f, screen.w * 0.004f),
+                       kWhite.with_alpha(0.16f));
 }
 
 Rect draw_tv_shell(gfx::DrawList &list, const Rect &r, float radius, const ArtColors &colors)
@@ -249,35 +236,6 @@ Rect draw_tv_shell(gfx::DrawList &list, const Rect &r, float radius, const ArtCo
     return screen;
 }
 
-void draw_channel_screen(gfx::DrawList &list, const ui::Fonts &fonts, const Rect &r, float radius,
-                         const iptv::ChannelView &channel, ImageTexture image)
-{
-    const ArtColors colors = art_colors(channel.id);
-    list.gradient_rect(r, radius, colors.top, colors.bottom);
-    // A soft disc behind the letters gives the flat ground a centre.
-    const float disc = std::min(r.w, r.h) * 0.42f;
-    list.circle(r.cx(), r.cy(), disc, kWhite.with_alpha(0.07f));
-    if (image.id != 0 && image.width > 0 && image.height > 0)
-    {
-        const float scale = std::min(r.w * 0.82f / image.width, r.h * 0.78f / image.height);
-        const float width = image.width * scale, height = image.height * scale;
-        list.image(image.id, {r.cx() - width / 2, r.cy() - height / 2, width, height}, {0, 0, 1, 1},
-                   kWhite);
-    }
-    else
-    {
-        const std::string letters = monogram(channel);
-        const float size = std::min(r.h * 0.44f, r.w * 0.3f);
-        ui::text(list, face_for(fonts, fonts.display, letters), letters, r.cx(),
-                 r.cy() + size * 0.36f, size, kWhite.with_alpha(0.94f), gfx::Align::center);
-    }
-    // The glass: light from above, fading before the middle.
-    list.gradient_rect({r.x, r.y, r.w, r.h * 0.46f}, radius, kWhite.with_alpha(0.11f),
-                       kWhite.with_alpha(0.0f));
-    // A hairline of light is what makes a flat rectangle read as an object.
-    list.bordered_rect(r, radius, kClear, std::max(1.5f, r.w * 0.004f), kWhite.with_alpha(0.16f));
-}
-
 void draw_mark(gfx::DrawList &list, float cx, float cy, float size)
 {
     const float radius = size * 0.5f;
@@ -307,92 +265,66 @@ void draw_glass(ui::Canvas &canvas, const ui::Theme &theme, const Rect &r, float
     list.bordered_rect(r, corner, kClear, 1.5f, theme.light.with_alpha(0.7f));
 }
 
-void draw_channel_tile(ui::Canvas &canvas, const Shared &shared, const Rect &cell,
-                       const iptv::ChannelView &channel, float focus,
-                       const widgets::Marquee *marquee)
+widgets::ArtView art_view(const Shared &shared, const ArtState &state, ArtRole role,
+                          bool focused)
 {
-    gfx::DrawList &list = canvas.list;
-    const ui::Fonts &fonts = canvas.fonts;
-    const ui::Theme &theme = shared.theme;
-    constexpr float kRadius = 20.0f;
-    constexpr float kInset = 10.0f;
-    constexpr float kArtHeight = 104.0f;
-
-    // At rest a tile is a veil over the page. In focus it turns solid: the
-    // light the grid puts around it must not shine through and wash the text.
-    // The card is a television set: rods above it, the
-    // channel's picture as its screen. In focus the rods take the channel's light.
-    const Color metal = gfx::mix(kWhite.with_alpha(0.46f),
-                                 gfx::mix(art_colors(channel.id).accent, kWhite, 0.4f), focus);
-    draw_antenna(list, cell.cx(), cell.y + 1.0f, 18.0f, metal);
-    list.rounded_rect(cell, kRadius,
-                      gfx::mix(kWhite.with_alpha(0.06f), tone::panel_lit.with_alpha(0.97f), focus));
-    list.bordered_rect(cell, kRadius, kClear, 1.5f, kWhite.with_alpha(0.12f + 0.14f * focus));
-    const Rect art{cell.x + kInset, cell.y + kInset, cell.w - 2.0f * kInset, kArtHeight};
-    list.rounded_rect(art.inset(-2.0f), 18.0f, tone::night.with_alpha(0.5f));
-    draw_channel_screen(list, fonts, art, 16.0f, channel,
-                        shared.art.find(channel.tvg_logo, ArtRole::logo));
-
-    const float x = cell.x + 20.0f;
-    const float room = cell.w - 40.0f;
-    const std::string name = shown_name(fonts, channel);
-    const ui::FontRef &name_face = face_for(fonts, fonts.semibold, name);
-    widgets::draw_long_text(list, name_face, name, x, cell.y + 150.0f, 23.0f, room, theme.text,
-                            marquee, 0.0f, false);
-
-    const std::string size = resolution_label(channel);
-    const float size_width = size.empty() ? 0.0f : fonts.mono.measure(size, 17.0f) + 14.0f;
-    float at = x;
-    if (channel.playback_status == iptv::PlaybackStatus::failed)
+    widgets::ArtView view;
+    view.role = role;
+    view.focused = focused;
+    view.kind = state.kind == ArtState::Kind::ok        ? widgets::ArtView::Kind::ok
+                : state.kind == ArtState::Kind::missing ? widgets::ArtView::Kind::missing
+                                                        : widgets::ArtView::Kind::waiting;
+    view.texture = state.texture;
+    view.fill = state.fill;
+    view.facts = state.facts;
+    if (state.fade_from_us != 0 && !shared.reduce_motion)
     {
-        // It would not open last time: say so before the player tries again.
-        list.circle(at + 5.0f, cell.y + 173.0f, 5.0f, tone::bad);
-        at += 18.0f;
+        const std::uint64_t now = platform::monotonic_us();
+        const float since =
+            now > state.fade_from_us ? static_cast<float>(now - state.fade_from_us) : 0.0f;
+        view.opacity = std::min(1.0f, since / (motion::art_fade * 1e6f));
     }
+    return view;
+}
+
+widgets::ArtView art_view(const Shared &shared, std::string_view url, ArtRole role, bool focused)
+{
+    if (url.empty())
+    {
+        widgets::ArtView view;
+        view.role = role;
+        view.focused = focused;
+        view.kind = widgets::ArtView::Kind::missing;
+        return view;
+    }
+    return art_view(shared, shared.art.state(url, role), role, focused);
+}
+
+widgets::TileView channel_tile(const Shared &shared, const iptv::ChannelView &channel, float focus,
+                               ChannelTileText &text, const widgets::Marquee *marquee)
+{
+    const ui::Fonts &fonts = shared.fonts;
+    widgets::TileView view;
+    text.name = shown_name(fonts, channel);
     const auto *programme =
         shared.model.guide().now(channel.id, static_cast<std::int64_t>(platform::unix_time()));
     const std::string category = programme ? programme->title : category_text(channel);
-    const ui::FontRef &category_face = face_for(fonts, fonts.regular, category);
-    ui::text(list, category_face,
-             category_face.font->fit(readable(category_face, category), 19.0f,
-                                     room - size_width - (at - x)),
-             at, cell.y + 180.0f, 19.0f, theme.text_muted);
-    if (!size.empty())
-        ui::text(list, fonts.mono, size, cell.x + cell.w - 20.0f, cell.y + 180.0f, 17.0f,
-                 theme.text_muted, gfx::Align::right);
-
-    if (shared.model.is_favorite(channel))
-    {
-        const float sx = art.x + art.w - 24.0f;
-        const float sy = art.y + 24.0f;
-        list.circle(sx, sy, 16.0f, tone::night.with_alpha(0.55f));
-        list.star(sx, sy - 1.0f, 10.0f, tone::accent);
-    }
-}
-
-void draw_tile_placeholder(ui::Canvas &canvas, const Shared &shared, const Rect &cell)
-{
-    gfx::DrawList &list = canvas.list;
-    constexpr float kRadius = 20.0f;
-    const Color bone = kWhite.with_alpha(0.09f);
-    list.rounded_rect(cell, kRadius, kWhite.with_alpha(0.04f));
-    list.bordered_rect(cell, kRadius, kClear, 1.5f, kWhite.with_alpha(0.08f));
-    list.rounded_rect({cell.x + 10.0f, cell.y + 10.0f, cell.w - 20.0f, 104.0f}, 13.0f, bone);
-    list.rounded_rect({cell.x + 20.0f, cell.y + 132.0f, (cell.w - 40.0f) * 0.72f, 20.0f}, 8.0f,
-                      bone);
-    list.rounded_rect({cell.x + 20.0f, cell.y + 166.0f, (cell.w - 40.0f) * 0.42f, 14.0f}, 6.0f,
-                      bone);
-    if (!shared.settings.reduced_motion)
-    {
-        // One band of light crosses every waiting tile at the same pace.
-        const float period = 1.7f;
-        const float phase =
-            (shared.clock - period * static_cast<float>(static_cast<int>(shared.clock / period))) /
-            period;
-        const float centre = cell.x - cell.w * 0.3f + phase * cell.w * 1.6f;
-        ui::draw_sweep(list, centre, cell.w * 0.18f, cell.x + 10.0f, cell.x + cell.w - 10.0f,
-                       cell.y + 10.0f, 104.0f, kWhite.with_alpha(0.07f));
-    }
+    const ui::FontRef &meta_face = face_for(fonts, fonts.regular, category);
+    text.meta = readable(meta_face, category);
+    text.corner = resolution_label(channel);
+    view.title = text.name;
+    view.title_face = &face_for(fonts, fonts.semibold, text.name);
+    view.meta = text.meta;
+    view.meta_face = &meta_face;
+    view.corner = text.corner;
+    view.failed = channel.playback_status == iptv::PlaybackStatus::failed;
+    view.favorite = shared.model.is_favorite(channel);
+    view.light = art_colors(channel.id).accent;
+    view.marquee = marquee;
+    view.art = art_view(shared, channel.tvg_logo, ArtRole::logo, focus > 0.5f);
+    view.art.title = text.name;
+    view.art.face = view.title_face;
+    return view;
 }
 
 } // namespace ptv

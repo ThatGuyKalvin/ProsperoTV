@@ -1897,8 +1897,13 @@ void App::draw_tuning(Frame &frame, const std::string &channel_id, float t,
     list.shadow({set.x, set.y + 28.0f, set.w, set.h}, theme.radius_card, 60.0f,
                 tone::black.with_alpha(0.55f));
     if (channel)
-        draw_channel_art(list, fonts, kTuningArt, theme.radius_card, *channel,
-                         shared_.art.find(channel->tvg_logo, ArtRole::logo));
+    {
+        auto art = art_view(shared_, channel->tvg_logo, ArtRole::logo);
+        const std::string name = shown_name(fonts, *channel);
+        art.title = name;
+        art.face = &face_for(fonts, fonts.semibold, name);
+        draw_tv_set(list, shared_, kTuningArt, theme.radius_card, art_colors(channel->id), art);
+    }
     list.pop_transform();
 
     // What is opening.

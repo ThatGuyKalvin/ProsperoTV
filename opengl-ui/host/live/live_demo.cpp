@@ -11,7 +11,11 @@
 #include "tv/library.hpp"
 #include "tv/model.hpp"
 
+#include <png.h>
+
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -19,6 +23,8 @@
 #include <fstream>
 #include <sstream>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace live
 {
@@ -27,6 +33,7 @@ namespace
 {
 
 constexpr char kLogo[] = "https://logos.example.invalid/demo.png";
+constexpr char kArt[] = "https://art.example.invalid/";
 constexpr char kGuide[] = "https://guide.example.invalid/demo.xml";
 constexpr int kChannels = 24;
 
@@ -62,6 +69,141 @@ void write_guide(std::ostream &out)
     out << "</tv>";
 }
 
+// ---- pictures: invented, drawn here --------------------------------------------
+
+// The address of a demo item's picture: kind is logo, poster or still.
+std::string art_url(const char *kind, int number)
+{
+    return std::string(kArt) + kind + "/" + std::to_string(number) + ".png";
+}
+
+struct Rgb
+{
+    float r, g, b;
+};
+Rgb hue_rgb(float h, float s, float l)
+{
+    const float c = (1.0f - std::abs(2.0f * l - 1.0f)) * s;
+    const float x = c * (1.0f - std::abs(std::fmod(h / 60.0f, 2.0f) - 1.0f));
+    const float m = l - c / 2.0f;
+    const int sector = static_cast<int>(h / 60.0f) % 6;
+    const Rgb all[] = {{c, x, 0}, {x, c, 0}, {0, c, x}, {0, x, c}, {x, 0, c}, {c, 0, x}};
+    return {all[sector].r + m, all[sector].g + m, all[sector].b + m};
+}
+
+// An abstract scene in the item's own colours: a sky, a sun and hills; logos are a badge on
+// clear ground (light or dark ink) or, opaque, a card.
+bool write_picture(const std::string &path, int width, int height, int seed, bool logo,
+                   bool opaque, bool light_ink)
+{
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * 4);
+    const float hue = static_cast<float>((seed * 47) % 360);
+    const Rgb top = hue_rgb(hue, 0.55f, 0.55f), bottom = hue_rgb(std::fmod(hue + 40.0f, 360.0f),
+                                                                 0.6f, 0.16f);
+    const Rgb sun = hue_rgb(std::fmod(hue + 180.0f, 360.0f), 0.8f, 0.7f);
+    const Rgb ink = light_ink ? Rgb{0.95f, 0.93f, 0.9f} : Rgb{0.12f, 0.1f, 0.1f};
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            const float u = (x + 0.5f) / width, v = (y + 0.5f) / height;
+            Rgb c{0, 0, 0};
+            float a = 1.0f;
+            if (logo && !opaque)
+            {
+                // A ring and a bar in the ink colour, clear around them.
+                const float dx = (u - 0.3f) * width / height, dy = v - 0.5f;
+                const float d = std::sqrt(dx * dx + dy * dy);
+                const bool ring = d > 0.2f && d < 0.32f;
+                const bool bar = u > 0.52f && u < 0.92f && v > 0.38f && v < 0.62f;
+                c = ink;
+                a = ring || bar ? 1.0f : 0.0f;
+            }
+            else
+            {
+                const float t = v;
+                c = {top.r + (bottom.r - top.r) * t, top.g + (bottom.g - top.g) * t,
+                     top.b + (bottom.b - top.b) * t};
+                const float dx = (u - 0.62f) * width / height, dy = v - 0.36f;
+                if (dx * dx + dy * dy < 0.018f)
+                    c = sun;
+                const float hill = 0.68f + 0.07f * std::sin(u * 6.0f + seed);
+                if (v > hill)
+                    c = {c.r * 0.35f, c.g * 0.35f, c.b * 0.4f};
+            }
+            auto *p = &pixels[(static_cast<std::size_t>(y) * width + x) * 4];
+            p[0] = static_cast<std::uint8_t>(std::clamp(c.r, 0.0f, 1.0f) * 255.0f);
+            p[1] = static_cast<std::uint8_t>(std::clamp(c.g, 0.0f, 1.0f) * 255.0f);
+            p[2] = static_cast<std::uint8_t>(std::clamp(c.b, 0.0f, 1.0f) * 255.0f);
+            p[3] = static_cast<std::uint8_t>(a * 255.0f);
+        }
+    png_image png{};
+    png.version = PNG_IMAGE_VERSION;
+    png.width = static_cast<png_uint_32>(width);
+    png.height = static_cast<png_uint_32>(height);
+    png.format = PNG_FORMAT_RGBA;
+    const bool ok = png_image_write_to_file(&png, path.c_str(), 0, pixels.data(), 0, nullptr) != 0;
+    png_image_free(&png);
+    return ok;
+}
+
+// How the demo's pictures answer (--art), and the files they answer with.
+class DemoArt
+{
+  public:
+    DemoArt(std::string folder, ArtMode mode) : folder_(std::move(folder)), mode_(mode)
+    {
+        std::error_code error;
+        std::filesystem::create_directories(folder_ + "/art", error);
+    }
+    // One item's picture; number picks its colours and, when mixed, its kind of answer.
+    std::string add(const char *kind, int number)
+    {
+        const std::string url = art_url(kind, number);
+        const std::string_view role(kind);
+        const bool logo = role == "logo", still = role == "still";
+        int width = logo ? 256 : still ? 320 : 300, height = logo ? 128 : still ? 180 : 450;
+        bool opaque = !logo, light = number % 2 == 0;
+        unsigned delay = mode_ == ArtMode::slow ? 2500 : 0;
+        if (mode_ == ArtMode::missing)
+            return url;
+        if (mode_ == ArtMode::mixed)
+            switch (number % 6)
+            {
+            case 1: // an odd shape for its place
+                if (!logo)
+                    width = 480, height = 270;
+                opaque = true;
+                break;
+            case 2: // too small for its place
+                width /= 2, height /= 2;
+                break;
+            case 3: // every candidate fails
+                return url;
+            case 4:
+                delay = 3000;
+                break;
+            default:
+                break;
+            }
+        const std::string file = folder_ + "/art/" + std::string(kind) + "-" +
+                                 std::to_string(number) + "-" + std::to_string(width) + ".png";
+        ok_ = write_picture(file, width, height, number, logo, opaque, light) && ok_;
+        host::set_network_response(url, file);
+        if (delay != 0)
+            host::set_art_delay(url, delay);
+        return url;
+    }
+    bool ok() const
+    {
+        return ok_;
+    }
+
+  private:
+    std::string folder_;
+    ArtMode mode_;
+    bool ok_ = true;
+};
+
 // Invented names for --large, each one different: "Amber Harbor 004211".
 std::string invented(unsigned index)
 {
@@ -95,11 +237,11 @@ void write_large(std::ostream &out)
 
 // Demo channels with logos, a guide and catch-up, films and episodes, then the sample's
 // thousands of channels.
-bool write_playlist(std::ostream &out, const std::string &sample, bool large)
+bool write_playlist(std::ostream &out, const std::string &sample, bool large, DemoArt &art)
 {
     out << "#EXTM3U x-tvg-url=\"" << kGuide << "\"\n";
     for (int i = 0; i < kChannels; ++i)
-        out << "#EXTINF:-1 tvg-id=\"demo" << i << "\" tvg-logo=\"" << kLogo
+        out << "#EXTINF:-1 tvg-id=\"demo" << i << "\" tvg-logo=\"" << art.add("logo", i)
             << "\" catchup=\"default\" catchup-days=\"1\" catchup-source=\"https://"
                "archive.example.invalid/"
             << i << "?start={utc}&end={utcend}\" group-title=\"Demo / "
@@ -118,21 +260,22 @@ bool write_playlist(std::ostream &out, const std::string &sample, bool large)
         {
             const std::string name =
                 copy == 1 ? film : "Part " + std::to_string(copy) + ": " + film;
-            out << "#EXTINF:-1 tvg-logo=\"" << kLogo << "\" group-title=\""
+            out << "#EXTINF:-1 tvg-logo=\"" << art.add("poster", id) << "\" group-title=\""
                 << (id % 2 != 0 ? "Drama" : "Family") << "\"," << name
                 << "\nhttps://stream.example.invalid/movie/u/p/" << id << ".mp4\n";
             ++id;
         }
     // One film twice, in two categories: the Version menu.
     for (const char *group : {"Drama", "Ultra HD"})
-        out << "#EXTINF:-1 tvg-logo=\"" << kLogo << "\" group-title=\"" << group
+        out << "#EXTINF:-1 tvg-logo=\"" << art.add("poster", id) << "\" group-title=\"" << group
             << "\",Lantern Bay (2024)\nhttps://stream.example.invalid/movie/u/p/" << id++
             << ".mp4\n";
     for (const char *show : {"Our Changing Planet", "The Night Shift", "Small Town Stories"})
         for (int season = 1; season <= 2; ++season)
             for (int episode = 1; episode <= 6; ++episode)
-                out << "#EXTINF:-1 tvg-logo=\"" << kLogo << "\" group-title=\"Documentaries\","
-                    << show << " S0" << season << "E0" << episode
+                out << "#EXTINF:-1 tvg-logo=\"" << art.add("still", id + 1)
+                    << "\" group-title=\"Documentaries\"," << show << " S0" << season << "E0"
+                    << episode
                     << "\nhttps://stream.example.invalid/series/u/p/" << ++id << ".mp4\n";
     if (large)
         write_large(out);
@@ -167,8 +310,23 @@ unsigned live_delay_ms()
 }
 } // namespace
 
+bool parse_art_mode(const std::string &text, ArtMode *mode)
+{
+    const std::pair<const char *, ArtMode> names[] = {{"loaded", ArtMode::loaded},
+                                                      {"slow", ArtMode::slow},
+                                                      {"missing", ArtMode::missing},
+                                                      {"mixed", ArtMode::mixed}};
+    for (const auto &[name, value] : names)
+        if (text == name)
+        {
+            *mode = value;
+            return true;
+        }
+    return false;
+}
+
 bool prepare_demo(const std::string &folder, const std::string &sample_playlist,
-                  const std::string &logo, bool large)
+                  const std::string &logo, bool large, ArtMode art_mode)
 {
     std::error_code error;
     std::filesystem::create_directories(folder, error);
@@ -181,16 +339,18 @@ bool prepare_demo(const std::string &folder, const std::string &sample_playlist,
         out.close();
         ok = ok && !out.fail();
     };
+    host::reset();
+    DemoArt art(folder, art_mode);
     save(playlist,
-         [&](std::ostream &out) { ok = write_playlist(out, sample_playlist, large) && ok; });
+         [&](std::ostream &out) { ok = write_playlist(out, sample_playlist, large, art) && ok; });
     save(guide, write_guide);
 
-    host::reset();
     // An address with no answer of its own gets the playlist: any list one adds works. Each
     // answer waits LIVE_DELAY_MS, so the waits can be seen.
     host::set_network(true, playlist, live_delay_ms());
     host::set_network_response(kGuide, guide);
     host::set_network_response(kLogo, logo);
+    ok = ok && art.ok();
 
     int number = 0;
     const auto reply = [&](const std::string &url, std::string_view body)
@@ -217,14 +377,15 @@ bool prepare_demo(const std::string &folder, const std::string &sample_playlist,
     response("get_vod_streams",
              R"JSON([{"stream_id":10,"name":"A journey through the valley (2026)",)JSON"
              R"JSON("container_extension":"mp4","category_id":2,)JSON"
-             R"JSON("stream_icon":"https://logos.example.invalid/demo.png"},)JSON"
+             R"JSON("stream_icon":")JSON" +
+                 art.add("poster", 110) + R"JSON("},)JSON"
              R"JSON({"stream_id":11,"name":"Midnight on the coast (2026)",)JSON"
              R"JSON("container_extension":"mkv","category_id":2},)JSON"
              R"JSON({"stream_id":12,"name":"The little astronomer",)JSON"
              R"JSON("container_extension":"mp4","category_id":3}])JSON");
     response("get_series_categories", R"([{"category_id":4,"category_name":"Documentaries"}])");
     response("get_series", R"([{"series_id":20,"name":"Our changing planet","category_id":4,)"
-                           R"("cover":"https://logos.example.invalid/demo.png"}])");
+                           R"("cover":")" + art.add("poster", 120) + R"("}])");
     std::string series;
     ok = iptv::BuildXtreamSeriesUrl(account(), "20", &series) && ok;
     reply(series,

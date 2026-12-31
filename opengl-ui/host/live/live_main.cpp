@@ -63,6 +63,7 @@ struct Options
     int width = 1280, height = 720;
     bool reset = false, empty = false, preview = true, intro = false, large = false,
          slow_sources = false;
+    live::ArtMode art = live::ArtMode::loaded;
 };
 
 // ---- pictures --------------------------------------------------------------
@@ -845,6 +846,8 @@ bool read_options(int argc, char **argv, Options *options)
             options->slow_sources = true;
         else if (i + 1 >= argc)
             ok = false;
+        else if (name == "--art")
+            ok = live::parse_art_mode(argv[++i], &options->art);
         else if (name == "--port")
             ok = number(argv[++i], 1, 65535, &options->server.port);
         else if (name == "--bind")
@@ -925,7 +928,7 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!live::prepare_demo(options.data + "/demo", options.playlist, options.logo,
-                            options.large) ||
+                            options.large, options.art) ||
         (fresh && !options.empty && !live::add_demo_sources(options.data)) ||
         (options.slow_sources && !live::add_slow_sources(options.data, options.data + "/demo")) ||
         !ptv::recover_settings(options.data, error))

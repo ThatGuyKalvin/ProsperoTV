@@ -74,6 +74,9 @@ struct ArtConnections
     std::size_t delivered = 0;
 };
 ArtConnections art_connections();
+// Artwork answers to `url` wait this long before their first byte; "" is every other one
+// (unset: the network's delay). reset() clears them.
+void set_art_delay(const std::string &url, unsigned delay_ms);
 // Artwork answers come without a Content-Length (true) or with one (the default).
 void serve_art_unsized(bool unsized);
 // The app comes with no list of its own: this gives a data folder the

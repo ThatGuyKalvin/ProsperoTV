@@ -8,7 +8,9 @@
 #include "tv/locale_format.hpp"
 #include "tv/persisted_text.hpp"
 #include "tv/title_text.hpp"
+#include "tv/widgets/backdrop.hpp"
 #include "tv/widgets/focus.hpp"
+#include "tv/widgets/skeleton.hpp"
 #include "tv/widgets/tokens.hpp"
 #include <algorithm>
 #include <cctype>
@@ -28,8 +30,12 @@ constexpr float kLetterTop = 294.0f;
 constexpr float kLetterPitch = 24.0f;
 constexpr float kLetterText = 24.0f; // secondary text's least size
 // The posters: five across, two rows in view, and the room their ring needs.
-constexpr float kPosterW = 208.0f, kPosterH = 260.0f, kCaption = 48.0f;
-constexpr float kPosterGap = 24.0f, kGridTop = 282.0f, kRingRoom = 12.0f;
+// 2:3, the posters' own shape, and two lines of title under each.
+constexpr float kPosterW = metric::poster_w, kPosterH = metric::poster_h, kCaption = 64.0f;
+constexpr float kPosterGap = 24.0f, kPosterGapX = metric::grid_gap, kGridTop = 282.0f,
+                kRingRoom = 12.0f;
+// The focused episode's poster beside the list, and a details page's.
+constexpr Rect kSidePoster{1350, 300, 320, 480}, kDetailPoster{140, 270, 320, 480};
 // A series' episodes, one per row.
 constexpr float kEpisodeH = 75.0f, kEpisodePitch = 85.0f, kListTop = 288.0f;
 // The first is the default: the provider's newest additions, or a show's episodes in order.
@@ -43,7 +49,7 @@ VodScreen::VodScreen(Shared &shared) : shared_(shared)
     ui::GridStyle &style = grid_.style();
     style.theme = shared.theme;
     style.cell_height = kPosterH + kCaption;
-    style.gap_x = kPosterGap;
+    style.gap_x = kPosterGapX;
     style.gap_y = kPosterGap;
     style.padding = kRingRoom;
     style.card.focus_scale = 1.0f;
@@ -56,7 +62,7 @@ VodScreen::VodScreen(Shared &shared) : shared_(shared)
     style.exits.right = false; // the letter jump is opened before the grid sees Right
     grid_.set_shape(5, 2);
     grid_.set_bounds({kMargin - kRingRoom, kGridTop - kRingRoom,
-                      5 * kPosterW + 4 * kPosterGap + 2 * kRingRoom,
+                      5 * kPosterW + 4 * kPosterGapX + 2 * kRingRoom,
                       2 * (kPosterH + kCaption) + kPosterGap + 2 * kRingRoom});
     grid_.cell = [this](ui::Canvas &canvas, const Rect &cell, std::size_t index,
                         const widgets::RowView *view, float focus)
@@ -66,17 +72,25 @@ VodScreen::VodScreen(Shared &shared) : shared_(shared)
         const Row &row = rows_[index];
         const bool ringed = shared_.screen_focused && !filters_open_ && !details_open_ &&
                             !letters_.is_open() && focus > 0.5f;
+        const Rect box{cell.x, cell.y, kPosterW, kPosterH};
         if (view == nullptr)
         {
-            canvas.list.rounded_rect({cell.x, cell.y, kPosterW, kPosterH}, 12, tone::skeleton_base);
+            widgets::draw_skeleton_block(canvas.list, box, 12, shared_.clock,
+                                         shared_.reduce_motion);
             return;
         }
-        draw_poster(canvas, row, {cell.x, cell.y, kPosterW, kPosterH},
-                    ringed ? shared_.focus_pop.value() : 0.0f);
-        const auto &font = face_for(canvas.fonts, canvas.fonts.semibold, row.text);
+        if (ringed)
+            draw_focus(canvas.list, box, 12, FocusKind::large, shared_.focus_pop.value());
         const bool here = static_cast<int>(index) == shared_.model.view.vod_focus;
-        ui::paragraph(canvas.list, font, readable(font, row.text), cell.x, cell.y + 288, 21,
-                      kPosterW, 25, here ? shared_.theme.text : shared_.theme.text_muted, 2);
+        const auto &font = face_for(canvas.fonts, canvas.fonts.semibold, row.text);
+        const std::string title = readable(font, row.text);
+        widgets::TileView tile;
+        tile.title = title;
+        tile.title_face = &font;
+        tile.art = poster_art(row, title, here);
+        tile.art.face = &font;
+        widgets::draw_tile(canvas.list, shared_, {cell.x, cell.y, kPosterW, cell.h},
+                           widgets::TileShape::poster, tile, here ? 1.0f : 0.0f);
     };
     list_.style.bounds = {kMargin, kListTop, 1110,
                           kRows * kEpisodePitch - (kEpisodePitch - kEpisodeH)};
@@ -107,17 +121,46 @@ bool VodScreen::Rows::row(std::size_t index, widgets::RowView *out)
     out->key = std::to_string(static_cast<int>(row.kind)) + ":" + std::to_string(row.item) + ":" +
                row.category;
     out->text = row.text;
-    out->art = screen.art_of(row);
+    out->art = screen.art_ref(row).grp;
     return true;
 }
-std::string VodScreen::art_of(const Row &row) const
+VodScreen::ArtRef VodScreen::art_ref(const Row &row) const
 {
-    if (!shows_a_title(row))
+    if (!shows_a_title(row) || row.item >= shared_.model.vod().catalog().size())
         return {};
     const auto item = shared_.model.vod().catalog()[row.item];
     const auto &details = shared_.model.vod().details(item.id);
-    auto image = details.poster.empty() ? std::string(item.tvg_logo) : details.poster;
-    return image.empty() ? shared_.model.view.vod_series_cover : image;
+    ArtRef ref;
+    ref.own = details.poster.empty() ? std::string(item.tvg_logo) : details.poster;
+    if (shared_.model.view.vod_kind == static_cast<int>(VodKind::episodes))
+    {
+        // Its own picture, then the series' poster: one group, so the tile never flickers.
+        ref.episode = true;
+        ref.fallback = shared_.model.view.vod_series_cover;
+        if (!ref.own.empty() || !ref.fallback.empty())
+            ref.grp = "episode:" + std::to_string(row.item) + ":" + std::string(item.id);
+    }
+    else
+        ref.grp = ref.own;
+    return ref;
+}
+widgets::ArtView VodScreen::poster_art(const Row &row, std::string_view title, bool focused) const
+{
+    const ArtRef ref = art_ref(row);
+    widgets::ArtView view;
+    if (ref.grp.empty())
+        view = art_view(shared_, std::string_view(), ArtRole::poster, focused);
+    else
+    {
+        const ArtState state = shared_.art.state(ref.grp, ArtRole::poster);
+        view = art_view(shared_, state, ArtRole::poster, focused);
+        // The series' poster for an episode without its own: whole, over its fill, badged.
+        if (ref.episode && view.kind == widgets::ArtView::Kind::ok &&
+            (ref.own.empty() || state.candidate > 0))
+            widgets::stand_in(view, state.fill, state.backdrop, tr("Episode"));
+    }
+    view.title = title;
+    return view;
 }
 void VodScreen::follow_focus(bool snap, int offset)
 {
@@ -795,8 +838,12 @@ void VodScreen::draw_inline(ui::Canvas &canvas) const
     switch (inline_.show)
     {
     case InlineState::Show::skeleton:
-        widgets::draw_skeleton(canvas.list, {kMargin, 282, 208, 260}, 5, 2, 24.0f, shared_.clock,
-                               shared_.settings.reduced_motion);
+        for (int i = 0; i < 10; ++i)
+            widgets::draw_skeleton_block(canvas.list,
+                                         {kMargin + (i % 5) * (kPosterW + kPosterGapX),
+                                          kGridTop + (i / 5) * (kPosterH + kCaption + kPosterGap),
+                                          kPosterW, kPosterH},
+                                         12, shared_.clock, shared_.reduce_motion);
         break;
     case InlineState::Show::progress:
     {
@@ -1124,62 +1171,50 @@ std::vector<ArtWant> VodScreen::image_urls() const
 {
     // The focused title first, then the window's art in its order and priorities.
     std::vector<ArtWant> urls;
-    const auto add = [&](std::string image, ArtPriority priority)
+    const auto add = [&](const ArtRef &ref, ArtPriority priority)
     {
-        if (!image.empty() && std::none_of(urls.begin(), urls.end(),
-                                           [&](const ArtWant &want) { return want.url == image; }))
-            urls.emplace_back(std::move(image), ArtRole::poster, priority);
+        if (ref.grp.empty() ||
+            std::any_of(urls.begin(), urls.end(),
+                        [&](const ArtWant &want) { return want.group() == ref.grp; }))
+            return;
+        urls.emplace_back(ref.own, ArtRole::poster, priority);
+        urls.back().grp = ref.grp;
+        urls.back().fallback = ref.fallback;
+    };
+    // An asked key back to its row: the grid's and the list's keys are art_ref()'s.
+    const auto ask = [&](const std::string &key, ArtPriority priority)
+    {
+        if (key.rfind("episode:", 0) == 0)
+        {
+            const auto item = std::strtoul(key.c_str() + 8, nullptr, 10);
+            add(art_ref(Row{Kind::item, {}, {}, static_cast<unsigned>(item)}), priority);
+        }
+        else
+            add({key, key, {}, false}, priority);
     };
     // A details page shows the version chosen on it, its poster with it.
     if (const auto chosen = details_open_ ? detail_choice_ : std::nullopt;
         chosen && *chosen < shared_.model.vod().catalog().size())
-        add(art_of(Row{Kind::item, {}, {}, *chosen}), ArtPriority::focused);
+        add(art_ref(Row{Kind::item, {}, {}, *chosen}), ArtPriority::focused);
     if (const auto *row = focused())
-        add(art_of(*row), ArtPriority::focused);
+        add(art_ref(*row), ArtPriority::focused);
     if (columns() > 2)
-        for (auto &ask : grid_.art())
-            add(std::move(ask.url), ask.priority);
+        for (auto &want : grid_.art())
+            ask(want.url, want.priority);
     else if (columns() == 1)
-        for (auto &ask : list_.window.art())
-            add(std::move(ask.url), ask.priority);
+        for (auto &want : list_.window.art())
+            ask(want.url, want.priority);
     return urls;
 }
 void VodScreen::draw_poster(ui::Canvas &canvas, const Row &row, const Rect &box, float ring) const
 {
-    const auto &model = shared_.model;
-    const auto &fonts = canvas.fonts;
-    auto &draw = canvas.list;
-    const auto &theme = shared_.theme;
-    const auto colors = art_colors(row.text);
     if (ring > 0.0f)
-        draw_focus(draw, box, 12, FocusKind::large, ring);
-    draw.bordered_rect(box, 12, theme.surface, 1.0f, theme.outline);
-    const std::string url = art_of(row);
-    const ImageTexture image =
-        url.empty() ? ImageTexture{} : shared_.art.find(url, ArtRole::poster);
-    if (image.id)
-    {
-        const float scale = std::min((box.w - 8) / image.width, (box.h - 8) / image.height);
-        const float w = image.width * scale, h = image.height * scale;
-        draw.image(image.id, {box.cx() - w / 2, box.cy() - h / 2, w, h}, {0, 0, 1, 1}, kWhite);
-    }
-    else
-    {
-        draw.rounded_rect({box.x + 8, box.y + 8, box.w - 16, box.h - 16}, 8,
-                          colors.bottom.with_alpha(0.45f));
-        draw.rounded_rect({box.x + 23, box.y + 26, box.w - 46, box.h - 52}, 5,
-                          tone::panel_lit.with_alpha(0.8f));
-        iptv::Channel named;
-        named.name = row.text;
-        const auto initials = monogram(named);
-        const auto &font = face_for(fonts, fonts.display, initials);
-        ui::text(draw, font, readable(font, initials), box.cx(), box.cy() + 16, 52, tone::accent,
-                 gfx::Align::center);
-        ui::text(draw, fonts.regular,
-                 shows_a_title(row) ? tr("Artwork unavailable") : tr("Collection"), box.cx(),
-                 box.y + box.h - 34, 16, theme.text_muted, gfx::Align::center);
-    }
-    (void)model;
+        draw_focus(canvas.list, box, 12, FocusKind::large, ring);
+    const auto &font = face_for(canvas.fonts, canvas.fonts.semibold, row.text);
+    const std::string title = readable(font, row.text);
+    auto art = poster_art(row, title, true);
+    art.face = &font;
+    widgets::draw_art(canvas.list, shared_, box, 12, art);
 }
 void VodScreen::draw(ui::Canvas &canvas) const
 {
@@ -1302,7 +1337,7 @@ void VodScreen::draw(ui::Canvas &canvas) const
     {
         list_.draw(draw, fonts, ringed, shared_.focus_pop.value());
         if (const auto *row = focused(); row && shows_a_title(*row))
-            draw_poster(canvas, *row, {1350, 300, 350, 470}, 0.0f); // the focus is on the row
+            draw_poster(canvas, *row, kSidePoster, 0.0f); // the focus is on the row
     }
     if (rows_.empty())
         draw_inline(canvas);
@@ -1517,7 +1552,17 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
     const auto item = model.vod().catalog()[*shown];
     const auto &details = model.vod().details(item.id);
     auto &list = canvas.list;
-    list.rounded_rect({90, 120, 1740, 815}, 24, tone::vod_panel);
+    constexpr Rect kPage{90, 120, 1740, 815};
+    list.rounded_rect(kPage, 24, tone::vod_panel);
+    // The poster's backdrop at the page's end side, under a scrim of the page's colour.
+    const Row page_row{Kind::item, {}, {}, *shown};
+    if (const auto ref = art_ref(page_row); !ref.grp.empty())
+    {
+        const ArtState state = shared_.art.state(ref.grp, ArtRole::poster);
+        widgets::draw_backdrop(list, widgets::BackdropKind::details, kPage, tone::vod_panel,
+                               {state.backdrop, art_view(shared_, state, ArtRole::poster).opacity},
+                               24);
+    }
     const auto name = episode_text(item);
     const auto &title = face_for(canvas.fonts, canvas.fonts.semibold, name);
     ui::text(list, title, title.font->fit(readable(title, name), 36, 1610), 140, 183, 36, kWhite);
@@ -1545,15 +1590,10 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
         ui::text(list, face, face.font->fit(readable(face, label), 24, 1560), 140, 800, 24,
                  tone::muted);
     }
-    const auto urls = image_urls();
-    const auto image =
-        urls.empty() ? ImageTexture{} : shared_.art.find(urls.front().url, ArtRole::poster);
-    const Rect cover{140, 270, 320, 480};
-    if (image.id)
     {
-        const float scale = std::min(cover.w / image.width, cover.h / image.height);
-        const float w = image.width * scale, h = image.height * scale;
-        list.image(image.id, {cover.cx() - w / 2, cover.cy() - h / 2, w, h}, {0, 0, 1, 1}, kWhite);
+        Row named = page_row;
+        named.text = std::string(item.name);
+        draw_poster(canvas, named, kDetailPoster, 0.0f);
     }
     list.push_clip({510, 270, 1240, 540});
     float y = 302 - detail_scroll_;

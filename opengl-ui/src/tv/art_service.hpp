@@ -24,18 +24,13 @@
 
 namespace ptv
 {
-struct ImageTexture
-{
-    std::uint32_t id = 0;
-    int width = 0, height = 0;
-};
-
 namespace jobs
 {
 class Scheduler;
 }
 
-// A picture asked for by its address alone: one candidate, grouped under that address.
+// A picture asked for by its address, grouped under that address; or under `grp`, with
+// `fallback` tried after it (an episode's still, then its series' poster).
 struct ArtWant
 {
     ArtWant(std::string url, ArtRole role = ArtRole::logo,
@@ -49,6 +44,11 @@ struct ArtWant
     std::string url;
     ArtRole role;
     ArtPriority priority;
+    std::string grp, fallback; // empty grp: the url
+    const std::string &group() const
+    {
+        return grp.empty() ? url : grp;
+    }
 };
 
 // One address that may show a group's picture. L3 has one, the item's own (4k ranks more).
@@ -77,6 +77,9 @@ struct ArtState
     Kind kind = Kind::waiting;
     ImageTexture texture, fill, backdrop; // fill and backdrop: 0 when the picture has none
     ArtFacts facts;
+    unsigned candidate = 0; // which of the request's candidates it is
+    // Arrived after its tile was first shown waiting: fades in from then. 0: shown at once.
+    std::uint64_t fade_from_us = 0;
 };
 
 // Lives in UiSession, so it outlives each App. Each picture is one art job: its candidates in
@@ -180,6 +183,8 @@ class ArtService
         std::uint64_t used = 0, kept_at = 0; // ticks
         std::uint64_t retry_us = 0;          // a failed upload: not before (monotonic)
         int rank = kUnwanted;                // rank_of() its request
+        unsigned candidate = 0;
+        std::uint64_t fade_from_us = 0;
     };
     static constexpr int kUnwanted = 3;
     struct Wanted
@@ -197,10 +202,11 @@ class ArtService
     {
         std::string key;
         DecodedArt art;
+        unsigned candidate = 0;
     };
     jobs::Scheduler &jobs();
     void collect(std::uint64_t now);
-    void finish(const std::string &key, Slot &slot, std::uint64_t now);
+    void finish(const std::string &key, const Job &job, std::uint64_t now);
     void upload();
     void start(std::uint64_t now);
     std::vector<Plan> plans(const Wanted &wanted, std::uint64_t now);
@@ -228,6 +234,9 @@ class ArtService
     std::unordered_map<std::string, Wanted> wanted_;
     std::vector<std::string> order_; // wanted_, by priority
     std::unordered_set<std::string> missing_;
+    // The tick each picture in view was first wanted without a texture: one that comes later
+    // fades in.
+    std::unordered_map<std::string, std::uint64_t> seen_;
     std::vector<Flight> flights_;
     std::vector<Ready> ready_;
     NegativeCache failures_;

@@ -286,6 +286,7 @@ void ArtService::suspend()
     wanted_.clear();
     order_.clear();
     missing_.clear();
+    seen_.clear();
     const auto closing = platform::monotonic_us();
     fetcher_->set_suspended(true); // closes the idle connections, and those still lent later
     if (const auto took = (platform::monotonic_us() - closing) / 1000; took > 8)
@@ -303,6 +304,7 @@ void ArtService::clear()
         release(entry);
     entries_.clear();
     missing_.clear();
+    seen_.clear();
     texture_bytes_ = kept_bytes_ = 0;
 }
 void ArtService::release(Entry &entry)
@@ -336,8 +338,9 @@ ArtState ArtService::state(std::string_view grp, ArtRole role) const
     const auto key = key_of(grp, role);
     if (const auto found = entries_.find(key);
         found != entries_.end() && found->second.texture.id != 0)
-        return {ArtState::Kind::ok, found->second.texture, found->second.fill,
-                found->second.backdrop, found->second.facts};
+        return {ArtState::Kind::ok,     found->second.texture,   found->second.fill,
+                found->second.backdrop, found->second.facts,     found->second.candidate,
+                found->second.fade_from_us};
     ArtState state;
     state.kind = missing_.contains(key) ? ArtState::Kind::missing : ArtState::Kind::waiting;
     return state;
@@ -346,13 +349,24 @@ ArtState ArtService::state(std::string_view grp, ArtRole role) const
 void ArtService::want_each(const std::vector<ArtWant> &wants)
 {
     std::vector<ArtCandidate> candidates;
-    candidates.reserve(wants.size());
+    candidates.reserve(2 * wants.size());
+    std::vector<std::size_t> first;
+    first.reserve(wants.size() + 1);
+    for (const auto &want : wants)
+    {
+        first.push_back(candidates.size());
+        for (const auto *url : {&want.url, &want.fallback})
+            if (!url->empty())
+                candidates.push_back({*url});
+    }
+    first.push_back(candidates.size());
     std::vector<ArtRequest> requests;
     requests.reserve(wants.size());
-    for (const auto &want : wants)
-        candidates.push_back({want.url});
     for (std::size_t i = 0; i < wants.size(); ++i)
-        requests.push_back({wants[i].url, wants[i].role, {&candidates[i], 1}, wants[i].priority});
+        requests.push_back({wants[i].group(),
+                            wants[i].role,
+                            {candidates.data() + first[i], first[i + 1] - first[i]},
+                            wants[i].priority});
     want(requests);
 }
 
@@ -398,6 +412,14 @@ void ArtService::want(std::span<const ArtRequest> requests)
             ++it;
     }
     std::erase_if(missing_, [&](const std::string &key) { return !wanted_.contains(key); });
+    std::erase_if(seen_, [&](const auto &item) { return !wanted_.contains(item.first); });
+    for (const auto &[key, wanted] : wanted_)
+        if (rank_of(wanted.priority) <= rank_of(ArtPriority::visible))
+        {
+            const auto entry = entries_.find(key);
+            if (entry == entries_.end() || entry->second.texture.id == 0)
+                seen_.try_emplace(key, tick_);
+        }
     collect(now);
     upload();
     start(now);
@@ -412,7 +434,7 @@ void ArtService::collect(std::uint64_t now)
         {
             // Let go: cut by close(), not tried.
             if (!job->let_go() && job->slot->generation == generation_)
-                finish(it->key, *job->slot, now);
+                finish(it->key, *job, now);
         }
         else if (!job->let_go()) // else cut by close()
         {
@@ -429,8 +451,9 @@ void ArtService::collect(std::uint64_t now)
     std::erase_if(ready_, [&](const Ready &ready) { return !wanted_.contains(ready.key); });
 }
 
-void ArtService::finish(const std::string &key, Slot &slot, std::uint64_t now)
+void ArtService::finish(const std::string &key, const Job &job, std::uint64_t now)
 {
+    Slot &slot = *job.slot;
     for (const auto &[url, fail] : slot.known)
         failures_.remember(url, fail.cls, fail.until, fail.count, fail.source);
     // A failure kept on disk goes with the next job.
@@ -470,7 +493,18 @@ void ArtService::finish(const std::string &key, Slot &slot, std::uint64_t now)
     if (!slot.ok || slot.art.pixels.rgba.empty())
         return;
     failures_.forget(slot.outcomes.back().attempts.back().url);
-    ready_.push_back({key, std::move(slot.art)});
+    // Which candidate it is: the plan that served it, among those asked for.
+    unsigned candidate = 0;
+    if (const auto wanted = wanted_.find(key); wanted != wanted_.end())
+    {
+        const auto &url = job.plans[slot.outcomes.size() - 1].url;
+        const auto &all = wanted->second.candidates;
+        const auto at = std::find_if(all.begin(), all.end(),
+                                     [&](const ArtCandidate &c) { return c.url == url; });
+        if (at != all.end())
+            candidate = static_cast<unsigned>(at - all.begin());
+    }
+    ready_.push_back({key, std::move(slot.art), candidate});
     slot.art = {};
     slot.hold(0);
 }
@@ -611,6 +645,7 @@ void ArtService::upload()
         if (!restore)
         {
             fresh = std::move(ready->art);
+            entry.candidate = ready->candidate;
             ready_.erase(ready);
         }
         const DecodedArt &shown = restore ? entry.kept : fresh;
@@ -627,6 +662,12 @@ void ArtService::upload()
             entry.facts = shown.facts;
             entry.bytes = size;
             texture_bytes_ += size;
+            // Waited for in view since an earlier frame: it fades in. Kept or ahead: at once.
+            const auto seen = seen_.find(key);
+            entry.fade_from_us =
+                !restore && seen != seen_.end() && seen->second < tick_ ? now_us : 0;
+            if (seen != seen_.end())
+                seen_.erase(seen);
         }
         else
             entry.retry_us = now_us + kUploadRetryUs; // tried again from its pixels

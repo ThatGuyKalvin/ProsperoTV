@@ -76,6 +76,9 @@ const Color plate_light = hex(0xe2d3ca);
 const Color plate_dark = hex(0x3a2120);
 const Color art_dim = hex(0x340a0e, 0.1f);
 const Color missing_tint = hex(0x5a2424);
+const Color art_fill = hex(0x1f0b09);
+const Color art_grain = hex(0xffffff, low_res_grain);
+const Color art_badge = hex(0x190807, 0.78f);
 const std::array<Color, 3> backdrop_grade = {hex(0xe09a78), hex(0xa04a44), hex(0x4a1a2a)};
 
 // Every one sits comfortably on the red page.

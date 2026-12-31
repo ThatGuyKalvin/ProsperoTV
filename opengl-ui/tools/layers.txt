@@ -56,7 +56,6 @@ settings            ui      # interface choices (audit 1.4: "UI settings")
 language_codes      ui      # track menus' language names
 remote_input        ui      # phone buttons as menu input
 tv_remote_input     ui      # HDMI remote as menu input
-images              ui      # ImageCache, the art service's old name (until 3o)
 art_service         ui      # art jobs on the scheduler, textures within a budget
 preview             ui      # LivePreview draws into a texture
 

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/home_screen.hpp"
+#include "tv/widgets/backdrop.hpp"
 #include "tv/draw.hpp"
 #include "tv/i18n.hpp"
 #include "tv/locale_format.hpp"
@@ -195,6 +196,16 @@ void HomeScreen::draw(ui::Canvas &canvas) const
                                        8.0f, shared_.clock, shared_.settings.reduced_motion);
         return;
     }
+    // The focused title's backdrop behind the columns, as a hero.
+    if (column_ >= 0 && column_ < int(rows_.size()) && focus_[column_] >= 0 &&
+        focus_[column_] < int(rows_[column_].size()))
+        if (const auto &item = rows_[column_][focus_[column_]]; item.on_demand && !item.logo.empty())
+        {
+            const ArtState state = shared_.art.state(item.logo, ArtRole::poster);
+            widgets::draw_backdrop(list, widgets::BackdropKind::home, {0, 0, kWidth, kHeight},
+                                   tone::night,
+                                   {state.backdrop, art_view(shared_, state, ArtRole::poster).opacity});
+        }
     const std::string_view waiting = shared_.model.home_play_id();
     const auto wait = widgets::LoadTimer::stage(shared_.model.home_play_started_ms(),
                                                 shared_.messages.now_ms());
@@ -225,24 +236,24 @@ void HomeScreen::draw(ui::Canvas &canvas) const
             list.rounded_rect({x, y, 552, 112}, 15, kWhite.with_alpha(selected ? .12f : .035f));
             if (selected)
                 list.rounded_rect({x + 7, y + 14, 5, 84}, 2, tone::accent);
-            const auto image =
-                shared_.art.find(item.logo, item.on_demand ? ArtRole::poster : ArtRole::logo);
-            if (image.id)
-            {
-                const float scale = std::min(60.f / image.width, 68.f / image.height);
-                list.image(image.id,
-                           {x + 16 + (60 - image.width * scale) / 2,
-                            y + 18 + (68 - image.height * scale) / 2, image.width * scale,
-                            image.height * scale},
-                           {0, 0, 1, 1}, kWhite);
-            }
             const bool spinning = item.id == waiting && wait != widgets::LoadStage::none;
-            const float text_x = x + (image.id ? 92 : 18),
-                        width = x + (spinning ? 492 : 532) - text_x;
+            const float text_x = x + 92, width = x + (spinning ? 492 : 532) - text_x;
             const auto name =
                 !item.title.empty()
                     ? saved_episode_text(item.title, item.numbered_episode)
                     : std::string(item.on_demand ? tr("Untitled") : tr("Unnamed channel"));
+            {
+                // A poster at 2:3, a logo on its plate; waiting, a block; none, initials.
+                const auto role = item.on_demand ? ArtRole::poster : ArtRole::logo;
+                const auto &face = face_for(fonts, fonts.semibold, name);
+                const std::string words = readable(face, name);
+                auto art = art_view(shared_, item.logo, role, selected);
+                art.title = words;
+                art.face = &face;
+                const Rect box = item.on_demand ? Rect{x + 23, y + 22, 46, 69}
+                                                : Rect{x + 16, y + 22, 60, 68};
+                widgets::draw_art(list, shared_, box, 8, art);
+            }
             const auto about =
                 saved_season_text(group_text(item.id, item.detail), item.numbered_episode);
             const auto &title = face_for(fonts, fonts.semibold, name);
