@@ -50,20 +50,20 @@ std::vector<std::uint8_t> png_picture(unsigned width, unsigned height)
 // Counts reads, by key; stores nothing.
 struct CountingPort final : ptv::ArtDiskPort
 {
-    std::optional<ptv::ArtBlob> get(std::string_view key, const ptv::jobs::Job &) override
+    std::optional<ptv::ArtBlob> get(std::string_view key, ArtRole, const ptv::jobs::Job &) override
     {
         const std::lock_guard lock(mutex);
         keys.emplace_back(key);
         return std::nullopt;
     }
-    void put(std::string_view, const ptv::ArtBlob &, const ptv::jobs::Job &) override
+    void put(std::string_view, ArtRole, const ptv::ArtBlob &, const ptv::jobs::Job &) override
     {
     }
     std::optional<ptv::ArtFail> failed(std::string_view, const ptv::jobs::Job &) override
     {
         return std::nullopt;
     }
-    void fail(std::string_view, const ptv::ArtFail &, const ptv::jobs::Job &) override
+    void fail_many(std::span<const ptv::ArtFailure>, const ptv::jobs::Job &) override
     {
     }
     std::optional<std::string> winner(std::string_view, ArtRole, const ptv::jobs::Job &) override
@@ -71,6 +71,9 @@ struct CountingPort final : ptv::ArtDiskPort
         return std::nullopt;
     }
     void set_winner(std::string_view, ArtRole, std::string_view, const ptv::jobs::Job &) override
+    {
+    }
+    void clear_source(std::uint64_t, const ptv::jobs::Job &) override
     {
     }
     std::vector<std::string> read()

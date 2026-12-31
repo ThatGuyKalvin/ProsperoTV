@@ -39,9 +39,8 @@ class BoxRows
         {
             const std::int64_t begin = std::int64_t(sx) * width;
             const int x = int(begin / from_width);
-            const auto first =
-                unsigned(std::min<std::int64_t>((x + 1) * std::int64_t(from_width), begin + width) -
-                         begin);
+            const auto first = unsigned(
+                std::min<std::int64_t>((x + 1) * std::int64_t(from_width), begin + width) - begin);
             columns_[std::size_t(sx)] = {std::uint16_t(x), first};
         }
         out_.width = width;
@@ -112,8 +111,8 @@ class BoxRows
   private:
     struct Column
     {
-        std::uint16_t x;  // the output column it starts in
-        unsigned first;   // its units there; the rest are in x + 1
+        std::uint16_t x; // the output column it starts in
+        unsigned first;  // its units there; the rest are in x + 1
     };
     int from_width_, from_height_, width_, height_;
     int y_ = 0, row_ = 0;
@@ -222,7 +221,8 @@ FetchClass decode_jpeg(std::span<const std::uint8_t> bytes, ArtBox box, ImagePix
         jpeg_destroy_decompress(&decoder);
         if (error.stop == Stop::cancelled)
             return FetchClass::cancelled;
-        if (error.stop == Stop::error && (code == JERR_OUT_OF_MEMORY || code == JERR_NO_BACKING_STORE))
+        if (error.stop == Stop::error &&
+            (code == JERR_OUT_OF_MEMORY || code == JERR_NO_BACKING_STORE))
             return FetchClass::too_large;
         return FetchClass::decode_failed;
     }
@@ -274,13 +274,13 @@ FetchClass decode_jpeg(std::span<const std::uint8_t> bytes, ArtBox box, ImagePix
     decoder.scale_denom = 8;
     decoder.out_color_space = JCS_RGB;
     jpeg_start_decompress(&decoder);
-    const int decoded_width = int(decoder.output_width), decoded_height = int(decoder.output_height);
+    const int decoded_width = int(decoder.output_width),
+              decoded_height = int(decoder.output_height);
     stats->eighths = int(decoder.scale_num);
     stats->decoded_width = decoded_width;
     stats->decoded_height = decoded_height;
     if (decoder.output_components != 3 || decoded_width < fit.width ||
-        decoded_height < fit.height || decoded_width > kArtMaxSide ||
-        decoded_height > kArtMaxSide)
+        decoded_height < fit.height || decoded_width > kArtMaxSide || decoded_height > kArtMaxSide)
     {
         jpeg_destroy_decompress(&decoder);
         return FetchClass::decode_failed;
@@ -464,14 +464,14 @@ ArtFacts facts_of(const ImagePixels &pixels, ArtRole role, const DecodeStats &st
     const std::size_t count = pixels.rgba.size() / 4;
     facts.cover = count == 0 ? 0 : float(double(opaque) / double(count));
     facts.ink_luminance = alpha == 0 ? 0 : float(ink / alpha);
-    facts.plate = facts.cover >= 0.99f      ? ArtPlate::opaque
+    facts.plate = facts.cover >= 0.99f         ? ArtPlate::opaque
                   : facts.ink_luminance < 0.5f ? ArtPlate::light
                                                : ArtPlate::dark;
     if (role == ArtRole::poster)
         facts.dark_tone = dark_tone(pixels);
-    facts.low_res = (role == ArtRole::poster && stats.source_width < 180) ||
-                    ((role == ArtRole::still || role == ArtRole::still_header) &&
-                     stats.source_width < 240);
+    facts.low_res =
+        (role == ArtRole::poster && stats.source_width < 180) ||
+        ((role == ArtRole::still || role == ArtRole::still_header) && stats.source_width < 240);
     return facts;
 }
 } // namespace
@@ -557,18 +557,36 @@ FetchClass decode_art(std::span<const std::uint8_t> bytes, ArtRole role, Decoded
     stats = stats ? stats : &own;
     if (out == nullptr)
         return FetchClass::decode_failed;
-    DecodedArt art;
-    const auto result = decode_to_box(bytes, art_box(role), &art.pixels, stats, control);
+    ImagePixels pixels;
+    const auto result = decode_to_box(bytes, art_box(role), &pixels, stats, control);
     if (result != FetchClass::ok)
         return result;
-    art.facts = facts_of(art.pixels, role, *stats);
+    return derive_art(std::move(pixels), role, stats->source_width, stats->source_height, out)
+               ? FetchClass::ok
+               : FetchClass::decode_failed;
+}
+
+bool derive_art(ImagePixels pixels, ArtRole role, int source_width, int source_height,
+                DecodedArt *out)
+{
+    const auto box = art_box(role);
+    if (out == nullptr || pixels.width <= 0 || pixels.height <= 0 || pixels.width > box.width ||
+        pixels.height > box.height ||
+        pixels.rgba.size() != std::size_t(pixels.width) * std::size_t(pixels.height) * 4)
+        return false;
+    DecodedArt art;
+    DecodeStats stats;
+    stats.source_width = source_width;
+    stats.source_height = source_height;
+    art.facts = facts_of(pixels, role, stats);
     const bool boxed =
         role == ArtRole::poster || role == ArtRole::still || role == ArtRole::still_header;
-    if (boxed && odd_ratio(art.pixels.width, art.pixels.height, art_box(role)))
-        art.fill = small_copy(art.pixels);
+    if (boxed && odd_ratio(pixels.width, pixels.height, box))
+        art.fill = small_copy(pixels);
     if (role == ArtRole::poster)
-        art.backdrop = small_copy(art.pixels);
+        art.backdrop = small_copy(pixels);
+    art.pixels = std::move(pixels);
     *out = std::move(art);
-    return FetchClass::ok;
+    return true;
 }
 } // namespace ptv

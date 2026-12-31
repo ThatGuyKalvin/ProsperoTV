@@ -28,6 +28,7 @@
 #include "platform/ps5/pad.hpp"
 #include "platform/ps5/system.hpp"
 #include "tv/app.hpp"
+#include "tv/art_store.hpp"
 #include "tv/diag.hpp"
 #include "tv/crash_report.hpp"
 #include "tv/i18n.hpp"
@@ -1403,6 +1404,8 @@ int main()
         owned_model->resume_last(false);
     // Beside the Model: what the interface keeps across playback.
     ptv::UiSession ui_session;
+    // Per profile, opened by the first art job.
+    ui_session.art.set_port(std::make_shared<ptv::ArtStore>(tv::storage::cache_dir()));
     ptv::Settings settings = ptv::load_settings(tv::storage::config_dir());
     ptv::set_interface_language(static_cast<unsigned>(settings.interface_language));
     // The diagnostic log: the viewer's switch in Settings, a debug build, or
