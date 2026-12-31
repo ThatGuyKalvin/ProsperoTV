@@ -78,6 +78,10 @@ std::string row_state_text(const Model::SourceRowState &state)
                             : locale::fill(tr("Couldn't refresh \xc2\xb7 List from %s"), {date});
     case Kind::not_saved:
         return tr("List not saved \xc2\xb7 The console's storage refused it");
+    case Kind::not_refreshed:
+        return tr("Not refreshed yet");
+    case Kind::no_channels:
+        return tr("No playable channels");
     case Kind::none:
         break;
     }
@@ -190,6 +194,7 @@ void SourcesScreen::sync()
     const int focus = list_.focus();
     const auto &model = shared_.model;
     const bool busy = model.refreshing();
+    const bool long_refresh = refresh_stage() == widgets::LoadStage::long_wait;
     std::vector<ui::ListItem> rows;
     ids_.clear();
     for (const auto &source : model.saved_sources())
@@ -259,11 +264,23 @@ void SourcesScreen::sync()
         if (const auto state = model.source_row_state(source.id);
             state.kind != Model::SourceRowState::Kind::none)
             status.insert(status.begin(), row_state_text(state));
-        if (busy)
+        // The source refreshing says so, and past 10 s takes Cross as Cancel; the rest wait.
+        if (busy && source.id == model.refreshing_source())
         {
-            status = {tr("Updating\xe2\x80\xa6")};
-            row.disabled = true;
+            status = {tr("Refreshing")};
+            if (long_refresh)
+            {
+                if (const auto so_far = hold_.take(model.refresh_started_ms(),
+                                                   std::uint64_t{model.refresh_progress()}) /
+                                        1000u * 1000u)
+                    status.push_back(locale::fill(tr("%s so far"), {locale::number(so_far)}));
+                row.value = tr("Cancel");
+            }
+            else
+                row.disabled = true;
         }
+        else if (busy)
+            row.disabled = true;
         // Room beside the badge and dot; the least important facts, last, are dropped first.
         const auto &font = shared_.fonts.regular;
         float room = kList.w - 2 * list_.style.padding - list_.style.focus_shift - 24;
@@ -326,10 +343,7 @@ void SourcesScreen::sync()
             model.form().draft(kinds[-ids_[at] - 1], 0) != nullptr)
             rows[at].value = tr("Draft");
         if (busy && ids_[at] <= -1 && ids_[at] >= -5)
-        {
-            rows[at].subtitle = tr("Updating\xe2\x80\xa6");
             rows[at].disabled = true;
-        }
     }
     ui::ListItem usb;
     usb.title = tr("Find playlists on USB");
@@ -349,6 +363,7 @@ void SourcesScreen::sync()
     list_.set_focus(std::clamp(focus, 0, static_cast<int>(ids_.size()) - 1), true);
     seen_revision_ = model.revision();
     seen_busy_ = busy;
+    seen_long_ = long_refresh;
     seen_notes_ = shared_.messages.notes_serial();
     seen_hosts_ = host_signature();
 }
@@ -391,6 +406,11 @@ std::vector<SourcesScreen::Act> SourcesScreen::menu_rows() const
     return rows;
 }
 
+widgets::LoadStage SourcesScreen::refresh_stage() const
+{
+    return widgets::LoadTimer::stage(shared_.model.refresh_started_ms(), shared_.messages.now_ms());
+}
+
 bool SourcesScreen::busy_act(Act act) const
 {
     if (!shared_.model.refreshing())
@@ -412,7 +432,8 @@ std::string SourcesScreen::refusal_reason() const
                                                    : NoticeCode::update_running_edit);
     }
     const auto focus = static_cast<std::size_t>(std::max(list_.focus(), 0));
-    if (focus >= list_.items().size() || !list_.items()[focus].disabled)
+    if (focus >= list_.items().size() || !list_.items()[focus].disabled ||
+        ids_[focus] == shared_.model.refreshing_source()) // its own row says Refreshing
         return {};
     return busy_reason(ids_[focus] < 0 ? NoticeCode::update_running_edit
                                        : NoticeCode::update_running_choose);
@@ -601,6 +622,9 @@ void SourcesScreen::handle(const InputFrame &input, ui::Feedback &feedback)
         }
         else if (id < 0)
             model.add_source(static_cast<iptv::SourceKind>(-id));
+        else if (id == model.refreshing_source() &&
+                 refresh_stage() == widgets::LoadStage::long_wait)
+            model.cancel_refresh();
         else if (try_again(id))
             model.refresh(true);
         else
@@ -1117,9 +1141,12 @@ void SourcesScreen::update(float dt)
             list_.set_focus(static_cast<int>(row - ids_.begin()), true);
     }
     if (seen_revision_ != model.revision() || seen_busy_ != model.refreshing() ||
-        seen_notes_ != shared_.messages.notes_serial())
+        seen_long_ != (refresh_stage() == widgets::LoadStage::long_wait) ||
+        (seen_long_ && host_clock_ >= 0.5f) || seen_notes_ != shared_.messages.notes_serial())
     {
         sync();
+        if (seen_long_)
+            host_clock_ = 0.0f; // the count so far, twice a second
         if (in_addresses())
             sync_hosts();
     }
@@ -1209,6 +1236,14 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     const auto focused = list_.row_rect(list_.focus());
     draw.push_clip(kList);
     draw.rounded_rect({focused.x + 7, focused.y + 14, 5, focused.h - 28}, 2, tone::accent);
+    // Past 10 s the refreshing row carries the bar, with no end while its size is unknown.
+    if (seen_long_)
+        if (const auto at = std::ranges::find(ids_, model.refreshing_source()); at != ids_.end())
+        {
+            const auto row = list_.row_rect(static_cast<int>(at - ids_.begin()));
+            widgets::draw_bar(draw, {row.x + 24, row.y + row.h - 12, row.w - 48, 4}, std::nullopt,
+                              shared_.clock, shared_.settings.reduced_motion);
+        }
     draw.pop_clip();
     draw_glass(canvas, theme, kPanel, 26);
     const float left = kPanel.x + 36, width = kPanel.w - 72;
@@ -1248,9 +1283,9 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
             tr("Keep several playlists and accounts. Each keeps its own saved channels and "
                "refresh schedule."),
             left, 375, 26, width, 38, theme.text_muted, 6);
-        if (const auto why = refusal_reason(); !why.empty())
-            widgets::draw_problem(draw, fonts, left, 560.0f, width, why,
-                                  widgets::ProblemSurface::s1, 2);
+        if (const auto why = refusal_reason(); !why.empty()) // a wait, not a fault: muted
+            ui::paragraph(draw, fonts.regular, why, left, 560.0f, 22, width, 30,
+                          theme.text_muted, 2);
         return;
     }
     const std::string address =
@@ -1285,9 +1320,8 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     // Larger text keeps one line of detail so the menu below never overlaps it.
     const int detail_lines = shared_.settings.larger_text || menu_rows().size() > 6 ? 1 : 2;
     // A press refused while an update runs: why, in the details' place.
-    if (const auto why = refusal_reason(); !why.empty())
-        widgets::draw_problem(draw, fonts, left, 430.0f, width, why, widgets::ProblemSurface::s1,
-                              2);
+    if (const auto why = refusal_reason(); !why.empty()) // a wait, not a fault: muted
+        ui::paragraph(draw, fonts.regular, why, left, 430.0f, 22, width, 30, theme.text_muted, 2);
     else if (id == model.selected_source_id())
     {
         const auto &counts = model.counts();
@@ -1296,8 +1330,9 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
             line += " \xc2\xb7 " + locale::count("%s movie", "%s movies", *counts.movies);
         if (counts.shows)
             line += " \xc2\xb7 " + locale::count("%s series", "%s series", *counts.shows);
-        ui::text(draw, fonts.semibold, fonts.semibold.font->fit(line, 24, width), left, 477, 24,
-                 theme.text);
+        if (model.has_catalog()) // never "0 channels" for a list never got
+            ui::text(draw, fonts.semibold, fonts.semibold.font->fit(line, 24, width), left, 477,
+                     24, theme.text);
         ui::paragraph(draw, fonts.regular, model.source_detail(), left, 509, 22, width, 30,
                       theme.text_muted, detail_lines);
     }
@@ -1323,17 +1358,16 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
     }
     ui::text(draw, fonts.semibold, tr("Source settings"), heading, top - 14.0f, 20,
              in_menu() ? theme.text : theme.text_muted);
-    // Refused while an update runs: said on the verb (why: refusal_reason, above).
+    // Held while an update runs: greyed, and said once, on the row (why: refusal_reason).
     std::vector<widgets::Button> states;
     for (const auto act : rows)
         states.push_back({"", !busy_act(act), false});
-    const std::string updating = tr("Updating\xe2\x80\xa6");
     std::vector<std::pair<std::string, std::string>> labels;
     for (const auto act : rows)
         switch (act)
         {
         case Act::edit:
-            labels.emplace_back(tr("Edit"), busy_act(act) ? updating : "");
+            labels.emplace_back(tr("Edit"), "");
             break;
         case Act::addresses:
             labels.emplace_back(tr("Server addresses"), "");
@@ -1345,13 +1379,13 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
             labels.emplace_back(tr("Guide timing"), "");
             break;
         case Act::guide:
-            labels.emplace_back(tr("XMLTV guide"), busy_act(act) ? updating : "");
+            labels.emplace_back(tr("XMLTV guide"), "");
             break;
         case Act::http:
-            labels.emplace_back(tr("HTTP settings"), busy_act(act) ? updating : "");
+            labels.emplace_back(tr("HTTP settings"), "");
             break;
         case Act::remove:
-            labels.emplace_back(tr("Remove source"), busy_act(act) ? updating : "");
+            labels.emplace_back(tr("Remove source"), "");
             break;
         }
     draw_menu(canvas, shared_, left, width, top, labels, in_menu() ? action_ : -1, &states);
@@ -1399,13 +1433,26 @@ int SourcesScreen::hints(ui::Hint *out, int capacity) const
     }
     const auto id = focused_id();
     const auto *source = shared_.model.saved_source(id);
-    if (id == kSourceCheckRow)
+    const auto at = static_cast<std::size_t>(std::max(list_.focus(), 0));
+    const bool held = at < list_.items().size() && list_.items()[at].disabled;
+    if (held && !(id == shared_.model.refreshing_source() && seen_long_))
+    {
+        // held while an update runs: Cross does nothing, so says nothing
+    }
+    else if (id == kSourceCheckRow)
         add({ui::Button::cross, tr(shared_.model.checking_source() ? "Cancel source check"
                                                                    : "Check active source")});
     else if (id < 0)
         add({ui::Button::cross, tr("Add")});
+    else if (id == shared_.model.refreshing_source() && seen_long_)
+        add({ui::Button::cross, tr("Cancel")});
     else if (try_again(id))
-        add({ui::Button::cross, tr("Try again")});
+        add({ui::Button::cross, shared_.model.source_row_state(id).kind ==
+                                            Model::SourceRowState::Kind::not_refreshed ||
+                                        shared_.model.source_row_state(id).kind ==
+                                            Model::SourceRowState::Kind::no_channels
+                                    ? tr("Refresh")
+                                    : tr("Try again")});
     else if (id != shared_.model.selected_source_id())
         add({ui::Button::cross, needs_setup(source) ? tr("Set up") : tr("Use source")});
     if (id > 1 && source != nullptr)

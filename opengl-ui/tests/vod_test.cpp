@@ -4663,3 +4663,196 @@ TEST_F(VodTest, OpeningOnDemandPreemptsTheRefetchWhichResumesAfterIt)
     EXPECT_EQ(count_of(actions_since(from), "get_vod_streams"), 1);
     model.close();
 }
+
+// 3i2: Cancel stops a download, and the list then says it was not refreshed, with Refresh.
+TEST_F(VodTest, ACancelledDownloadSaysNotRefreshedYet)
+{
+    host::set_monotonic_us(10'000'000);
+    host::set_network(true, "", 60'000);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    const hui::ui::Fonts fonts{};
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
+    ptv::VodScreen screen(shared);
+    hui::ui::Feedback feedback;
+    model.view.vod_kind = static_cast<int>(ptv::VodKind::movies);
+    model.view.vod_all = true;
+    model.view.vod_focus = 0;
+    screen.enter();
+    for (int i = 0; i < 500 && !model.vod().downloading(); ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(model.vod().downloading());
+    std::uint64_t now_ms = 10'000;
+    const auto cross = [&]
+    {
+        shared.messages.update(model.sources_health(), now_ms);
+        screen.update();
+        hui::ui::Hint hints[6]{};
+        const int count = screen.hints(hints, 6);
+        for (int i = 0; i < count; ++i)
+            if (hints[i].button == hui::ui::Button::cross)
+                return std::string(hints[i].label);
+        return std::string();
+    };
+    EXPECT_NE(cross(), "Cancel"); // under 10 s
+    host::set_monotonic_us(21'000'000);
+    now_ms = 21'000;
+    EXPECT_EQ(cross(), "Cancel");
+    hui::InputFrame input;
+    input.pressed = hui::action_bit(hui::Action::confirm);
+    screen.handle(input, feedback);
+    EXPECT_FALSE(model.vod().downloading());
+    EXPECT_EQ(cross(), "Refresh");
+    // The Model keeps it: a screen made afresh, as after playback, says it too.
+    ptv::VodScreen again(shared);
+    again.update();
+    hui::ui::Hint hints[6]{};
+    const int count = again.hints(hints, 6);
+    std::string label;
+    for (int i = 0; i < count; ++i)
+        if (hints[i].button == hui::ui::Button::cross)
+            label = hints[i].label;
+    EXPECT_EQ(label, "Refresh");
+    // Leaving the tab and coming back asks for nothing: still canceled, still Refresh.
+    host::set_network(true, "", 0);
+    again.enter();
+    for (int i = 0; i < 20; ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_FALSE(model.vod().downloading());
+    EXPECT_FALSE(model.vod().requested());
+    EXPECT_TRUE(model.vod_cancelled(model.view.vod_kind, model.view.vod_series));
+    again.update();
+    EXPECT_EQ(again.inline_state().empty.title, "Not refreshed yet");
+    model.close();
+}
+
+// 3i2: a locked PIN on a source with nothing on demand is no parental rule at work.
+TEST_F(VodTest, ALockedPinIsNotHiddenTitlesOnASourceWithNone)
+{
+    ptv::Model model(dir);
+    ptv::TextInput keys(model);
+    ASSERT_TRUE(model.open());
+    model.parental_action(ptv::Model::ParentalAction::set_pin);
+    test::typing_frame(keys, model);
+    host::set_keyboard_text("123456");
+    test::typing_frame(keys, model);
+    host::set_keyboard_text("123456");
+    test::typing_frame(keys, model);
+    model.parental_action(ptv::Model::ParentalAction::lock);
+    ASSERT_TRUE(model.parental().enabled());
+    ASSERT_FALSE(model.parental().unlocked());
+    model.use_saved_source(kServer);
+    ASSERT_TRUE(settle(model));
+    EXPECT_FALSE(model.vod_narrowed(ptv::VodKind::movies).parental);
+    EXPECT_FALSE(model.vod_narrowed(ptv::VodKind::series).parental);
+    const hui::ui::Fonts fonts{};
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
+    ptv::VodScreen screen(shared);
+    model.view.vod_kind = -1;
+    screen.enter();
+    screen.update();
+    EXPECT_EQ(screen.inline_state().empty.title, "Test server has no movies or series");
+    model.close();
+}
+
+// 3i2: only a playlist's on-demand titles come with its channel list; an account's still load
+// after its live list was canceled.
+TEST_F(VodTest, AnAccountsMoviesLoadAfterACanceledLiveList)
+{
+    std::filesystem::remove(dir + "/prosperotv-xtream-catalog.sqlite3");
+    host::set_network(true, "", 60'000);
+    ptv::Model model(dir);
+    ASSERT_TRUE(model.open());
+    model.refresh(true);
+    for (int i = 0; i < 500 && !model.refresh_admitted(); ++i)
+    {
+        model.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_TRUE(model.refresh_admitted());
+    model.cancel_refresh();
+    ASSERT_TRUE(model.channels_cancelled());
+    ASSERT_FALSE(model.has_catalog());
+    host::set_network(true, "", 0);
+    const hui::ui::Fonts fonts{};
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
+    ptv::VodScreen screen(shared);
+    model.view.vod_kind = static_cast<int>(ptv::VodKind::movies);
+    model.view.vod_all = true;
+    model.view.vod_focus = 0;
+    screen.enter();
+    ASSERT_TRUE(settle(model));
+    screen.update();
+    EXPECT_TRUE(model.vod().loaded());
+    EXPECT_NE(screen.inline_state().empty.title, "Not refreshed yet");
+    EXPECT_EQ(screen.inline_state().show, ptv::InlineState::Show::list);
+    model.close();
+}
+
+// 3i2: titles taken out by the viewer's hidden categories, or by parental rules, say which.
+TEST_F(VodTest, HiddenCategoriesAndParentalRulesSayWhichTookTitlesOut)
+{
+    ptv::Model model(dir);
+    ptv::TextInput keys(model);
+    ASSERT_TRUE(model.open());
+    const hui::ui::Fonts fonts{};
+    ptv::UiSession ui_session;
+    ptv::Shared shared(model, ui_session, fonts, {});
+    ptv::VodScreen screen(shared);
+    model.view.vod_all = true;
+    model.view.vod_focus = 0;
+    // The movies list, and the overview with both kinds counted.
+    const auto list = [&]
+    {
+        model.view.vod_kind = static_cast<int>(ptv::VodKind::movies);
+        screen.enter();
+        EXPECT_TRUE(settle(model));
+        screen.update();
+        return screen.inline_state().empty.title;
+    };
+    const auto overview = [&]
+    {
+        model.view.vod_kind = -1;
+        screen.enter();
+        settle_counts(model);
+        screen.update();
+        return screen.inline_state().empty.title;
+    };
+    ASSERT_EQ(list(), "");
+    // The viewer hid them, from the Library: no parental rule is said.
+    ASSERT_TRUE(model.hide_category("US", true));
+    ASSERT_TRUE(model.hide_category("Comedy", true));
+    EXPECT_EQ(list(), "Some categories are hidden");
+    EXPECT_EQ(overview(), "Some categories are hidden");
+    EXPECT_TRUE(model.vod_narrowed(ptv::VodKind::movies).viewer);
+    EXPECT_FALSE(model.vod_narrowed(ptv::VodKind::movies).parental);
+    ASSERT_TRUE(model.hide_category("US", false));
+    ASSERT_TRUE(model.hide_category("Comedy", false));
+    // Locked categories: the parental wording.
+    model.parental_action(ptv::Model::ParentalAction::set_pin);
+    test::typing_frame(keys, model);
+    host::set_keyboard_text("123456");
+    test::typing_frame(keys, model);
+    host::set_keyboard_text("123456");
+    test::typing_frame(keys, model);
+    model.parental_action(ptv::Model::ParentalAction::unlock);
+    test::typing_frame(keys, model);
+    host::set_keyboard_text("123456");
+    test::typing_frame(keys, model);
+    ASSERT_TRUE(model.set_category_rule("US", 1));
+    ASSERT_TRUE(model.set_category_rule("Comedy", 1));
+    model.parental_action(ptv::Model::ParentalAction::lock);
+    EXPECT_EQ(list(), "Hidden by parental controls");
+    EXPECT_EQ(overview(), "Hidden by parental controls");
+    EXPECT_TRUE(model.vod_narrowed(ptv::VodKind::movies).parental);
+    model.close();
+}

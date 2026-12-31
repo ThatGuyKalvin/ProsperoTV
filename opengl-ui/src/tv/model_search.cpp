@@ -97,6 +97,41 @@ void Model::set_vod_overview(bool active, bool force)
         }
     }
 }
+Model::VodNarrowing Model::vod_narrowed(VodKind kind) const
+{
+    VodNarrowing result;
+    if (!vod_.available())
+        return result;
+    // Titles in all, those the parental rules allow, and those the viewer has not hidden too.
+    std::uint64_t total = 0, permitted = 0, shown = 0;
+    const auto &library = kind == VodKind::movies ? search_movies_ : search_shows_;
+    if (library.summary().valid)
+        for (const auto &category : library.summary().categories)
+        {
+            iptv::ChannelView view{};
+            view.group_title = category.name;
+            view.media_kind =
+                kind == VodKind::movies ? iptv::MediaKind::movie : iptv::MediaKind::episode;
+            std::uint64_t allowed = content_allowed(view) ? category.titles - category.adult : 0;
+            view.adult = true;
+            if (category.adult && content_allowed(view))
+                allowed += category.adult;
+            total += category.titles;
+            permitted += allowed;
+            if (!category_hidden(category.name))
+                shown += allowed;
+        }
+    else if (library.loaded())
+        for (const auto item : library.catalog())
+        {
+            ++total;
+            permitted += content_allowed(item) ? 1 : 0;
+            shown += search_vod_allowed(item) ? 1 : 0;
+        }
+    result.parental = permitted < total;
+    result.viewer = shown < permitted;
+    return result;
+}
 std::optional<unsigned> Model::vod_count(VodKind kind) const
 {
     if (!vod_.available())
@@ -265,7 +300,7 @@ ModelStatus Model::search_empty() const
 {
     if (query_.empty())
         return ModelStatus::search_prompt;
-    if (refreshing())
+    if (refreshing() && !catalog_loaded_) // a list shown is searched while a newer one comes
         return ModelStatus::search_wait_channels;
     const auto pending = [](const VodLibrary &library)
     { return library.busy() || library.requested(); };

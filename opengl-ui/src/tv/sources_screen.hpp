@@ -8,6 +8,8 @@
 
 #include "tv/shared.hpp"
 #include "tv/widgets/button.hpp"
+#include "tv/widgets/load_timer.hpp"
+#include "tv/widgets/progress.hpp"
 #include "ui/components/list.hpp"
 #include "ui/glyphs.hpp"
 
@@ -132,6 +134,9 @@ class SourcesScreen
     int action_ = 0;
     unsigned seen_revision_ = 0;
     bool seen_busy_ = false;
+    bool seen_long_ = false; // the refresh has run past 10 s: its row takes Cancel
+    widgets::ProgressHold hold_;
+    widgets::LoadStage refresh_stage() const;
     std::uint32_t seen_notes_ = 0;
     std::vector<std::int64_t> ids_;
     std::vector<std::string> usb_files_;

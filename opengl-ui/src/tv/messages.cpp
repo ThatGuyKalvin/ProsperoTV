@@ -7,6 +7,7 @@
 #include "tv/i18n.hpp"
 #include "tv/locale_format.hpp"
 #include "tv/model.hpp"
+#include "tv/widgets/load_timer.hpp"
 
 #include <algorithm>
 
@@ -39,7 +40,7 @@ constexpr ToastKey kToasts[] = {
     {ToastCode::pin_saved, "Parent PIN saved; controls locked"},
     {ToastCode::sleep_timer_ended, "Sleep timer finished"},
     {ToastCode::now_using, nullptr},
-    {ToastCode::list_updated, "Lists updated"},
+    {ToastCode::list_updated, "Lists refreshed"},
     {ToastCode::search_cleared, "Search cleared"},
     {ToastCode::update_canceled, "Update canceled"},
     {ToastCode::phone_connected, "Phone connected"},
@@ -412,6 +413,158 @@ void Messages::offer_update(std::string version)
     if (version != state_.update_version)
         state_.update_seen = false;
     state_.update_version = std::move(version);
+}
+
+} // namespace ptv
+
+namespace ptv
+{
+namespace
+{
+std::string getting(ListKind kind)
+{
+    switch (kind)
+    {
+    case ListKind::movies:
+        return tr("Getting movies");
+    case ListKind::series:
+        return tr("Getting series");
+    case ListKind::episodes:
+        return tr("Getting episodes");
+    case ListKind::channels:
+        break;
+    }
+    return tr("Getting channels");
+}
+std::string not_got(ListKind kind, const std::string &source)
+{
+    switch (kind)
+    {
+    case ListKind::movies:
+        return locale::fill(tr("Couldn't get %s's movies"), {source});
+    case ListKind::series:
+        return locale::fill(tr("Couldn't get %s's series"), {source});
+    case ListKind::episodes:
+        return tr("Couldn't get the episodes");
+    case ListKind::channels:
+        break;
+    }
+    return locale::fill(tr("Couldn't get %s's channels"), {source});
+}
+std::string has_none(ListKind kind, const std::string &source)
+{
+    switch (kind)
+    {
+    case ListKind::movies:
+        return locale::fill(tr("%s has no movies"), {source});
+    case ListKind::series:
+        return locale::fill(tr("%s has no series"), {source});
+    case ListKind::episodes:
+        return tr("This series has no episodes");
+    case ListKind::channels:
+        break;
+    }
+    return locale::fill(tr("%s has no channels"), {source});
+}
+widgets::EmptyView empty(widgets::EmptyKind kind, std::string title, std::string hint = {},
+                         widgets::EmptyAction action = widgets::EmptyAction::none,
+                         std::string button = {})
+{
+    return {kind, std::move(title), std::move(hint), action, std::move(button)};
+}
+} // namespace
+
+InlineState Messages::inline_for(const ListState &list) const
+{
+    using widgets::EmptyAction;
+    using widgets::EmptyKind;
+    using Show = InlineState::Show;
+    InlineState state;
+    const auto show_empty = [&](widgets::EmptyView view)
+    {
+        state.show = Show::empty;
+        state.empty = std::move(view);
+        return state;
+    };
+    if (!list.any_source)
+        return show_empty(empty(EmptyKind::no_source, tr("Add a source to start watching"), {},
+                                EmptyAction::add_source, tr("Add source")));
+    if (list.all_off)
+        return show_empty(empty(EmptyKind::all_off, tr("All your sources are off"), {},
+                                EmptyAction::go_to_sources, tr("Go to Sources")));
+    if (list.items)
+        return state;
+    if (list.loading_since)
+    {
+        switch (widgets::LoadTimer::stage(list.loading_since, state_.now_ms))
+        {
+        case widgets::LoadStage::none:
+            state.show = Show::nothing;
+            break;
+        case widgets::LoadStage::waiting:
+            state.show = Show::skeleton;
+            break;
+        case widgets::LoadStage::long_wait:
+            state.show = Show::progress;
+            state.progress.label = getting(list.kind);
+            if (list.so_far > 0)
+                state.progress.detail =
+                    locale::fill(tr("%s so far"), {locale::number(list.so_far)});
+            if (list.downloading)
+                state.progress.cancel = tr("Cancel");
+            state.progress.focused = list.cancel_focused;
+            break;
+        }
+        return state;
+    }
+    if (!list.has_list && list.cancelled)
+        return show_empty(empty(EmptyKind::no_list, tr("Not refreshed yet"), {},
+                                EmptyAction::try_again, tr("Refresh")));
+    if (!list.has_list)
+        return show_empty(empty(EmptyKind::no_list, not_got(list.kind, list.source), {},
+                                EmptyAction::try_again, tr("Try again")));
+    if (list.source_has_none)
+        return show_empty(empty(EmptyKind::no_list, has_none(list.kind, list.source)));
+    if (!list.query.empty())
+        return show_empty(empty(EmptyKind::no_results,
+                                locale::fill(tr("No results for \xe2\x80\x9c%s\xe2\x80\x9d"),
+                                             {list.query}),
+                                tr("Check the spelling")));
+    if (list.filtered)
+        return show_empty(empty(EmptyKind::filtered, tr("Nothing here with these filters"), {},
+                                EmptyAction::clear_filters, tr("Clear filters")));
+    if (list.favorites)
+        return show_empty(empty(EmptyKind::filtered, tr("No favorites yet"),
+                                tr("Press Square on a channel to add it")));
+    if (list.watched)
+        return show_empty(empty(EmptyKind::filtered, tr("Nothing watched yet"),
+                                tr("Channels you watch show here")));
+    // Nothing set that Clear filters would undo: parental rules, or an empty category.
+    if (list.kids_only)
+        return show_empty(empty(EmptyKind::filtered, tr("Kids-only mode is on"),
+                                tr("No category is approved for kids yet. A parent can approve "
+                                   "categories or leave kids-only mode in Settings.")));
+    if (list.hidden)
+        return show_empty(empty(EmptyKind::filtered, tr("Hidden by parental controls")));
+    if (list.viewer_hidden)
+        return show_empty(empty(EmptyKind::filtered, tr("Some categories are hidden")));
+    return show_empty(empty(EmptyKind::filtered, tr("Nothing in this list")));
+}
+
+widgets::InlineMessage Messages::partial(ListKind kind, const std::string &source)
+{
+    switch (kind)
+    {
+    case ListKind::movies:
+        return {locale::fill(tr("%s's movies aren't in yet"), {source})};
+    case ListKind::series:
+        return {locale::fill(tr("%s's series aren't in yet"), {source})};
+    case ListKind::episodes:
+        return {locale::fill(tr("%s's episodes aren't in yet"), {source})};
+    case ListKind::channels:
+        break;
+    }
+    return {locale::fill(tr("%s's channels aren't in yet"), {source})};
 }
 
 } // namespace ptv

@@ -143,7 +143,15 @@ class BrowseScreen
     void rebuild_chips();
     std::string current_chip() const;
     static std::string group_key(Group group);
-    ui::EmptyState empty_;
+    ui::EmptyState empty_; // kids-only mode with nothing approved
+    bool kids_only_ = false;
+    InlineState inline_; // what stands in for an empty list
+    widgets::ProgressHold hold_;
+    ListState list_state();
+    bool inline_button() const;
+    // The empty state's button, or Cancel on the bar: true when Cross did something.
+    bool act_inline(ui::Feedback &feedback, Result *result);
+    void draw_inline(ui::Canvas &canvas) const;
     bool favorites_ = false;
     bool selection_mode_ = false;
     Zone zone_ = Zone::grid;

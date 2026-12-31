@@ -660,9 +660,20 @@ bool App::searchable_from_tabs() const
 
 bool App::screen_takes_focus() const
 {
-    if (tabs_.active() == kAbout)
+    switch (tabs_.active())
+    {
+    case kAbout:
         return false;
-    return tabs_.active() != kFavorites || browse_.takes_focus();
+    case kHome:
+        return home_.takes_focus();
+    case kLive:
+    case kFavorites:
+        return browse_.takes_focus();
+    case kVod:
+        return vod_.takes_focus();
+    default:
+        return true;
+    }
 }
 
 void App::refresh(ui::Feedback &feedback)
@@ -973,7 +984,13 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
         if (input.is_pressed(Action::north))
             start_search(feedback);
         else
+        {
             home_.handle(input, feedback);
+            if (home_.take_wants_sources())
+                show_tab(kSources, true);
+            if (home_.take_wants_live())
+                show_tab(kLive, true);
+        }
         break;
     case kSources:
         sources_.handle(input, feedback);
@@ -982,7 +999,11 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
         if (input.is_pressed(Action::north))
             start_search(feedback);
         else
+        {
             vod_.handle(input, feedback);
+            if (vod_.take_wants_sources())
+                show_tab(kSources, true);
+        }
         break;
     case kSettings:
     {
@@ -1579,6 +1600,8 @@ void App::draw_corner(ui::Canvas &canvas, float hints_width) const
     const auto view = shared_.messages.corner_view();
     if (!view)
         return;
+    if (tabs_.active() == kSources && shared_.messages.corner() == Corner::refreshing)
+        return; // the refreshing source's row says it
     const float header = corner_width(canvas.fonts);
     if (corner_in_header(canvas.fonts))
     {
@@ -1940,15 +1963,29 @@ void App::fill_screen_hints(widgets::HintBar &bar) const
         switch (tabs_.active())
         {
         case kHome:
-            hints[count++] = {ui::Button::cross, tr("Watch")};
+            if (home_.no_source())
+                hints[count++] = {ui::Button::cross, tr("Add source")};
+            else if (home_.no_list())
+            {
+                if (const auto state = home_.list_state();
+                    state.empty.action == widgets::EmptyAction::try_again)
+                    hints[count++] = {ui::Button::cross, shared_.model.channels_cancelled()
+                                                             ? tr("Refresh")
+                                                             : tr("Try again")};
+            }
+            else if (!home_.waiting())
+            {
+                hints[count++] = {ui::Button::cross,
+                                  home_.column_empty() ? tr("Browse Live TV") : tr("Watch")};
+                hints[count++] = {ui::Button::dpad, tr("Choose")};
+            }
             hints[count++] = {ui::Button::triangle, tr("Search")};
-            hints[count++] = {ui::Button::dpad, tr("Choose")};
             break;
         case kLive:
         case kFavorites:
             count = browse_.hints(hints, 5);
-            if (browse_.on_letters())
-                break;
+            if (browse_.on_letters() || !shared_.model.has_catalog())
+                break; // categories and multiview need a list
             hints[count++] = {ui::Button::touchpad,
                               tabs_.active() == kFavorites ? tr("Folders") : tr("Categories")};
             hints[count++] = {ui::Button::left_stick,
@@ -1974,10 +2011,19 @@ void App::fill_screen_hints(widgets::HintBar &bar) const
     }
     const bool own_hints =
         tabs_focused_ || letters_open() || (tabs_.active() == kSources && sources_.owns_input());
-    if (!own_hints && tabs_.active() < kSettings && tabs_.active() != kVod)
-        hints[count++] = {ui::Button::options, tr("Update")};
-    // Six at most: Page gives way first (the tabs' cue shows it), then Update (Options still
-    // updates, and Sources says it). Circle is never left out.
+    // Refresh acts on a source with a list and no refresh running; otherwise the inline state
+    // has the one button.
+    const Model &model = shared_.model;
+    // A row whose Cross already says Refresh needs no second one.
+    const bool cross_refreshes = std::any_of(hints, hints + count, [](const ui::Hint &hint)
+                                             { return hint.button == ui::Button::cross &&
+                                                      std::string_view(hint.label) == tr("Refresh"); });
+    if (!own_hints && !cross_refreshes && tabs_.active() < kSettings && tabs_.active() != kVod &&
+        (tabs_.active() == kSources ||
+         (model.has_catalog() && !model.refreshing() && model.is_set_up(model.active_source()))))
+        hints[count++] = {ui::Button::options, tr("Refresh")};
+    // Six at most: Page gives way first (the tabs' cue shows it), then Refresh (Options still
+    // refreshes, and Sources says it). Circle is never left out.
     for (const ui::Button gives_way : {ui::Button::l2, ui::Button::options})
         for (int i = 0; i < count && count > widgets::HintBar::kMost; ++i)
             if (hints[i].button == gives_way)

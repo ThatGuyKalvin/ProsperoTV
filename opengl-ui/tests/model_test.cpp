@@ -197,7 +197,7 @@ TEST_F(ModelTest, FirstOpenDownloadsSavesAndSaysSo)
     EXPECT_TRUE(fs::exists(dir_ + "/prosperotv-custom-catalog.sqlite3"));
     const std::vector<ptv::Notice> notices = model.take_notices();
     ASSERT_EQ(notices.size(), 1u);
-    EXPECT_EQ(notices[0].title, "Lists updated");
+    EXPECT_EQ(notices[0].title, "Lists refreshed");
     EXPECT_EQ(notices[0].body, "12 channels");
     EXPECT_TRUE(model.take_notices().empty());
     model.close();

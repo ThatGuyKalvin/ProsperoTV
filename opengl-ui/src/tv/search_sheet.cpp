@@ -10,6 +10,7 @@
 #include "tv/persisted_text.hpp"
 #include "tv/title_text.hpp"
 #include "tv/widgets/focus.hpp"
+#include "tv/widgets/progress.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -200,6 +201,8 @@ bool SearchSheet::usable(Zone zone) const
         return !model.categories().empty();
     case Zone::language:
         return !model.languages().empty();
+    case Zone::show: // greyed out with no channel to show: Reset beside it takes the step
+        return model.visible_count() > 0;
     default:
         return true;
     }
@@ -263,9 +266,9 @@ void SearchSheet::step(int direction, ui::Feedback &feedback)
         if (order[i] == here)
             at = i;
     for (int next = at + direction; next >= 0 && next < count; next += direction)
-        if (usable(order[next]))
+        if (usable(order[next]) || order[next] == Zone::show)
         {
-            go(order[next], feedback);
+            go(usable(order[next]) ? order[next] : Zone::reset, feedback);
             return;
         }
     // The end of the drawer answers softly.
@@ -475,7 +478,7 @@ void SearchSheet::handle(const InputFrame &input, ui::Feedback &feedback)
         else if (nav == Direction::left || nav == Direction::right)
         {
             const Zone other = nav == Direction::right ? Zone::reset : Zone::show;
-            if (other == zone_)
+            if (other == zone_ || !usable(other))
                 feedback.play(audio::Cue::error, 1.0f, 0.4f, 0.6f);
             else
                 go(other, feedback);
@@ -486,6 +489,11 @@ void SearchSheet::handle(const InputFrame &input, ui::Feedback &feedback)
         }
         else if (input.is_pressed(Action::confirm))
         {
+            if (zone_ == Zone::show && model.visible_count() == 0)
+            {
+                feedback.play(audio::Cue::error, 1.0f, 0.4f, 0.6f); // no channel to show
+                break;
+            }
             press_.trigger();
             if (zone_ == Zone::show)
             {
@@ -509,7 +517,7 @@ void SearchSheet::update(float dt)
     if (model.revision() != seen_revision_)
         sync();
     if (!usable(zone_))
-        zone_ = Zone::field;
+        zone_ = zone_ == Zone::show ? Zone::reset : Zone::field;
 
     const bool open = sheet_.is_open();
     if (open && !model.searching() && !model.refresh_running())
@@ -659,7 +667,8 @@ void SearchSheet::draw_content(ui::Canvas &canvas, float) const
     draw_focus(list, show, paint.control_radius(show), FocusKind::small, show_focus_.value);
     draw_focus(list, reset, paint.control_radius(reset), FocusKind::small, reset_focus_.value);
     paint.button(show, tr("Show the channels"), ui::ButtonKind::primary,
-                 {show_focus_.value, zone_ == Zone::show ? press_.value : 0.0f, false});
+                 {show_focus_.value, zone_ == Zone::show ? press_.value : 0.0f,
+                  model.visible_count() == 0});
     paint.button(
         reset, tr("Reset"), ui::ButtonKind::secondary,
         {reset_focus_.value, zone_ == Zone::reset ? press_.value : 0.0f, !model.filtering()});
@@ -898,17 +907,50 @@ void SearchSheet::draw_results(ui::Canvas &canvas) const
         ui::text(list, detail, detail.font->fit(readable(detail, description), 19, 748),
                  kMargin + 174, y + 61, 19, theme.text_muted);
     }
-    if (shown_.empty())
+    const Model &model = shared_.model;
+    const ModelStatus wait = model.query().empty() ? ModelStatus::search_prompt : model.search_empty();
+    // A list still on its way names its source and what is missing.
+    const auto *source = model.saved_source(model.selected_source_id());
+    const std::string name = source ? source_display_name(*source) : std::string();
+    widgets::InlineMessage partial;
+    if (wait == ModelStatus::search_wait_channels)
+        partial = Messages::partial(ListKind::channels, name);
+    else if (wait == ModelStatus::search_wait_films)
+        partial = Messages::partial(ListKind::movies, name);
+    else if (wait == ModelStatus::search_wait_shows)
+        partial = Messages::partial(ListKind::series, name);
+    else if (wait == ModelStatus::search_wait_both)
+        partial.text = locale::fill(tr("%s's movies and series aren't in yet"), {name});
+    else if (wait == ModelStatus::search_wait_sources)
+        partial.text = tr("Other saved sources aren't in yet");
+    else if (wait == ModelStatus::search_wait_guide)
+        partial.text = tr("The program guide isn't in yet");
+    const bool none = results_.empty() && wait == ModelStatus::search_no_matches;
+    if (none)
+    {
+        ListState state; // a search that came back with nothing: one of the five
+        state.has_list = true;
+        state.query = model.query();
+        widgets::draw_empty(list, canvas.fonts, kMargin + 480, top + 120, 900,
+                            shared_.messages.inline_for(state).empty, false);
+    }
+    else if (results_.empty() && !partial.text.empty()) // the wait is the body, said once
+        widgets::draw_inline(list, canvas.fonts, kMargin + 24, top + 40, 912, partial);
+    else if (shown_.empty())
         ui::paragraph(list, canvas.fonts.regular, empty_text(), kMargin + 24, top + 40, 27, 900,
                       38, theme.text, 3);
-    ui::paragraph(list, canvas.fonts.regular, shared_.model.search_status(), kMargin + 24, 850, 18,
-                  900, 26, theme.text_muted, 3);
-    // No count before a search; one that may still grow says so.
-    const bool asked = !shared_.model.query().empty();
+    // Under results still coming, the wait; otherwise the lists' status.
+    if (!results_.empty() && !partial.text.empty())
+        widgets::draw_inline(list, canvas.fonts, kMargin + 24, 862, 912, partial);
+    else if (partial.text.empty())
+        ui::paragraph(list, canvas.fonts.regular, model.search_status(), kMargin + 24, 850, 18,
+                      900, 26, theme.text_muted, 3);
+    // No count before a search, nor under "No results"; one that may still grow says so.
+    const bool asked = !model.query().empty() && !none;
     const std::string footer =
         truncated_ ? std::string(tr("First 250 matches per kind. Narrow the search."))
         : !asked   ? std::string()
-        : shared_.model.search_loading()
+        : wait != ModelStatus::search_no_matches
             ? locale::count("%s result so far", "%s results so far", shown_.size())
             : locale::count("%s result", "%s results", shown_.size());
     ui::text(list, canvas.fonts.regular, footer, kMargin + 24, 951, 19, theme.text_muted);

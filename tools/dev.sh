@@ -69,6 +69,7 @@ run() {
         -e BUILD_JOBS="$(env_value BUILD_JOBS)" -e TREE="${TREE:-/w/app-build}" \
         -e HOST_SANITIZE="${HOST_SANITIZE:-0}" -e LINT_SKIP_TIDY="${LINT_SKIP_TIDY:-}" \
         -e TV_LANGUAGE_OVERRIDE="${TV_LANGUAGE_OVERRIDE:-}" -e TV_SYSTEM_LANGUAGE="${TV_SYSTEM_LANGUAGE:-}" \
+        -e LIVE_DELAY_MS="${LIVE_DELAY_MS:-}" \
         "$IMAGE" bash /src/tools/dev/inside.sh "$@"
 }
 
