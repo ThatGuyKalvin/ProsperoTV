@@ -143,6 +143,7 @@ enum class JobClass : std::uint8_t
     recording,
     portal_link,
     share,
+    group, // the versions across sources (group_job)
     free,
     count,
 };

@@ -285,6 +285,7 @@ constexpr ClassInfo kClasses[] = {
     {"iptv-record", 2 * kMiB, false, false, false, false, OnClose::finish},       // recording
     {"ptv-portal-link", 2 * kMiB, false, false, false, true, OnClose::cancel},    // portal_link
     {"ptv-share", 2 * kMiB, false, false, false, true, OnClose::cancel},          // share
+    {"ptv-group", 512 * kKiB, false, true, false, false, OnClose::interrupt},     // group
     {"ptv-free", 256 * kKiB, false, false, false, false, OnClose::finish},        // free
 };
 static_assert(std::size(kClasses) == static_cast<std::size_t>(JobClass::count));
