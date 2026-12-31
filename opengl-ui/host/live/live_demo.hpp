@@ -16,5 +16,8 @@ bool prepare_demo(const std::string &folder, const std::string &sample_playlist,
                   const std::string &logo, bool large = false);
 // Adds the playlist and the account to a data folder that has no sources yet.
 bool add_demo_sources(const std::string &data_dir);
+// --slow-sources: two more saved playlists, their catalogs already on disk, for a
+// search across four sources.
+bool add_slow_sources(const std::string &data_dir, const std::string &folder);
 
 } // namespace live

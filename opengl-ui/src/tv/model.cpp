@@ -18,6 +18,8 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+#include <map>
 #include <string_view>
 #include <utility>
 
@@ -1126,7 +1128,8 @@ void Model::rebuild_visible()
         if ((marks_[index] & 4u) != 0)
             continue;
         // Live TV's category chip; Favorites is a list of its own, narrowed by a search only.
-        if (!provider_category_.empty() && group_ != Group::favorites)
+        // Search covers every category, as its own Category list says.
+        if (!provider_category_.empty() && group_ != Group::favorites && !searching_)
         {
             const auto channel = catalog_[index];
             bool matches = category_belongs(channel.group_title, provider_category_);
@@ -1405,11 +1408,6 @@ void Model::text_answered(std::uint32_t id, std::string text)
     case TextField::channel_search:
         set_query(text);
         break;
-    case TextField::vod_search:
-        view.vod_query = std::move(text);
-        view.vod_focus = 0;
-        ++revision_;
-        break;
     case TextField::guide_url:
         if (!set_guide_url(guide_edit_source_, text))
             notify(Level::error, NoticeCode::guide_url_not_saved);
@@ -1629,6 +1627,12 @@ bool Model::play(unsigned catalog_index)
     if (library_.ready() && !library_.remember_channel(selected_source_id_, channel.id))
         notify(Level::warning, NoticeCode::last_channel_not_saved);
     mark_lists();
+    // Recent may have had none: its chip turns on. Counted from its few ids, not the catalog.
+    unsigned recent = 0;
+    for (const auto &id : user_.recent_channel_ids)
+        if (const auto at = catalog_.Find(id); at < marks_.size() && (marks_[at] & 4u) == 0)
+            ++recent;
+    group_sizes_[static_cast<unsigned>(Group::recent)] = recent;
     return true;
 }
 
@@ -1660,6 +1664,7 @@ void Model::report_watch(std::string_view channel_id)
         if (index < channel_history_.size())
             channel_history_[index].watches =
                 std::min<std::int64_t>(channel_history_[index].watches + 1, 2147483647);
+        ++lists_revision_; // Most watched may have had none: its chip turns on
         recount_groups();
         rebuild_visible();
     }
@@ -2657,15 +2662,15 @@ void Model::consume_refresh()
     }
 }
 
-std::vector<Model::SearchResult> Model::search_results(std::string_view query,
-                                                       bool *truncated) const
+std::vector<Model::SearchResult> Model::local_search_results(std::string_view query,
+                                                             bool *truncated) const
 {
     std::vector<SearchResult> rows;
     if (truncated)
         *truncated = false;
     if (query.empty())
         return rows;
-    constexpr unsigned limit = 250;
+    constexpr unsigned limit = kSearchLimit;
     const auto source = source_id(active_source_);
     const auto append = [&](SearchResult row, unsigned &count)
     {
@@ -2730,7 +2735,6 @@ std::vector<Model::SearchResult> Model::search_results(std::string_view query,
             break;
     }
     if (searching_)
-    {
         if (const auto *active = saved_source(selected_source_id_))
             for (auto &row : rows)
             {
@@ -2738,36 +2742,59 @@ std::vector<Model::SearchResult> Model::search_results(std::string_view query,
                 row.source_name = active->name;
                 row.source_kind = active->kind;
             }
-        if (query == discovery_query_)
-        {
-            // Read each provider's current rules once for this result refresh.
-            std::map<std::uint64_t, DiscoverySource> policies;
-            for (const auto &match : discovery_matches_)
-            {
-                auto [policy, inserted] = policies.try_emplace(match.result.source_id);
-                if (inserted)
-                    policy->second = discovery_policy(match.result.source_id);
-                if (discovery_allowed(match, &policy->second) &&
-                    (match.result.kind != SearchResult::Kind::channel ||
-                     ((quality_ == kQualityAny || quality_ == quality_of(match.item)) &&
-                      matches_channel_filters(match.item, country_, category_, language_))))
-                    rows.push_back(match.result);
-            }
-        }
-        if (truncated)
-            *truncated |= discovery_truncated_;
-        unsigned counts[4]{};
-        rows.erase(std::remove_if(rows.begin(), rows.end(),
-                                  [&](const SearchResult &row)
-                                  {
-                                      if (++counts[static_cast<unsigned>(row.kind)] <= limit)
-                                          return false;
-                                      if (truncated)
-                                          *truncated = true;
-                                      return true;
-                                  }),
-                   rows.end());
+    return rows;
+}
+
+std::vector<Model::SearchResult> Model::discovery_results(std::string_view query, std::size_t from,
+                                                          std::size_t *next, bool *truncated) const
+{
+    std::vector<SearchResult> rows;
+    const bool current = searching_ && query == discovery_query_ && !query.empty();
+    if (next)
+        *next = current ? discovery_matches_.size() : 0;
+    if (truncated)
+        *truncated = current && discovery_truncated_;
+    if (!current)
+        return rows;
+    // Read each provider's current rules once for this result refresh.
+    std::map<std::uint64_t, DiscoverySource> policies;
+    for (std::size_t i = from; i < discovery_matches_.size(); ++i)
+    {
+        const auto &match = discovery_matches_[i];
+        auto [policy, inserted] = policies.try_emplace(match.result.source_id);
+        if (inserted)
+            policy->second = discovery_policy(match.result.source_id);
+        if (discovery_allowed(match, &policy->second) &&
+            (match.result.kind != SearchResult::Kind::channel ||
+             ((quality_ == kQualityAny || quality_ == quality_of(match.item)) &&
+              matches_channel_filters(match.item, country_, category_, language_))))
+            rows.push_back(match.result);
     }
+    return rows;
+}
+
+std::vector<Model::SearchResult> Model::search_results(std::string_view query,
+                                                       bool *truncated) const
+{
+    auto rows = local_search_results(query, truncated);
+    if (!searching_)
+        return rows;
+    bool cut = false;
+    auto more = discovery_results(query, 0, nullptr, &cut);
+    std::move(more.begin(), more.end(), std::back_inserter(rows));
+    if (truncated)
+        *truncated |= cut;
+    unsigned counts[4]{};
+    rows.erase(std::remove_if(rows.begin(), rows.end(),
+                              [&](const SearchResult &row)
+                              {
+                                  if (++counts[static_cast<unsigned>(row.kind)] <= kSearchLimit)
+                                      return false;
+                                  if (truncated)
+                                      *truncated = true;
+                                  return true;
+                              }),
+               rows.end());
     return rows;
 }
 

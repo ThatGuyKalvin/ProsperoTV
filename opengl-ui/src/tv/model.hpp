@@ -465,8 +465,29 @@ class Model final : private jobs::Policy
     {
         return searching_;
     }
+    // At most kSearchLimit of each kind: this source's, then the other saved sources'.
+    static constexpr unsigned kSearchLimit = 250;
     std::vector<SearchResult> search_results(std::string_view query,
                                              bool *truncated = nullptr) const;
+    // The parts: this source's results, and the other sources' from match `from` on
+    // (*next: where the next call starts, within one discovery_generation()).
+    std::vector<SearchResult> local_search_results(std::string_view query,
+                                                   bool *truncated = nullptr) const;
+    std::vector<SearchResult> discovery_results(std::string_view query, std::size_t from,
+                                                std::size_t *next, bool *truncated) const;
+    unsigned local_search_revision() const
+    {
+        return search_movies_.revision() + search_shows_.revision();
+    }
+    unsigned discovery_revision() const
+    {
+        return discovery_revision_;
+    }
+    // Changes when the other sources' matches start over (discovery_results from 0 again).
+    unsigned discovery_generation() const
+    {
+        return discovery_generation_;
+    }
     // worded in status_text.cpp; moves to the presenter in L3
     std::string search_status() const;
     // What an empty result list says: never "no matches" while anything is on its way.
@@ -482,8 +503,13 @@ class Model final : private jobs::Policy
     bool channel_visible(unsigned index) const;
     bool search_loading() const
     {
-        return search_busy() || search_pending() || discovering() ||
+        return search_busy() || search_pending() || discovering() || !discovery_rest_.empty() ||
                (searching_ && !query_.empty() && query_ != discovery_query_);
+    }
+    // The live demo's --slow-sources: a wait before each saved source's search.
+    void set_discovery_pace(std::uint64_t microseconds)
+    {
+        discovery_pace_us_ = microseconds;
     }
     // Saved on-demand lists still to fetch again after a live refresh.
     bool refetching_on_demand() const
@@ -529,7 +555,6 @@ class Model final : private jobs::Policy
                            std::uint64_t duration_us);
     bool finish_vod(const PlayRequest &request, std::uint64_t position_us,
                     std::uint64_t duration_us, bool completed);
-    bool ask_vod_query();
 
     // ---- the catalog ----
     bool has_catalog() const
@@ -1180,6 +1205,7 @@ class Model final : private jobs::Policy
         iptv::Channel item;
     };
     void poll_discovery();
+    void collect_discovery_sources();
     void stop_discovery();
     bool reap_discovery();
     DiscoverySource discovery_policy(std::uint64_t source) const;
@@ -1195,6 +1221,8 @@ class Model final : private jobs::Policy
         std::string query, country, category, language;
         unsigned quality = 0;
         CacheGate *gate = nullptr;
+        // Matches per kind so far, the earlier sources' too: each kind stops at 250.
+        unsigned counts[4]{};
         // The answer, read once ended.
         std::vector<DiscoveryMatch> matches;
         unsigned missing = 0;
@@ -1212,7 +1240,12 @@ class Model final : private jobs::Policy
     }
     // Queued or at work; one let go is the scheduler's, and the next one waits for it.
     std::shared_ptr<DiscoveryJob> discovery_job_;
+    // One job per saved source, in source order, so each source's results come in as it ends.
+    std::vector<DiscoverySource> discovery_rest_;
+    unsigned discovery_counts_[4]{};
+    std::uint64_t discovery_pace_us_ = 0;
     std::vector<DiscoveryMatch> discovery_matches_;
+    unsigned discovery_generation_ = 0; // a new one each time the matches start over
     std::string discovery_query_, discovery_requested_;
     std::uint64_t discovery_due_ = 0;
     unsigned discovery_revision_ = 0, discovery_missing_ = 0;

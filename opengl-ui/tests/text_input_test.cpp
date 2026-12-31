@@ -313,7 +313,6 @@ TEST_F(TextInputTest, EveryPromptTitleFitsTheConsoleInEveryLanguage)
     } reset;
     const char *titles[] = {
         "Search channels or programs on now",
-        "Search on demand",
         "XMLTV URL (empty uses provider guide)",
         "XMLTV channel ID (empty matches automatically)",
         "New parent PIN",

@@ -60,7 +60,8 @@ struct Options
     live::ServerOptions server;
     std::string fonts, playlist, logo, data;
     int width = 1280, height = 720;
-    bool reset = false, empty = false, preview = true, intro = false, large = false;
+    bool reset = false, empty = false, preview = true, intro = false, large = false,
+         slow_sources = false;
 };
 
 // ---- pictures --------------------------------------------------------------
@@ -408,6 +409,14 @@ class Preview
           encoder_(server, screen.width(), screen.height()),
           model_(std::make_unique<ptv::Model>(options.data)), settings_(load_settings(options.data))
     {
+        pace();
+    }
+
+    // --slow-sources: other saved sources answer a search one by one.
+    void pace()
+    {
+        if (options_.slow_sources)
+            model_->set_discovery_pace(2'000'000);
     }
 
     bool run()
@@ -759,6 +768,7 @@ class Preview
         }
         model_ = std::make_unique<ptv::Model>(options_.data);
         session_.reset();     // as on the console: the restored library has its own items
+        pace();
         model_->view.tab = 5; // back to Settings
         model_->sleep_timer = sleep_timer;
         model_->resume_last(false);
@@ -829,6 +839,8 @@ bool read_options(int argc, char **argv, Options *options)
             options->intro = true;
         else if (name == "--large")
             options->large = true;
+        else if (name == "--slow-sources")
+            options->slow_sources = true;
         else if (i + 1 >= argc)
             ok = false;
         else if (name == "--port")
@@ -913,6 +925,7 @@ int main(int argc, char **argv)
     if (!live::prepare_demo(options.data + "/demo", options.playlist, options.logo,
                             options.large) ||
         (fresh && !options.empty && !live::add_demo_sources(options.data)) ||
+        (options.slow_sources && !live::add_slow_sources(options.data, options.data + "/demo")) ||
         !ptv::recover_settings(options.data, error))
     {
         std::fprintf(stderr, "the data folder %s could not be prepared: %s\n", options.data.c_str(),

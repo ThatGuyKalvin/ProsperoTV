@@ -5,16 +5,28 @@
 #pragma once
 
 #include "tv/shared.hpp"
+#include "tv/widgets/chips.hpp"
 #include "ui/components/search_field.hpp"
 #include "ui/components/select.hpp"
 #include "ui/components/sheet.hpp"
 #include "ui/components/tabs.hpp"
 #include "ui/glyphs.hpp"
 
+#include <cstdint>
+
 namespace ptv
 {
 // A result's second line: source, detail and, for a programme, its start.
 std::string search_result_line(const Model::SearchResult &result);
+
+// What a result is, as the type chips name it: Live TV holds channels and programs.
+enum class SearchType : std::uint8_t
+{
+    all,
+    live,
+    movies,
+    series,
+};
 
 // The list behind the drawer answers every change at once, so there is
 // nothing to apply: closing it only puts the drawer away.
@@ -23,7 +35,8 @@ class SearchSheet
   public:
     explicit SearchSheet(Shared &shared);
 
-    void open(ui::Feedback &feedback);
+    // Starts on the type it was opened from.
+    void open(ui::Feedback &feedback, SearchType type = SearchType::all);
     // Without a sound or an exit (the menu is closing).
     void dismiss();
     bool is_open() const
@@ -35,13 +48,46 @@ class SearchSheet
     void handle(const InputFrame &input, ui::Feedback &feedback);
     void update(float dt);
     void draw(ui::Canvas &canvas) const;
+    void hints(widgets::HintBar &bar) const;
     std::optional<Model::SearchResult> take_navigation();
+    // Tests: the chips, and the results the chosen ones show.
+    const widgets::Chips &types() const
+    {
+        return types_;
+    }
+    const widgets::Chips &sources() const
+    {
+        return sources_;
+    }
+    bool on_sources() const
+    {
+        return zone_ == Zone::sources;
+    }
+    bool on_types() const
+    {
+        return zone_ == Zone::types;
+    }
+    std::vector<Model::SearchResult> shown_results() const;
+    std::optional<Model::SearchResult> focused_result() const
+    {
+        if (zone_ != Zone::results || shown_.empty())
+            return std::nullopt;
+        return results_[shown_[static_cast<std::size_t>(result_focus_)]];
+    }
+    bool truncated() const
+    {
+        return truncated_;
+    }
+    // What the empty list says: the prompt for its type, or where the matches are.
+    std::string empty_text() const;
 
   private:
     enum class Zone
     {
         field,
         results,
+        types,   // the type chips above the results
+        sources, // the source chips under them
         country,
         category,
         language,
@@ -56,6 +102,13 @@ class SearchSheet
     // The dropdowns and the field as the model has them.
     void sync();
     void sync_results();
+    void refilter(const std::optional<Model::SearchResult> &focused);
+    void chosen(ui::Feedback &feedback);
+    // The chips from the results: types disable when empty, a source shows once it has some.
+    void sync_chips();
+    bool shows(const Model::SearchResult &result) const;
+    float results_top() const;
+    int rows() const;
     void draw_results(ui::Canvas &canvas) const;
     void reset(ui::Feedback &feedback);
     Rect area() const;
@@ -64,9 +117,14 @@ class SearchSheet
     void draw_unlisted(ui::Canvas &canvas, const Rect &row, const char *label) const;
 
     std::vector<Model::SearchResult> results_;
+    std::vector<unsigned> shown_; // results_ under the chosen chips
+    widgets::Chips types_, sources_;
     std::optional<Model::SearchResult> navigation_;
     std::string results_query_;
-    unsigned results_revision_ = ~0u, catalog_revision_ = ~0u;
+    unsigned results_revision_ = ~0u, local_revision_ = ~0u, discovery_revision_ = ~0u;
+    unsigned discovery_generation_ = ~0u;
+    std::size_t discovery_next_ = 0;  // the other sources' matches held so far
+    unsigned kind_counts_[4]{};       // results held of each kind, up to the limit
     int result_focus_ = 0, result_top_ = 0;
     bool truncated_ = false;
     Shared &shared_;

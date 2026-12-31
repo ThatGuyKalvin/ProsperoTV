@@ -1295,7 +1295,7 @@ void SourcesScreen::draw(ui::Canvas &canvas) const
         if (counts.movies)
             line += " \xc2\xb7 " + locale::count("%s movie", "%s movies", *counts.movies);
         if (counts.shows)
-            line += " \xc2\xb7 " + locale::count("%s TV show", "%s TV shows", *counts.shows);
+            line += " \xc2\xb7 " + locale::count("%s series", "%s series", *counts.shows);
         ui::text(draw, fonts.semibold, fonts.semibold.font->fit(line, 24, width), left, 477, 24,
                  theme.text);
         ui::paragraph(draw, fonts.regular, model.source_detail(), left, 509, 22, width, 30,

@@ -13,6 +13,7 @@
 #include "tv/preview.hpp"
 #include "tv/ui_session.hpp"
 #include "tv/widgets/focus.hpp"
+#include "tv/widgets/hints.hpp"
 #include "tv/widgets/ui_context.hpp"
 
 namespace ptv

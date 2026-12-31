@@ -30,7 +30,7 @@ template <class Code> struct Key
 };
 
 const Key<VodStatus> kVod[] = {
-    {VodStatus::choose_kind, "Choose Movies or TV shows."},
+    {VodStatus::choose_kind, "Choose Movies or Series."},
     {VodStatus::choose_source,
      "Choose a playlist or Xtream account in Sources to browse on-demand titles."},
     {VodStatus::playlist_empty, "The playlist has no titles in this list."},
@@ -43,7 +43,7 @@ const Key<VodStatus> kVod[] = {
     {VodStatus::not_saved, "List loaded, but it could not be saved."},
     {VodStatus::first_titles, "The first %u titles of a longer list", Arg::number},
     {VodStatus::saving_films, "Saving %s film…", Arg::count, "Saving %s films…"},
-    {VodStatus::saving_shows, "Saving %s TV show…", Arg::count, "Saving %s TV shows…"},
+    {VodStatus::saving_shows, "Saving %s series…", Arg::count, "Saving %s series…"},
     {VodStatus::saving_list, "Saving the list…"},
     {VodStatus::wait_stopping, "Waiting for the previous download to stop"},
     {VodStatus::wait_saving, "Waiting for the list to be saved"},
@@ -52,13 +52,13 @@ const Key<VodStatus> kVod[] = {
     {VodStatus::wait_other, "Waiting for another list"},
     {VodStatus::reading_films, "Reading the saved films…"},
     {VodStatus::reading_list, "Loading the saved list…"},
-    {VodStatus::reading_shows, "Reading the saved TV shows…"},
+    {VodStatus::reading_shows, "Reading the saved series…"},
     {VodStatus::loading_details, "Loading title details…"},
     {VodStatus::downloading_episodes, "Downloading the episodes…"},
     {VodStatus::downloading_films, "Downloading films…"},
-    {VodStatus::downloading_shows, "Downloading TV shows…"},
+    {VodStatus::downloading_shows, "Downloading series…"},
     {VodStatus::downloading_films_count, "Downloading films: %s so far", Arg::number},
-    {VodStatus::downloading_shows_count, "Downloading TV shows: %s so far", Arg::number},
+    {VodStatus::downloading_shows_count, "Downloading series: %s so far", Arg::number},
     {VodStatus::no_account, "Set up an Xtream account in Sources."},
     {VodStatus::list_failed, "The provider's on-demand list could not be downloaded."},
     {VodStatus::no_connection, "The on-demand connection could not start."},
@@ -95,21 +95,22 @@ const Key<ModelStatus> kModel[] = {
     {ModelStatus::check_total, "Total: %s", Arg::number},
     {ModelStatus::search_waiting_channels, "Waiting for the channel list"},
     {ModelStatus::search_unavailable, "Unavailable for this source"},
-    {ModelStatus::search_discovering, "Searching saved sources…"},
+    {ModelStatus::search_discovering, "Searching %s more saved list…", Arg::count,
+     "Searching %s more saved lists…"},
     {ModelStatus::search_missing, "%s saved list unavailable; refresh in Sources.", Arg::count,
      "%s saved lists unavailable; refresh in Sources."},
     {ModelStatus::search_offline, "Searched your saved lists"},
     {ModelStatus::search_movies, "Movies: %s"},
-    {ModelStatus::search_shows, "TV shows: %s"},
+    {ModelStatus::search_shows, "Series: %s"},
     {ModelStatus::search_guide, "Guide: %s"},
     {ModelStatus::search_guide_loading, "Loading"},
     {ModelStatus::search_guide_saved, "Saved programs"},
     {ModelStatus::search_guide_missing, "No guide available"},
     {ModelStatus::search_prompt, "Enter a title or channel name to search everything."},
     {ModelStatus::search_wait_channels, "No matches yet. The channel list is still loading."},
-    {ModelStatus::search_wait_both, "No matches yet. Films and TV shows are still loading."},
+    {ModelStatus::search_wait_both, "No matches yet. Movies and series are still loading."},
     {ModelStatus::search_wait_films, "No matches yet. Films are still loading."},
-    {ModelStatus::search_wait_shows, "No matches yet. TV shows are still loading."},
+    {ModelStatus::search_wait_shows, "No matches yet. Series are still loading."},
     {ModelStatus::search_wait_sources,
      "No matches yet. The other saved sources are still being searched."},
     {ModelStatus::search_wait_guide, "No matches yet. The program guide is still loading."},
@@ -468,7 +469,10 @@ std::string Model::search_status() const
                : library.available()            ? library.status()
                                                 : status_text(ModelStatus::search_unavailable);
     };
-    const auto saved = discovering()        ? status_text(ModelStatus::search_discovering)
+    // Lists still to answer, then the sources whose list is not saved, else all were read.
+    const std::size_t pending = discovery_rest_.size() + (discovering() ? 1u : 0u);
+    const auto saved = pending ? status_text(ModelStatus::search_discovering,
+                                             {std::to_string(pending)})
                        : discovery_missing_ ? status_text(ModelStatus::search_missing,
                                                           {std::to_string(discovery_missing_)})
                                             : status_text(ModelStatus::search_offline);

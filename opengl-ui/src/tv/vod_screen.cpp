@@ -12,6 +12,7 @@
 #include <map>
 #include <set>
 #include <cstdlib>
+#include <initializer_list>
 #include <iterator>
 
 namespace ptv
@@ -340,7 +341,7 @@ void VodScreen::sync()
     category_text_ = view.vod_category;
     if (view.vod_kind < 0)
         rows_ = {{Kind::movies, tr("Movies"), {}, 0, model.vod_count(VodKind::movies)},
-                 {Kind::shows, tr("TV shows"), {}, 0, model.vod_count(VodKind::series)}};
+                 {Kind::shows, tr("Series"), {}, 0, model.vod_count(VodKind::series)}};
     else
     {
         const auto &catalog = vod.catalog();
@@ -747,11 +748,6 @@ void VodScreen::handle_input(const InputFrame &input, ui::Feedback &feedback)
         sync();
         return;
     }
-    if (input.is_pressed(Action::north) && view.vod_kind >= 0)
-    {
-        model.ask_vod_query();
-        return;
-    }
     const auto old = view.vod_focus;
     if (input.nav == Direction::right && !input.nav_repeat && letters_worth_opening() &&
         (view.vod_focus % columns() == columns() - 1 ||
@@ -932,7 +928,7 @@ void VodScreen::draw(ui::Canvas &canvas) const
     const auto lit = kWhite.with_alpha(0.16f);
     const std::string heading = view.vod_kind < 0    ? tr("On demand")
                                 : view.vod_kind == 0 ? tr("Movies")
-                                : view.vod_kind == 1 ? tr("TV shows")
+                                : view.vod_kind == 1 ? tr("Series")
                                                      : view.vod_series_name;
     const auto &face = title_face(fonts, heading);
     ui::text(draw, fonts.semibold, tr("YOUR LIBRARY"), kMargin, 163, 17, tone::accent_text,
@@ -969,10 +965,6 @@ void VodScreen::draw(ui::Canvas &canvas) const
                                    tone::accent.with_alpha(0.6f));
             const auto &font = face_for(fonts, fonts.semibold, row.text);
             ui::text(draw, font, readable(font, row.text), box.x + 40, box.y + 116, 48, white);
-            const auto count = row.count ? locale::count("%s title", "%s titles", *row.count)
-                               : model.search_loading() ? std::string(tr("Loading…"))
-                                                        : std::string("—");
-            ui::text(draw, fonts.regular, count, box.x + 42, box.y + 166, 24, muted);
             ui::text(draw, fonts.semibold, tr("Browse library"), box.x + 42, box.y + 376, 25,
                      selected ? accent : muted);
         }
@@ -1069,14 +1061,22 @@ void VodScreen::draw_letters(ui::Canvas &canvas) const
 }
 int VodScreen::hints(ui::Hint *out, int capacity) const
 {
-    if (letters_.is_open())
+    const auto only = [&](std::initializer_list<ui::Hint> hints)
     {
-        const ui::Hint hints[] = {{ui::Button::cross, tr("Choose")},
-                                  {ui::Button::circle, tr("Back")}};
-        const int count = std::min(capacity, static_cast<int>(std::size(hints)));
-        std::copy_n(hints, count, out);
+        const int count = std::min(capacity, static_cast<int>(hints.size()));
+        std::copy_n(hints.begin(), count, out);
         return count;
-    }
+    };
+    if (letters_.is_open())
+        return only({{ui::Button::cross, tr("Choose")}, {ui::Button::circle, tr("Back")}});
+    if (filters_open_)
+        return only({{ui::Button::dpad, tr("Change")},
+                     {ui::Button::square, tr("Reset")},
+                     {ui::Button::cross, tr("Close")}});
+    if (details_open_)
+        return only({{ui::Button::dpad, tr("Scroll")},
+                     {ui::Button::cross, focused_plays() ? tr("Watch") : tr("Open")},
+                     {ui::Button::circle, tr("Back")}});
     ui::Hint hints[7];
     int count = 0;
     if (!focused() || focused()->count != 0)
@@ -1201,15 +1201,6 @@ void VodScreen::draw_filters(ui::Canvas &canvas) const
         ui::text(list, face, face.font->fit(readable(face, values[i]), 28, 1280), 300, y + 54, 28,
                  kWhite);
     }
-    const ui::Hint hints[] = {{ui::Button::dpad, tr("Change")},
-                              {ui::Button::square, tr("Reset")},
-                              {ui::Button::cross, tr("Close")}};
-    ui::HintLayout layout;
-    layout.size = 32.0f;
-    layout.text_size = 24.0f;
-    layout.item_gap = 34.0f;
-    layout.cy = 702.0f;
-    draw_hint_row(list, canvas.fonts, hints, 3, 280, 1360, layout);
     ui::text(list, canvas.fonts.regular,
              tr("Filters use loaded metadata. Open a title to fetch missing details."), 280, 770,
              22, shared_.theme.text_muted);
@@ -1263,15 +1254,6 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
                       shared_.theme.text_muted, 100);
     }
     list.pop_clip();
-    const ui::Hint hints[] = {{ui::Button::dpad, tr("Scroll")},
-                              {ui::Button::cross, focused_plays() ? tr("Watch") : tr("Open")},
-                              {ui::Button::circle, tr("Back")}};
-    ui::HintLayout layout;
-    layout.size = 32.0f;
-    layout.text_size = 23.0f;
-    layout.item_gap = 34.0f;
-    layout.cy = 858.0f;
-    draw_hint_row(list, canvas.fonts, hints, 3, 140, 1640, layout);
     ui::text(list, canvas.fonts.regular,
              canvas.fonts.regular.font->fit(model.vod().status(), 20, 1570), 140, 905, 20,
              shared_.theme.text_muted);

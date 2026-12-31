@@ -22,6 +22,7 @@ class LibrarySheet
     void handle(const InputFrame &input, ui::Feedback &feedback);
     void update(float dt);
     void draw(ui::Canvas &canvas) const;
+    void hints(widgets::HintBar &bar) const;
 
   private:
     void sync();

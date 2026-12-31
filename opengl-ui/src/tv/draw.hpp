@@ -1,4 +1,4 @@
-// ProsperoTV - Drawing the screens share: channel artwork, tiles, chips, the mark.
+// ProsperoTV - Drawing the screens share: channel artwork, tiles, the mark.
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -66,22 +66,6 @@ void draw_mark(gfx::DrawList &list, float cx, float cy, float size);
 // what is behind it; inside a screen it is a tint with a hairline of light,
 // which over the soft sky reads the same.
 void draw_glass(ui::Canvas &canvas, const ui::Theme &theme, const Rect &r, float radius = -1.0f);
-
-// A chip as wide as its label, vertically centred on cy. Returns its width.
-float chip_width(const ui::Painter &paint, std::string_view label, float size = 19.0f);
-float draw_chip(ui::Painter &paint, float x, float cy, std::string_view label,
-                float selected = 0.0f, float height = 40.0f);
-// A chip with a status dot before its label.
-float draw_status_chip(ui::Canvas &canvas, const ui::Theme &theme, float x, float cy,
-                       std::string_view label, Color dot, float height = 40.0f);
-
-// A row of button hints (ui::draw_hints) kept within width: when a
-// language's labels would run past it, glyphs, text and gaps shrink together.
-ui::HintLayout fit_hints(const ui::Fonts &fonts, const ui::Hint *hints, int count,
-                         ui::HintLayout layout, float width);
-// Draws that row from x (or ending at x with right_align). Returns its width.
-float draw_hint_row(gfx::DrawList &list, const ui::Fonts &fonts, const ui::Hint *hints, int count,
-                    float x, float width, const ui::HintLayout &layout, bool right_align = false);
 
 // One channel of a grid. focus is 0..1. `marquee`: the focused tile's, its long name scrolls.
 void draw_channel_tile(ui::Canvas &canvas, const Shared &shared, const Rect &cell,

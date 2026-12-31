@@ -44,6 +44,7 @@ class GuideSheet
     void handle(const InputFrame &input, ui::Feedback &feedback);
     void update();
     void draw(ui::Canvas &canvas) const;
+    void hints(widgets::HintBar &bar) const;
     unsigned row() const
     {
         return row_;

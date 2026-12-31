@@ -35,6 +35,7 @@ class UpdateSheet
     void handle(const InputFrame &input, ui::Feedback &feedback);
     void update(float dt, ui::Feedback &feedback);
     void draw(ui::Canvas &canvas) const;
+    void hints(widgets::HintBar &bar) const;
 
     // True once the new version is staged and the closing picture has been
     // shown: the app must close now.

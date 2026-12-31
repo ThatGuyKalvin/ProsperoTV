@@ -1091,15 +1091,6 @@ bool Model::finish_vod(const PlayRequest &request, std::uint64_t position_us,
     return next < catalog.size() && play_vod(next);
 }
 
-bool Model::ask_vod_query()
-{
-    if (!keyboard_ready_)
-        return false;
-    want_text(text_request(TextField::vod_search, "Search on demand",
-                           "Movie, show or episode title", view.vod_query));
-    return true;
-}
-
 void Model::set_hide_failed(bool hide)
 {
     if (hide_failed_ == hide)

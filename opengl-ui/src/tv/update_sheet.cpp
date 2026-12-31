@@ -685,14 +685,6 @@ void UpdateSheet::draw_notes(ui::Canvas &canvas, const Rect &panel) const
         const float thumb = std::max(48.0f, window.h * window.h / notes_height_);
         const float at = (window.h - thumb) * tween::clamp01(notes_scroll_.value / most);
         list.rounded_rect({track_x, window.y + at, 4.0f, thumb}, 2.0f, tone::accent);
-        ui::Hint hints[] = {{ui::Button::dpad, tr("Scroll")},
-                            {ui::Button::l2, tr("Page"), ui::Button::r2}};
-        ui::HintLayout layout;
-        layout.size = 30.0f;
-        layout.text_size = 20.0f;
-        layout.cy = panel.y + panel.h - 58.0f - kButtonHeight * 0.5f;
-        layout.item_gap = 26.0f;
-        ui::draw_hints(list, fonts, ui::GlyphStyle::dark(), hints, 2, x, false, layout);
     }
     list.pop_opacity();
 }
@@ -930,6 +922,14 @@ void UpdateSheet::draw(ui::Canvas &canvas) const
 
     list.pop_transform();
     list.pop_opacity();
+}
+
+void UpdateSheet::hints(widgets::HintBar &bar) const
+{
+    if (stage_ != Stage::notes || notes_max_scroll() <= 0.0f)
+        return;
+    bar.add(ui::Button::dpad, tr("Scroll"));
+    bar.add(ui::Button::l2, tr("Page"), ui::Button::r2);
 }
 
 } // namespace ptv

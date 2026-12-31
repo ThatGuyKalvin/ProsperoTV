@@ -29,6 +29,7 @@ class FormSheet
     }
     void handle(const InputFrame &input, ui::Feedback &feedback);
     void draw(ui::Canvas &canvas) const;
+    void hints(widgets::HintBar &bar) const;
 
     // Tests: the rows as shown, and where the focus is (rows, then Type, then Cancel).
     struct Row

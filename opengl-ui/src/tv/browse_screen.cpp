@@ -124,22 +124,11 @@ BrowseScreen::BrowseScreen(Shared &shared) : shared_(shared), channels_(shared.m
                           here ? &marquee_ : nullptr);
     };
 
-    groups_.style.theme = theme;
-    groups_.style.kind = ui::TabKind::pill;
-    groups_.style.height = 48.0f;
-    groups_.style.text_size = 22.0f;
-    groups_.style.padding = 22.0f;
-    groups_.style.gap = 10.0f;
-    groups_.style.track = false;
-    groups_.style.on_page = true;
-    groups_.style.focus_ring = false; // drawn by the screen (draw_list_header)
-    std::vector<ui::TabItem> chips;
-    for (const Group group : kChips)
-        chips.push_back({group_label(group)});
-    groups_.set_tabs(std::move(chips));
+    // The chosen list is the focused chip; no counts (UX: "No counts").
+    groups_.style.follow = true;
+    groups_.set_fonts(&shared.fonts);
+    groups_.set_bounds({kMargin, kListY - metric::chip_h * 0.5f, 1000.0f, metric::chip_h});
     rebuild_chips();
-    groups_.set_bounds({kMargin, kListY - 24.0f, 1000.0f, 48.0f});
-    groups_.set_focused(false);
 
     empty_.style.theme = theme;
     empty_.style.title_size = 44.0f;
@@ -158,7 +147,7 @@ void BrowseScreen::show(bool favorites)
     zone_ = Zone::grid;
     model.set_group(favorites ? Group::favorites : model.view.live_group);
     rebuild_chips();
-    groups_.set_active(current_chip(), true);
+    groups_.select(current_chip());
     grid_.style().exits.up = !favorites;
     letters_.close();
 
@@ -329,7 +318,8 @@ bool BrowseScreen::restore_focus()
 
 // The provider's categories, in its order, without the hidden ones. A
 // category inside another ("US / Sports") is a chip too, under its own name:
-// the sheet (Touchpad) is where the levels are browsed.
+// the sheet (Touchpad) is where the levels are browsed. Keyed by what each
+// chip shows, so a category arriving never moves the focus.
 void BrowseScreen::rebuild_chips()
 {
     const Model &model = shared_.model;
@@ -342,62 +332,79 @@ void BrowseScreen::rebuild_chips()
         if (categories.size() == 200)
             break;
     }
-    if (categories == chip_categories_ && !groups_.tabs().empty())
-        return;
-    const int active = groups_.active();
     chip_categories_ = std::move(categories);
-    std::vector<ui::TabItem> chips;
-    chips.push_back({group_label(Group::all)});
-    chips.push_back({group_label(Group::recent)});
-    chips.push_back({group_label(Group::recently_added)});
-    chips.push_back({group_label(Group::most_watched)});
+    const std::string chosen = current_chip();
+    std::vector<widgets::Chip> chips;
+    // A list with nothing in it is skipped, never shown as a count of 0; the chosen one stays.
+    const auto add_group = [&](Group group)
+    {
+        const std::string key = group_key(group);
+        chips.push_back({key, group_label(group),
+                         model.group_size(group) > 0 || key == chosen
+                             ? widgets::ChipState::on
+                             : widgets::ChipState::disabled});
+    };
+    for (int i = 0; i < 4; ++i)
+        add_group(kChips[i]);
     if (chip_categories_.empty())
         for (const Group group : {Group::news, Group::sports, Group::kids})
-            chips.push_back({group_label(group)});
+            add_group(group);
     else
         for (const auto &category : chip_categories_)
-            chips.push_back({label_text(category_leaf(category))});
-    groups_.set_tabs(std::move(chips));
-    groups_.set_active(std::min(active, static_cast<int>(groups_.tabs().size()) - 1), true);
+        {
+            std::string label = label_text(category_leaf(category));
+            if (label.empty())
+                label = label_text(category); // a leaf of signs alone: the whole path
+            chips.push_back({"category:" + category, std::move(label)});
+        }
+    groups_.set(std::move(chips));
+}
+
+std::string BrowseScreen::group_key(Group group)
+{
+    return "group:" + std::to_string(static_cast<int>(group));
 }
 
 // The chip that stands for what the list shows now. A category chosen in the
-// sheet that has no chip of its own (a parent) leaves All lit, and the label
+// sheet that has no chip of its own (a parent) leaves its list lit, and the label
 // at the right says what narrows the list.
-int BrowseScreen::current_chip() const
+std::string BrowseScreen::current_chip() const
 {
     const Model &model = shared_.model;
-    if (!chip_categories_.empty())
-    {
-        const auto at =
-            std::find(chip_categories_.begin(), chip_categories_.end(), model.provider_category());
-        if (at != chip_categories_.end())
-            return 4 + static_cast<int>(at - chip_categories_.begin());
-        return chip_of(model.view.live_group);
-    }
-    return chip_of(model.view.live_group);
+    const std::string category(model.provider_category());
+    if (!chip_categories_.empty() &&
+        std::find(chip_categories_.begin(), chip_categories_.end(), category) !=
+            chip_categories_.end())
+        return "category:" + category;
+    const Group group = model.view.live_group;
+    const bool shown = std::find(std::begin(kChips), std::begin(kChips) + 4, group) !=
+                           std::begin(kChips) + 4 ||
+                       (chip_categories_.empty() && chip_of(group) > 0);
+    return group_key(shown ? group : Group::all);
 }
 
-void BrowseScreen::apply_group(int chip)
+void BrowseScreen::apply_group(const std::string &chip)
 {
     Model &model = shared_.model;
-    chip = std::clamp(chip, 0, static_cast<int>(groups_.tabs().size()) - 1);
-    if (!chip_categories_.empty())
+    constexpr std::string_view kCategory = "category:";
+    if (chip.starts_with(kCategory))
     {
         // All and Recent are lists of the whole source; a provider's chip is
         // the whole source narrowed to that category and what is under it.
-        const Group group = chip < 4 ? kChips[chip] : Group::all;
-        model.view.live_group = group;
-        model.set_group(group);
-        model.set_provider_category(
-            chip >= 4 ? std::string_view(chip_categories_[static_cast<std::size_t>(chip - 4)])
-                      : std::string_view());
+        model.view.live_group = Group::all;
+        model.set_group(Group::all);
+        model.set_provider_category(std::string_view(chip).substr(kCategory.size()));
         restart_list();
         return;
     }
-    const Group group = kChips[std::clamp(chip, 0, kChipCount - 1)];
+    Group group = Group::all;
+    for (const Group each : kChips)
+        if (group_key(each) == chip)
+            group = each;
     model.view.live_group = group;
     model.set_group(group);
+    if (!chip_categories_.empty())
+        model.set_provider_category({});
     restart_list();
 }
 
@@ -540,8 +547,16 @@ BrowseScreen::Result BrowseScreen::handle(const InputFrame &input, ui::Feedback 
             }
             return Result::none;
         }
-        if (groups_.handle(input, feedback) == ui::Event::changed)
-            apply_group(groups_.active());
+        if (input.nav == Direction::left || input.nav == Direction::right)
+        {
+            if (groups_.move(input.nav == Direction::right ? 1 : -1))
+            {
+                feedback.play(audio::Cue::focus);
+                apply_group(groups_.selected());
+            }
+            else if (!input.nav_repeat)
+                feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
+        }
         return Result::none;
     }
 
@@ -627,7 +642,7 @@ bool BrowseScreen::back(ui::Feedback &feedback)
         feedback.play(audio::Cue::back);
         return true;
     }
-    if (zone_ == Zone::grid && !favorites_ && !groups_.tabs().empty())
+    if (zone_ == Zone::grid && !favorites_ && !groups_.chips().empty())
     {
         zone_ = Zone::groups;
         feedback.play(audio::Cue::back);
@@ -724,45 +739,26 @@ void BrowseScreen::update(float dt)
     rail_y_.update(dt, 24.0f);
     rail_focus_.update(dt, 18.0f);
 
-    // ---- the chips say how many each list holds ----
-    rebuild_chips();
-    if (!favorites_ && groups_.active() != current_chip())
-        groups_.set_active(current_chip()); // the category was chosen or cleared elsewhere
-    if (chip_categories_.empty())
-        for (int i = 0; i < kChipCount; ++i)
-            groups_.tab(i).label = std::string(group_label(kChips[i])) + "  " +
-                                   locale::isolate(locale::number(model.group_size(kChips[i])));
-    else
+    // ---- the chips follow the lists: categories come and go, an empty list is skipped ----
+    // Watching marks Recent without a new revision: the lists' own counts it.
+    if (model.revision() != chips_revision_ || model.lists_revision() != chips_lists_revision_)
     {
-        groups_.tab(0).label = std::string(group_label(Group::all)) + "  " +
-                               locale::isolate(locale::number(model.group_size(Group::all)));
-        groups_.tab(1).label = std::string(group_label(Group::recent)) + "  " +
-                               locale::isolate(locale::number(model.group_size(Group::recent)));
-        for (int i = 2; i < 4; ++i)
-            groups_.tab(i).label = std::string(group_label(kChips[i])) + "  " +
-                                   locale::isolate(locale::number(model.group_size(kChips[i])));
-        std::size_t chip = 0;
-        for (const auto &facet : model.provider_categories())
-            if (chip < chip_categories_.size() && facet.value == chip_categories_[chip])
-            {
-                groups_.tab(static_cast<int>(chip) + 4).label =
-                    label_text(category_leaf(facet.value)) + "  " +
-                    locale::isolate(locale::number(facet.count));
-                ++chip;
-            }
+        chips_revision_ = model.revision();
+        chips_lists_revision_ = model.lists_revision();
+        rebuild_chips();
     }
+    if (!favorites_ && groups_.selected() != current_chip())
+        groups_.select(current_chip()); // the category was chosen or cleared elsewhere
 
     // One focus on screen: the part that is not in use shows no ring at all.
-    groups_.set_focused(zone_ == Zone::groups && shared_.screen_focused);
     grid_.set_active(zone_ == Zone::grid && !letters_.is_open() && shared_.screen_focused);
-    groups_.style.reduced_motion = reduced;
     empty_.style.reduced_motion = reduced;
 
     // The kit fades the grid's focus and glides the chips whatever the style says: with
     // Reduce motion a long step settles them at once.
     grid_.update(dt, reduced);
     grid_.fetch(channels_); // the window where the focus ended this frame
-    groups_.update(reduced ? 1.0f : dt);
+    groups_.update(dt, reduced);
     empty_.update(dt);
     swap_.update(dt);
     star_.update(dt, 5.0f);
@@ -832,7 +828,6 @@ void BrowseScreen::draw_hero_text(ui::Canvas &canvas, const iptv::ChannelView &c
     const ui::Fonts &fonts = canvas.fonts;
     const ui::Theme &theme = shared_.theme;
     const bool reduced = shared_.settings.reduced_motion;
-    ui::Painter paint(list, fonts, theme, canvas.glass);
     const float x = kMargin + dx;
     const auto rise = [&](int order) { return reduced ? 0.0f : 16.0f * (1.0f - appear(order)); };
 
@@ -890,19 +885,18 @@ void BrowseScreen::draw_hero_text(ui::Canvas &canvas, const iptv::ChannelView &c
     const float chips_y = 346.0f + rise(3);
     float at = x;
     const std::string picture = resolution_label(channel);
-    at += draw_chip(paint, at, chips_y, picture.empty() ? tr("Auto quality") : picture) + 12.0f;
+    const auto tag = [&](std::string_view label, const Color *dot = nullptr)
+    { at += widgets::draw_tag(list, fonts, theme, at, chips_y, label, dot) + 12.0f; };
+    tag(picture.empty() ? tr("Auto quality") : picture);
     const char *codec = codec_label(channel);
     if (codec[0] != '\0')
-        at += draw_chip(paint, at, chips_y, codec) + 12.0f;
+        tag(codec);
     for (const std::string &note : notes)
-        at += draw_chip(paint, at, chips_y, fonts.semibold.font->fit(note, 19.0f, 220.0f)) + 12.0f;
+        tag(fonts.semibold.font->fit(note, 19.0f, 220.0f));
     if (channel.playback_status == iptv::PlaybackStatus::playable)
-        at += draw_status_chip(canvas, theme, at, chips_y, tr("Opened last time"), tone::good) +
-              12.0f;
+        tag(tr("Opened last time"), &tone::good);
     else if (channel.playback_status == iptv::PlaybackStatus::failed)
-        at +=
-            draw_status_chip(canvas, theme, at, chips_y, tr("Did not open last time"), tone::bad) +
-            12.0f;
+        tag(tr("Did not open last time"), &tone::bad);
     list.pop_opacity();
 
     // ---- what Cross and Square will do ----
@@ -977,43 +971,19 @@ void BrowseScreen::draw_list_header(ui::Canvas &canvas) const
     }
     else
     {
-        // Every list wears a hairline; the cream plate of the bar marks the one in use.
-        for (const Rect &chip : groups_.tab_rects(fonts))
-        {
-            if (chip.x + chip.w < kMargin || chip.x > kMargin + 1000.0f)
-                continue; // scrolled out of the row
-            list.bordered_rect(chip, chip.h * 0.5f, kWhite.with_alpha(0.05f), 1.5f,
-                               kWhite.with_alpha(0.14f));
-        }
-        groups_.draw(canvas);
-        // The ring is drawn here, outside the bar's clip, so its light is not cut at the row's
-        // ends; it follows the plate as it glides.
-        if (zone_ == Zone::groups && shared_.screen_focused && !groups_.tabs().empty())
-        {
-            const float at = std::clamp(groups_.active_value(), 0.0f,
-                                        static_cast<float>(groups_.tabs().size() - 1));
-            const int low = static_cast<int>(at);
-            const int high = std::min(low + 1, static_cast<int>(groups_.tabs().size()) - 1);
-            const float t = at - static_cast<float>(low);
-            const Rect a = groups_.tab_rect(fonts, low), b = groups_.tab_rect(fonts, high);
-            Rect chip{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.w + (b.w - a.w) * t,
-                      a.h + (b.h - a.h) * t};
-            const float left = std::max(chip.x, kMargin);
-            const float right = std::min(chip.x + chip.w, kMargin + 1000.0f);
-            chip.x = left;
-            chip.w = std::max(right - left, chip.h);
-            draw_focus(list, chip, chip.h * 0.5f, FocusKind::small, shared_.focus_pop.value());
-        }
+        groups_.draw(list, fonts, zone_ == Zone::groups && shared_.screen_focused,
+                     shared_.focus_pop.value(), shared_.clock);
     }
 
-    if (model.group() == Group::recently_added || model.group() == Group::most_watched)
+    // ---- at the right: what narrows the list, else its order (clear of Watch above). No
+    // position counter: the letters say where. ----
+    const float right = kWidth - kMargin - kRailRoom; // clear of the letters
+    if (!model.filtering() &&
+        (model.group() == Group::recently_added || model.group() == Group::most_watched))
         ui::text(list, fonts.regular,
                  model.group() == Group::recently_added ? tr("First seen by this app, newest first")
                                                         : tr("Most watched first"),
-                 kMargin, kListY - 34.0f, 18.0f, theme.text_muted);
-
-    // ---- at the right: what narrows the list. No position counter: the letters say where. ----
-    const float right = kWidth - kMargin - kRailRoom; // clear of the letters
+                 right, baseline_for(kListY, 18.0f), 18.0f, theme.text_muted, gfx::Align::right);
     if (model.filtering())
     {
         const std::string summary = search_summary();

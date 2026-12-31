@@ -5,6 +5,7 @@
 #pragma once
 
 #include "tv/shared.hpp"
+#include "tv/widgets/chips.hpp"
 #include "tv/widgets/grid.hpp"
 #include "tv/widgets/letter_jump.hpp"
 #include "ui/components/stat.hpp"
@@ -109,7 +110,7 @@ class BrowseScreen
     // hand-over or (in a run of steps) at once.
     void show_focus(int before, bool animate);
     void draw_rail(ui::Canvas &canvas) const;
-    void apply_group(int chip);
+    void apply_group(const std::string &chip);
     void restart_list();
     void begin_swap(int from);
     float appear(int order) const;
@@ -134,12 +135,14 @@ class BrowseScreen
     bool emptied_by_search_ = false;
     // The focused name's scroll, on its tile and in the hero.
     widgets::Marquee marquee_;
-    ui::TabBar groups_;
+    widgets::Chips groups_;
+    unsigned chips_revision_ = ~0u, chips_lists_revision_ = ~0u;
     // The chips after All and Recent: the provider's own top categories when
     // the source has any, otherwise News, Sports and Kids.
     std::vector<std::string> chip_categories_;
     void rebuild_chips();
-    int current_chip() const;
+    std::string current_chip() const;
+    static std::string group_key(Group group);
     ui::EmptyState empty_;
     bool favorites_ = false;
     bool selection_mode_ = false;

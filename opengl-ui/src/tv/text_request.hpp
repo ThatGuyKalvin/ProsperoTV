@@ -19,7 +19,6 @@ namespace ptv
 enum class TextField : std::uint8_t
 {
     channel_search,
-    vod_search,
     guide_url,
     guide_mapping,
     parent_pin,

@@ -1,4 +1,4 @@
-// ProsperoTV - Drawing the screens share: channel artwork, tiles, chips, the mark.
+// ProsperoTV - Drawing the screens share: channel artwork, tiles, the mark.
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -291,58 +291,6 @@ void draw_glass(ui::Canvas &canvas, const ui::Theme &theme, const Rect &r, float
                 theme.shadow.with_alpha(0.7f));
     list.rounded_rect(r, corner, tone::panel.with_alpha(0.66f));
     list.bordered_rect(r, corner, kClear, 1.5f, theme.light.with_alpha(0.7f));
-}
-
-float chip_width(const ui::Painter &paint, std::string_view label, float size)
-{
-    return paint.label_width(label, size) + 34.0f;
-}
-
-float draw_chip(ui::Painter &paint, float x, float cy, std::string_view label, float selected,
-                float height)
-{
-    const float width = chip_width(paint, label);
-    paint.chip({x, cy - height * 0.5f, width, height}, label, selected, {});
-    return width;
-}
-
-float draw_status_chip(ui::Canvas &canvas, const ui::Theme &theme, float x, float cy,
-                       std::string_view label, Color dot, float height)
-{
-    gfx::DrawList &list = canvas.list;
-    const float width = canvas.fonts.semibold.measure(label, 19.0f) + 54.0f;
-    const Rect chip{x, cy - height * 0.5f, width, height};
-    list.rounded_rect(chip, height * 0.5f, kWhite.with_alpha(0.09f));
-    list.bordered_rect(chip, height * 0.5f, kClear, 1.5f, kWhite.with_alpha(0.16f));
-    list.glow({chip.x + 16.0f, cy - 5.0f, 10.0f, 10.0f}, 5.0f, 8.0f, dot.with_alpha(0.5f));
-    list.circle(chip.x + 21.0f, cy, 5.0f, dot);
-    ui::text(list, canvas.fonts.semibold, label, chip.x + 36.0f, baseline_for(cy, 19.0f), 19.0f,
-             theme.text);
-    return width;
-}
-
-ui::HintLayout fit_hints(const ui::Fonts &fonts, const ui::Hint *hints, int count,
-                         ui::HintLayout layout, float width)
-{
-    // The gaps beside each glyph keep their size, so a few passes close in on the width.
-    for (int pass = 0; pass < 4; ++pass)
-    {
-        const float measured = ui::measure_hints(fonts, hints, count, layout);
-        if (measured <= width || measured <= 0.0f)
-            break;
-        const float scale = width / measured * 0.99f;
-        layout.size *= scale;
-        layout.text_size *= scale;
-        layout.item_gap *= scale;
-    }
-    return layout;
-}
-
-float draw_hint_row(gfx::DrawList &list, const ui::Fonts &fonts, const ui::Hint *hints, int count,
-                    float x, float width, const ui::HintLayout &layout, bool right_align)
-{
-    return ui::draw_hints(list, fonts, ui::GlyphStyle::dark(), hints, count, x, right_align,
-                          fit_hints(fonts, hints, count, layout, width));
 }
 
 void draw_channel_tile(ui::Canvas &canvas, const Shared &shared, const Rect &cell,

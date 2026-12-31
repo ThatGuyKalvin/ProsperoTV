@@ -1466,10 +1466,10 @@ TEST_F(UiRetired, SearchNeverSaysNoMatchesWhileSomethingLoads)
     host::hold_worker("ptv-vod", host::HoldAt::transfer);
     model.begin_search();
     ASSERT_TRUE(hold(model));
-    EXPECT_EQ(model.search_empty_text(), "No matches yet. Films and TV shows are still loading.");
+    EXPECT_EQ(model.search_empty_text(), "No matches yet. Movies and series are still loading.");
     EXPECT_NE(model.search_status().find("Movies: Downloading films…"), std::string::npos)
         << model.search_status();
-    EXPECT_NE(model.search_status().find("TV shows: Waiting for another list"), std::string::npos)
+    EXPECT_NE(model.search_status().find("Series: Waiting for another list"), std::string::npos)
         << model.search_status();
     // Progress is shown without a new search of everything on each step.
     const auto revision = model.search_revision(), rows = model.revision();

@@ -22,6 +22,9 @@
 #include "iptv_ime.h"
 #include "iptv_input.h"
 #include "iptv_xtream.h"
+#include "iptv_catalog.h"
+#include "iptv_store.h"
+#include "iptv_source_state.h"
 
 #include <gtest/gtest.h>
 #include <png.h>
@@ -1096,15 +1099,9 @@ TEST_F(AppTest, SquareStarsAndTheFavoritesTabListsIt)
 TEST_F(AppTest, TheListsAreReachedFromTheTopRow)
 {
     move(Direction::up);    // onto the chips
-    move(Direction::right); // Recent (empty)
-    EXPECT_EQ(model_->group(), ptv::Group::recent);
-    EXPECT_EQ(model_->visible_count(), 0u);
-    move(Direction::right);
+    move(Direction::right); // past Recent: empty, so not focusable
     EXPECT_EQ(model_->group(), ptv::Group::recently_added);
     EXPECT_EQ(model_->visible_count(), 60u);
-    move(Direction::right);
-    EXPECT_EQ(model_->group(), ptv::Group::most_watched);
-    EXPECT_EQ(model_->visible_count(), 0u);
     // Provider categories follow the four built-in lists.
     ASSERT_FALSE(model_->provider_categories().empty());
     const std::string first = model_->provider_categories().front().value;
@@ -1195,7 +1192,7 @@ TEST_F(AppTest, UnifiedSearchResultsOpenTheSelectedLiveChannel)
     press(Action::north);
     host::set_keyboard_text("channel 03");
     press(Action::confirm);
-    press(Action::page_prev);
+    move(Direction::left); // the results
     press(Action::confirm);
     EXPECT_FALSE(app_->searching());
     ptv::PlayRequest request;
@@ -2486,19 +2483,19 @@ TEST(HintRows, ShrinkOnlyWhenTheyWouldRunPastTheirWidth)
     layout.text_size = 21.0f;
     layout.cy = 983.0f;
     const float natural = hui::ui::measure_hints(fonts, hints, 2, layout);
-    const auto roomy = ptv::fit_hints(fonts, hints, 2, layout, natural + 1.0f);
+    const auto roomy = ptv::widgets::fit_hints(fonts, hints, layout, natural + 1.0f);
     EXPECT_EQ(roomy.size, layout.size);
     EXPECT_EQ(roomy.text_size, layout.text_size);
-    const auto narrow = ptv::fit_hints(fonts, hints, 2, layout, natural * 0.6f);
+    const auto narrow = ptv::widgets::fit_hints(fonts, hints, layout, natural * 0.6f);
     EXPECT_LE(hui::ui::measure_hints(fonts, hints, 2, narrow), natural * 0.6f);
     EXPECT_LT(narrow.size, layout.size);
     EXPECT_LT(narrow.text_size, layout.text_size);
     EXPECT_EQ(narrow.cy, layout.cy);
 }
 
-// The sheets' legends draw the buttons' shapes, not their names, and stay
-// inside their panels in a long language and right to left as well.
-TEST_F(AppTest, SheetLegendsAreButtonShapesInsideTheirPanels)
+// The sheets' legends draw the buttons' shapes, not their names, in the one bar along the
+// bottom, within the safe area in a long language and right to left as well.
+TEST_F(AppTest, SheetLegendsAreButtonShapesInTheOneBar)
 {
     struct Reset
     {
@@ -2529,13 +2526,298 @@ TEST_F(AppTest, SheetLegendsAreButtonShapesInsideTheirPanels)
         make_app();
         press(Action::r3);
         ASSERT_TRUE(app_->guide_open());
-        EXPECT_GT(shapes_in(960.0f, 1045.0f, ptv::kMargin, ptv::kWidth - ptv::kMargin), 20)
+        EXPECT_GT(shapes_in(990.0f, 1055.0f, ptv::kMargin, ptv::kWidth - ptv::kMargin), 12)
             << language;
         press(Action::back);
         press(Action::touch); // the provider categories
-        EXPECT_GT(shapes_in(890.0f, 930.0f, 360.0f, 1560.0f), 6) << language;
+        EXPECT_GT(shapes_in(990.0f, 1055.0f, ptv::kMargin, ptv::kWidth - ptv::kMargin), 6)
+            << language;
         press(Action::back);
     }
+}
+
+// One hint bar on screen: the screen's, or the top layer's over its scrim, never both.
+TEST_F(AppTest, OneHintBarAndItIsTheTopLayers)
+{
+    const auto bars = [this]
+    {
+        ptv::widgets::HintBar::reset_drawn();
+        idle(1);
+        return ptv::widgets::HintBar::drawn();
+    };
+    const auto &face = font_set().fonts.regular;
+    EXPECT_EQ(bars(), 1u);
+    EXPECT_TRUE(drawn(frame_.scene, face, "Multiview"));
+    press(Action::north);
+    ASSERT_TRUE(app_->searching());
+    EXPECT_EQ(bars(), 1u);
+    EXPECT_TRUE(drawn(frame_.overlay, face, "Close"));
+    EXPECT_FALSE(drawn(frame_.scene, face, "Multiview")) << "no stale hints under the sheet";
+    press(Action::back);
+    press(Action::r3);
+    ASSERT_TRUE(app_->guide_open());
+    EXPECT_EQ(bars(), 1u);
+    EXPECT_FALSE(drawn(frame_.scene, face, "Multiview"));
+    press(Action::back);
+    press(Action::touch);
+    ASSERT_TRUE(app_->library_open());
+    EXPECT_EQ(bars(), 1u);
+    press(Action::back);
+}
+
+// Triangle opens Search on the type of the screen; L1 and R1 go through the types, skipping
+// one with no results.
+TEST_F(AppTest, SearchStartsOnTheScreensTypeAndL1R1SkipEmptyTypes)
+{
+    press(Action::north);
+    ASSERT_TRUE(app_->searching());
+    const ptv::SearchSheet &search = app_->search_sheet();
+    EXPECT_EQ(search.types().selected(), "live");
+    model_->set_query("Channel 0");
+    idle();
+    EXPECT_FALSE(search.shown_results().empty());
+    for (const auto &result : search.shown_results())
+        EXPECT_TRUE(result.kind == ptv::Model::SearchResult::Kind::channel ||
+                    result.kind == ptv::Model::SearchResult::Kind::programme);
+    // No movies or series in this playlist: R1 goes from Live TV to All, wrapping.
+    const int movies = search.types().find("movies");
+    ASSERT_GE(movies, 0);
+    EXPECT_EQ(search.types().chips()[static_cast<std::size_t>(movies)].state,
+              ptv::widgets::ChipState::disabled);
+    press(Action::page_next);
+    EXPECT_EQ(search.types().selected(), "all");
+    press(Action::page_prev);
+    EXPECT_EQ(search.types().selected(), "live");
+    press(Action::back);
+}
+
+// A TV remote has no L1 or R1: the type chips are reached and changed with the arrows.
+TEST_F(AppTest, TheTypeChipsAreReachedWithoutL1OrR1)
+{
+    press(Action::north);
+    const ptv::SearchSheet &search = app_->search_sheet();
+    model_->set_query("Channel 0");
+    idle();
+    ASSERT_FALSE(search.shown_results().empty());
+    move(Direction::left); // the results
+    move(Direction::up);   // one source: no source chips, so the types
+    ASSERT_TRUE(search.on_types());
+    move(Direction::left);
+    EXPECT_EQ(search.types().selected(), "all");
+    move(Direction::right);
+    EXPECT_EQ(search.types().selected(), "live");
+    move(Direction::left);
+    press(Action::confirm); // down to the results, under All
+    EXPECT_FALSE(search.on_types());
+    EXPECT_EQ(search.types().selected(), "all");
+    move(Direction::up);
+    EXPECT_TRUE(search.on_types());
+    press(Action::back);
+}
+
+// Before a query every type is open, each with its own prompt.
+TEST_F(AppTest, WithNoQueryR1GoesThroughEveryType)
+{
+    press(Action::north);
+    const ptv::SearchSheet &search = app_->search_sheet();
+    ASSERT_TRUE(model_->query().empty());
+    EXPECT_EQ(search.types().selected(), "live"); // Live TV's tab
+    for (const char *type : {"movies", "series", "all", "live"})
+    {
+        press(Action::page_next);
+        EXPECT_EQ(search.types().selected(), type);
+        if (std::string_view(type) != "all")
+            EXPECT_NE(search.empty_text(), model_->search_empty_text());
+    }
+    press(Action::back);
+}
+
+// Search covers every category, as its Category list says: its count, its results and
+// Show the channels agree. A search left on replaces Live TV's category chip.
+TEST_F(AppTest, SearchCoversEveryCategoryAndItsCountAgrees)
+{
+    ASSERT_FALSE(model_->provider_categories().empty());
+    const std::string category = model_->provider_categories().front().value;
+    model_->set_provider_category(category);
+    const unsigned in_category = model_->visible_count();
+    press(Action::north);
+    EXPECT_EQ(model_->visible_count(), 60u) << "the chip does not narrow Search";
+    press(Action::back); // nothing searched: the chip comes back
+    EXPECT_EQ(model_->provider_category(), category);
+    EXPECT_EQ(model_->visible_count(), in_category);
+
+    press(Action::north);
+    model_->set_query("Channel");
+    idle();
+    unsigned channels = 0;
+    for (const auto &result : model_->search_results("Channel"))
+        channels += result.kind == ptv::Model::SearchResult::Kind::channel ? 1u : 0u;
+    EXPECT_EQ(model_->visible_count(), channels);
+    press(Action::back);
+    EXPECT_TRUE(model_->provider_category().empty());
+    EXPECT_EQ(model_->visible_count(), channels);
+}
+
+// Saved sources besides the playlist, their lists already on disk; the model and App again.
+void add_saved_sources(const std::string &dir,
+                       const std::vector<std::pair<std::string, std::string>> &sources)
+{
+    ptv::Library library;
+    ASSERT_TRUE(library.open(dir + "/prosperotv-library.sqlite3"));
+    std::int64_t id = 6;
+    for (const auto &[name, text] : sources)
+    {
+        ptv::SavedSource source{id, 1, name, "https://" + name + ".invalid/list.m3u", {},
+                                {}, {}, ptv::RefreshSchedule::manual};
+        ASSERT_TRUE(library.save_source(&source));
+        std::uint64_t fingerprint = 0;
+        for (const auto &row : library.sources())
+            if (row.id == id)
+                fingerprint = row.fingerprint;
+        ASSERT_NE(fingerprint, 0u);
+        const auto paths = ptv::SourcePaths::of(dir, id, iptv::SourceKind::Custom);
+        ASSERT_EQ(iptv::SaveCatalog(paths.catalog, iptv::ParseExtendedM3u(text, fingerprint)),
+                  iptv::StoreStatus::ok);
+        ++id;
+    }
+}
+
+// Another source's answer joins the results held: the focused one stays, and the cap on each
+// kind counts this source's and the other's together.
+TEST_F(AppTest, AnotherSourcesAnswerJoinsTheHeldResults)
+{
+    app_.reset();
+    model_->close();
+    model_.reset();
+    std::string text = "#EXTM3U\n";
+    for (int i = 0; i < 300; ++i)
+        text += "#EXTINF:-1,Channel far " + std::to_string(i) + "\nhttps://far.invalid/" +
+                std::to_string(i) + "\n";
+    add_saved_sources(dir_, {{"basalt", text}});
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(poll_until([this] { return !model_->refreshing() && !model_->reading(); }));
+    model_->set_discovery_pace(1000000); // this source's results first
+    make_app();
+    press(Action::north);
+    model_->set_query("Channel");
+    idle();
+    const ptv::SearchSheet &search = app_->search_sheet();
+    move(Direction::left);
+    move(Direction::down);
+    move(Direction::down);
+    const auto before = search.focused_result();
+    ASSERT_TRUE(before);
+    ASSERT_TRUE(model_->search_loading());
+    ASSERT_TRUE(poll_until(
+        [this]
+        {
+            idle(1);
+            return !model_->search_loading();
+        }));
+    idle();
+    const auto after = search.focused_result();
+    ASSERT_TRUE(after);
+    EXPECT_EQ(after->id, before->id);
+    EXPECT_EQ(after->saved_source_id, before->saved_source_id);
+    unsigned channels = 0, far = 0;
+    for (const auto &result : search.shown_results())
+        if (result.kind == ptv::Model::SearchResult::Kind::channel)
+        {
+            ++channels;
+            far += result.saved_source_id == 6 ? 1u : 0u; // basalt
+        }
+    EXPECT_EQ(channels, ptv::Model::kSearchLimit);
+    EXPECT_GT(far, 0u);
+    EXPECT_TRUE(search.truncated());
+    press(Action::back);
+}
+
+// A chosen source with nothing of the new type goes back to All sources, never a neighbour.
+TEST_F(AppTest, AChosenSourceWithNothingOfTheTypeGoesBackToAllSources)
+{
+    app_.reset();
+    model_->close();
+    model_.reset();
+    add_saved_sources(dir_,
+                      {{"basalt", "#EXTM3U\n#EXTINF:-1,Zebra one\nhttps://basalt.invalid/1\n"},
+                       {"kestrel", "#EXTM3U\n#EXTINF:-1,Zebra two\nhttps://kestrel.invalid/1\n"
+                                   "#EXTINF:-1 group-title=\"Cinema\",Zebra film\n"
+                                   "https://kestrel.invalid/movie/u/p/40.mp4\n"}});
+    model_ = std::make_unique<ptv::Model>(dir_);
+    ASSERT_TRUE(model_->open());
+    ASSERT_TRUE(poll_until([this] { return !model_->refreshing() && !model_->reading(); }));
+    make_app();
+    press(Action::north);
+    model_->set_query("Zebra");
+    ASSERT_TRUE(poll_until(
+        [this]
+        {
+            idle(1);
+            return !model_->search_loading();
+        }));
+    idle();
+    const ptv::SearchSheet &search = app_->search_sheet();
+    ASSERT_FALSE(search.sources().hidden());
+    move(Direction::left);  // the results
+    move(Direction::up);    // the source chips
+    move(Direction::right); // basalt, chosen as the focus moves
+    ASSERT_TRUE(search.on_sources());
+    ASSERT_EQ(search.sources().selected(), "6");
+    press(Action::page_next); // Live TV: basalt has some
+    ASSERT_EQ(search.types().selected(), "live");
+    EXPECT_EQ(search.sources().selected(), "6");
+    press(Action::page_next); // Movies: basalt has none
+    ASSERT_EQ(search.types().selected(), "movies");
+    EXPECT_EQ(search.sources().selected(), "all");
+    press(Action::back);
+}
+
+// Six hints at most on the busiest screens and sheets, and Back is always one of them.
+TEST_F(AppTest, NoBarOffersMoreThanSixAndCircleStays)
+{
+    const auto check = [this](bool circle)
+    {
+        ptv::widgets::HintBar bar;
+        (void)app_->fill_hints(bar);
+        EXPECT_FALSE(bar.left_out());
+        EXPECT_LE(bar.size(), ptv::widgets::HintBar::kMost);
+        bool back = false;
+        for (const auto &hint : bar.hints())
+            back = back || hint.button == hui::ui::Button::circle;
+        EXPECT_EQ(back, circle);
+    };
+    model_->set_query("Channel"); // Clear the search, Page and the rest: eight would want in
+    idle();
+    ASSERT_TRUE(model_->narrowed());
+    check(true);
+    press(Action::r3);
+    ASSERT_TRUE(app_->guide_open());
+    check(true);
+    press(Action::back);
+    model_->clear_narrowing();
+    idle();
+    press(Action::west); // a favorite, so Favorites has a list and its folders
+    press(Action::page_next);
+    press(Action::page_next);
+    press(Action::touch);
+    ASSERT_TRUE(app_->library_open());
+    check(true);
+    press(Action::back);
+}
+
+// Recent has nothing until the first channel is watched; then its chip can be chosen.
+TEST_F(AppTest, RecentTurnsOnAfterTheFirstWatch)
+{
+    ASSERT_EQ(model_->group_size(ptv::Group::recent), 0u);
+    press(Action::confirm);
+    ptv::PlayRequest request;
+    ASSERT_TRUE(model_->take_play_request(&request));
+    idle();
+    EXPECT_EQ(model_->group_size(ptv::Group::recent), 1u);
+    move(Direction::up);    // onto the chips, at All
+    move(Direction::right); // Recent, no longer skipped
+    EXPECT_EQ(model_->group(), ptv::Group::recent);
 }
 
 TEST_F(AppTest, OptionsStartsAnUpdateOnce)
@@ -4585,7 +4867,7 @@ TEST_F(FocusRing, AProgrammeOpenedFromSearchInFavoritesClearsLiveTvsCategory)
     press(Action::north);
     host::set_keyboard_text("zebra");
     press(Action::confirm);
-    press(Action::page_prev);
+    move(Direction::left); // the results
     press(Action::confirm);
     ASSERT_TRUE(app_->guide_open());
     EXPECT_TRUE(model_->provider_category().empty()); // so Live TV's list holds the channel
