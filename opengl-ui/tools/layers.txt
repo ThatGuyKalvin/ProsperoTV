@@ -68,6 +68,7 @@ translations_share  i18n
 model*              model   # model.hpp and every model_*.cpp
 play_request        model   # PlayRequest carries PortalCredentials (net), so not domain
 vod                 model   # whole file: VodLibrary state with its fetch and save
+vod_rows            model   # today's on-demand lists as the store's rows (reads VodDetails)
 source_check        model   # whole file: SourceCheck job with its CheckStore
 source_open         model   # the jobs that read a source's list, and what was found out about it
 
@@ -168,6 +169,7 @@ allow vod.cpp -> iptv_store.h x1  # model reaches SQLite/HTTP directly; L4 moves
 allow vod.hpp -> iptv_http.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
 allow vod.hpp -> iptv_store.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
 allow vod.hpp -> iptv_xtream.h x1  # model reaches SQLite/HTTP directly; L4 moves this behind store/net
+allow vod_rows.hpp -> iptv_xtream.h x1  # rebuilds a title's address as the list did
 
 allow recording.cpp -> portal.hpp x1  # Recorder resolves portal links itself
 allow vod_details.cpp -> vod.hpp x1  # defines VodLibrary's metadata members
