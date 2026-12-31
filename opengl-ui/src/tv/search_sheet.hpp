@@ -86,6 +86,8 @@ class SearchSheet
         return zone_ == Zone::keys && keyboard_.is_open();
     }
     std::vector<Model::SearchResult> shown_results() const;
+    // The pictures of the results in view, the focused one first.
+    std::vector<ArtWant> image_urls() const;
     std::optional<Model::SearchResult> focused_result() const
     {
         if (zone_ != Zone::results || shown_.empty())

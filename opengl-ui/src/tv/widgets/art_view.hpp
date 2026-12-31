@@ -10,6 +10,7 @@
 #include "tv/kit.hpp"
 #include "tv/widgets/ui_context.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -49,9 +50,11 @@ enum class ArtFit : std::uint8_t
 };
 ArtFit art_fit(const ArtView &view, const Rect &box);
 
-// The hue missing art is drawn in: from the title, clear of the source dots' hues.
-float missing_hue(std::string_view title);
-// Up to two letters: the first of the first two words.
+// Which of tone::missing_grounds missing art is drawn on: the title's, always the same.
+std::size_t missing_ground(std::string_view title);
+// Up to two letters: the first of the first two words that tell the title apart. A lead tag
+// ("[US]", "UK |"), numbers, articles and "Part 2" are passed over; one letter in a
+// right-to-left script.
 std::string initials(std::string_view title);
 
 // A picture standing in for another's (an episode's series poster): whole, over its fill (the

@@ -1572,7 +1572,8 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
         vod_.update(dt);
     if (tabs_.active() == kHome)
         home_.update();
-    shared_.art.want_each(browsing()                ? browse_.image_urls()
+    shared_.art.want_each(search_.is_open()         ? search_.image_urls()
+                          : browsing()              ? browse_.image_urls()
                           : tabs_.active() == kVod  ? vod_.image_urls()
                           : tabs_.active() == kHome ? home_.image_urls()
                                                     : std::vector<ArtWant>{});

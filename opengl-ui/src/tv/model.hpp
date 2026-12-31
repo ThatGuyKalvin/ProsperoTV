@@ -457,6 +457,7 @@ class Model final : private jobs::Policy
         std::int64_t saved_source_id = 0;
         std::string source_name{}; // as saved; source_kind and saved_source_id to word it
         int source_kind = 0;
+        std::string art{}; // its logo or poster; empty: none
     };
     void begin_search();
     void end_search();

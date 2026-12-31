@@ -2,7 +2,6 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/home_screen.hpp"
-#include "tv/widgets/backdrop.hpp"
 #include "tv/draw.hpp"
 #include "tv/i18n.hpp"
 #include "tv/locale_format.hpp"
@@ -196,16 +195,6 @@ void HomeScreen::draw(ui::Canvas &canvas) const
                                        8.0f, shared_.clock, shared_.settings.reduced_motion);
         return;
     }
-    // The focused title's backdrop behind the columns, as a hero.
-    if (column_ >= 0 && column_ < int(rows_.size()) && focus_[column_] >= 0 &&
-        focus_[column_] < int(rows_[column_].size()))
-        if (const auto &item = rows_[column_][focus_[column_]]; item.on_demand && !item.logo.empty())
-        {
-            const ArtState state = shared_.art.state(item.logo, ArtRole::poster);
-            widgets::draw_backdrop(list, widgets::BackdropKind::home, {0, 0, kWidth, kHeight},
-                                   tone::night,
-                                   {state.backdrop, art_view(shared_, state, ArtRole::poster).opacity});
-        }
     const std::string_view waiting = shared_.model.home_play_id();
     const auto wait = widgets::LoadTimer::stage(shared_.model.home_play_started_ms(),
                                                 shared_.messages.now_ms());

@@ -995,6 +995,40 @@ int SearchSheet::rows() const
     return static_cast<int>((820.0f - results_top()) / kResultH);
 }
 
+namespace
+{
+ArtRole art_role(const Model::SearchResult &result)
+{
+    using Kind = Model::SearchResult::Kind;
+    return result.kind == Kind::movie || result.kind == Kind::show ? ArtRole::poster
+                                                                   : ArtRole::logo;
+}
+} // namespace
+
+std::vector<ArtWant> SearchSheet::image_urls() const
+{
+    std::vector<ArtWant> urls;
+    if (!is_open())
+        return urls;
+    const auto add = [&](int i, ArtPriority priority)
+    {
+        if (i < 0 || i >= static_cast<int>(shown_.size()))
+            return;
+        const auto &result = results_[shown_[static_cast<std::size_t>(i)]];
+        if (!result.art.empty() &&
+            std::none_of(urls.begin(), urls.end(),
+                         [&](const ArtWant &want) { return want.url == result.art; }))
+            urls.emplace_back(result.art, art_role(result), priority);
+    };
+    if (zone_ == Zone::results)
+        add(result_focus_, ArtPriority::focused);
+    for (int i = result_top_; i < result_top_ + rows(); ++i)
+        add(i, ArtPriority::visible);
+    for (int i = result_top_ + rows(); i < result_top_ + 2 * rows(); ++i)
+        add(i, ArtPriority::prefetch);
+    return urls;
+}
+
 void SearchSheet::draw_results(ui::Canvas &canvas) const
 {
     const auto &theme = shared_.theme;
@@ -1019,15 +1053,28 @@ void SearchSheet::draw_results(ui::Canvas &canvas) const
             draw_focus(list, {kMargin + 12, y, 936, 78}, 12, FocusKind::stacked,
                        shared_.focus_pop.value());
         list.rounded_rect({kMargin + 12, y, 936, 78}, 12, kWhite.with_alpha(focused ? .15f : .03f));
-        ui::text(list, canvas.fonts.semibold, kinds[unsigned(result.kind)], kMargin + 26, y + 32,
-                 18, tone::accent_text);
+        // The kind, its picture if it has one, then its words: no gap where none is.
+        const char *kind = kinds[unsigned(result.kind)];
+        ui::text(list, canvas.fonts.semibold, kind, kMargin + 26, y + 32, 18, tone::accent_text);
+        float x = kMargin + 26 + std::max(canvas.fonts.semibold.measure(kind, 18), 64.0f) + 20;
+        if (!result.art.empty())
+        {
+            const ArtRole role = art_role(result);
+            const Rect thumb = role == ArtRole::poster ? Rect{x + 26, y + 7, 43, 64}
+                                                       : Rect{x, y + 13, 96, 52};
+            auto art = art_view(shared_, result.art, role, focused);
+            art.title = result.title;
+            widgets::draw_art(list, shared_, thumb, 8, art);
+            x += 96 + 20;
+        }
+        const float room = kMargin + 12 + 936 - 24 - x;
         const auto &title = face_for(canvas.fonts, canvas.fonts.semibold, result.title);
         const auto description = search_result_line(result);
         const auto &detail = face_for(canvas.fonts, canvas.fonts.regular, description);
-        ui::text(list, title, title.font->fit(readable(title, result.title), 26, 748),
-                 kMargin + 174, y + 32, 26, theme.text);
-        ui::text(list, detail, detail.font->fit(readable(detail, description), 19, 748),
-                 kMargin + 174, y + 61, 19, theme.text_muted);
+        ui::text(list, title, title.font->fit(readable(title, result.title), 26, room), x, y + 32,
+                 26, theme.text);
+        ui::text(list, detail, detail.font->fit(readable(detail, description), 19, room), x,
+                 y + 61, 19, theme.text_muted);
     }
     const Model &model = shared_.model;
     const ModelStatus wait = model.query().empty() ? ModelStatus::search_prompt : model.search_empty();

@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace ptv::widgets
 {
@@ -25,46 +26,6 @@ std::uint32_t hash(std::string_view text)
     value *= 0x2c1b3c6du;
     value ^= value >> 12;
     return value;
-}
-
-float hue_of(Color c, float *saturation)
-{
-    const float high = std::max({c.r, c.g, c.b}), low = std::min({c.r, c.g, c.b});
-    const float range = high - low;
-    *saturation = high + low > 0.0f && high + low < 2.0f
-                      ? range / (1.0f - std::abs(high + low - 1.0f))
-                      : 0.0f;
-    if (range <= 0.0f)
-        return 0.0f;
-    float h = high == c.r   ? std::fmod((c.g - c.b) / range, 6.0f)
-              : high == c.g ? (c.b - c.r) / range + 2.0f
-                            : (c.r - c.g) / range + 4.0f;
-    h *= 60.0f;
-    return h < 0.0f ? h + 360.0f : h;
-}
-
-Color hsl(float h, float s, float l)
-{
-    const float c = (1.0f - std::abs(2.0f * l - 1.0f)) * s;
-    const float x = c * (1.0f - std::abs(std::fmod(h / 60.0f, 2.0f) - 1.0f));
-    const float m = l - c / 2.0f;
-    float r = 0, g = 0, b = 0;
-    switch (static_cast<int>(h / 60.0f) % 6)
-    {
-    case 0: r = c, g = x; break;
-    case 1: r = x, g = c; break;
-    case 2: g = c, b = x; break;
-    case 3: g = x, b = c; break;
-    case 4: r = x, b = c; break;
-    default: r = c, b = x; break;
-    }
-    return {r + m, g + m, b + m, 1.0f};
-}
-
-float hue_distance(float a, float b)
-{
-    const float d = std::abs(a - b);
-    return std::min(d, 360.0f - d);
 }
 
 // The part of the texture that covers `box`, centred.
@@ -95,7 +56,7 @@ Rect contained(const ImageTexture &texture, const Rect &box, float scale)
     return {box.cx() - w * 0.5f, box.cy() - h * 0.5f, w, h};
 }
 
-// A picture too small for its box: softened by a fraction of a pixel, then a fine grain.
+// A picture too small for its box: softened by a fraction of a pixel.
 void draw_low_res(gfx::DrawList &list, const ImageTexture &texture, const Rect &r, const Rect &uv,
                   Color tint, float radius)
 {
@@ -106,29 +67,58 @@ void draw_low_res(gfx::DrawList &list, const ImageTexture &texture, const Rect &
     for (int i = 0; i < 4; ++i)
         list.image(texture.id, {r.x + dx[i], r.y + dy[i], r.w, r.h}, uv,
                    tint.with_alpha(tint.a * weights[i]), radius);
-    std::uint32_t seed = texture.id * 2654435761u + 1u;
-    const auto next = [&seed]
+}
+
+// A whole picture's edges melt into what is behind it, along the sides it leaves bare.
+void feather(gfx::DrawList &list, const Rect &r, const Rect &box, Color edge)
+{
+    if (r.h < box.h - 1.0f)
     {
-        seed = seed * 1664525u + 1013904223u;
-        return static_cast<float>(seed >> 8) / 16777216.0f;
-    };
-    const int dots = std::clamp(static_cast<int>(r.w * r.h / 500.0f), 24, 160);
-    const float inset = std::min(radius, 6.0f);
-    for (int i = 0; i < dots; ++i)
-    {
-        const float x = r.x + inset + next() * (r.w - 2.0f * inset - 1.5f);
-        const float y = r.y + inset + next() * (r.h - 2.0f * inset - 1.5f);
-        list.rounded_rect({x, y, 1.5f, 1.5f}, 0.0f,
-                          i % 2 == 0 ? tone::art_grain : tone::black.with_alpha(tone::low_res_grain));
+        const float band = std::min(r.h * 0.22f, 40.0f);
+        list.gradient_rect({r.x, r.y, r.w, band}, 0.0f, edge, edge.with_alpha(0.0f));
+        list.gradient_rect({r.x, r.y + r.h - band, r.w, band}, 0.0f, edge.with_alpha(0.0f), edge);
     }
+    if (r.w < box.w - 1.0f)
+    {
+        const float band = std::min(r.w * 0.22f, 40.0f);
+        list.gradient_rect_h({r.x, r.y, band, r.h}, 0.0f, edge, edge.with_alpha(0.0f));
+        list.gradient_rect_h({r.x + r.w - band, r.y, band, r.h}, 0.0f, edge.with_alpha(0.0f),
+                             edge);
+    }
+}
+
+bool rtl_letter(std::uint32_t c)
+{
+    return (c >= 0x0590 && c <= 0x08ff) || (c >= 0xfb1d && c <= 0xfdff) ||
+           (c >= 0xfe70 && c <= 0xfeff);
+}
+
+bool same_word(std::string_view word, std::string_view lower)
+{
+    return word.size() == lower.size() &&
+           std::equal(word.begin(), word.end(), lower.begin(), [](char a, char b)
+                      { return std::tolower(static_cast<unsigned char>(a)) == b; });
+}
+
+bool number_word(std::string_view word)
+{
+    if (std::all_of(word.begin(), word.end(),
+                    [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }))
+        return true;
+    for (const std::string_view roman : {"I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"})
+        if (word == roman)
+            return true;
+    return false;
 }
 
 void draw_missing(gfx::DrawList &list, const UiContext &ui, const Rect &box, float radius,
                   const ArtView &view)
 {
-    const float h = missing_hue(view.title);
-    list.gradient_rect(box, radius, gfx::mix(hsl(h, 0.5f, 0.44f), tone::missing_tint, 0.5f),
-                       gfx::mix(hsl(h, 0.45f, 0.2f), tone::missing_tint, 0.62f));
+    const tone::Ground &ground = tone::missing_grounds[missing_ground(view.title)];
+    list.gradient_rect(box, radius, ground.top, ground.bottom);
+    // Light from above, as on the page's glass.
+    list.gradient_rect({box.x, box.y, box.w, box.h * 0.45f}, radius, tone::cream.with_alpha(0.07f),
+                       tone::cream.with_alpha(0.0f));
     const ui::FontRef &face = view.face != nullptr ? *view.face : ui.fonts.semibold;
     if (face.font == nullptr)
         return;
@@ -141,6 +131,9 @@ void draw_missing(gfx::DrawList &list, const UiContext &ui, const Rect &box, flo
                  gfx::Align::center);
     if (!titled)
         return;
+    // A short rule in the ground's light between the letters and the words.
+    list.rounded_rect({box.cx() - 14.0f, box.y + box.h * 0.555f, 28.0f, 2.0f}, 1.0f,
+                      ground.accent.with_alpha(0.8f));
     const float room = box.w - 32.0f;
     ui::paragraph(list, face, view.title, box.cx(), box.y + box.h * 0.64f, metric::secondary,
                   room, metric::secondary * 1.25f, tone::cream.with_alpha(0.86f), 2,
@@ -165,50 +158,81 @@ ArtFit art_fit(const ArtView &view, const Rect &box)
                                                                               : ArtFit::contain;
 }
 
-float missing_hue(std::string_view title)
+std::size_t missing_ground(std::string_view title)
 {
-    constexpr float kClear = 20.0f; // degrees from any coloured source dot
-    float hue = static_cast<float>(hash(title) % 360u);
-    for (int tries = 0; tries < 36; ++tries)
-    {
-        bool near = false;
-        for (const Color &dot : tone::source_dots)
-        {
-            float saturation = 0.0f;
-            const float dot_hue = hue_of(dot, &saturation);
-            near = near || (saturation > 0.3f && hue_distance(hue, dot_hue) < kClear);
-        }
-        if (!near)
-            break;
-        hue = std::fmod(hue + 10.0f, 360.0f);
-    }
-    return hue;
+    return hash(title) % tone::missing_grounds.size();
 }
 
 std::string initials(std::string_view title)
 {
-    std::string out;
-    bool start = true;
-    int taken = 0;
-    for (std::size_t at = 0; at < title.size() && taken < 2;)
+    // A lead tag: "[US] ", "(DE) ", or a short capital prefix before ':' or '|'.
+    std::size_t at = title.find_first_not_of(' ');
+    if (at == std::string_view::npos)
+        return {};
+    if (const char open = title[at]; open == '[' || open == '(' || open == '{')
     {
-        const std::size_t begin = at;
-        const std::uint32_t c = gfx::next_codepoint(title, &at);
-        // Spaces and punctuation part words (an apostrophe does not).
+        const char close = open == '[' ? ']' : open == '(' ? ')' : '}';
+        if (const auto end = title.find(close, at); end != std::string_view::npos)
+            at = end + 1;
+    }
+    else if (const auto mark = title.find_first_of(":|", at);
+             mark != std::string_view::npos && mark - at <= 6 &&
+             std::all_of(title.begin() + static_cast<std::ptrdiff_t>(at),
+                         title.begin() + static_cast<std::ptrdiff_t>(mark), [](char c)
+                         { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' '; }))
+        at = mark + 1;
+    // The words: spaces and punctuation part them (an apostrophe does not).
+    std::vector<std::string_view> words;
+    std::size_t begin = at;
+    for (std::size_t i = at; i < title.size();)
+    {
+        std::size_t next = i;
+        const std::uint32_t c = gfx::next_codepoint(title, &next);
         if (c <= 0x20 || (c < 0x80 && c != '\'' && !std::isalnum(static_cast<unsigned char>(c))) ||
             (c >= 0x2000 && c <= 0x206f) || c == 0x3000)
         {
-            start = true;
-            continue;
+            if (i > begin)
+                words.push_back(title.substr(begin, i - begin));
+            begin = next;
         }
-        if (!start)
-            continue;
-        start = false;
+        i = next;
+    }
+    if (begin < title.size())
+        words.push_back(title.substr(begin));
+    // Those that tell the title apart.
+    std::vector<std::string_view> telling;
+    for (std::size_t i = 0; i < words.size(); ++i)
+    {
+        std::string_view word = words[i];
+        bool skip = number_word(word);
+        for (const std::string_view article :
+             {"the", "a", "an", "der", "die", "das", "ein", "eine", "le", "la", "les", "un",
+              "une", "el", "los", "las", "il", "lo", "gli", "het", "een", "de"})
+            skip = skip || same_word(word, article);
+        for (const std::string_view part : {"part", "pt", "vol", "volume", "chapter", "teil",
+                                            "partie", "parte", "deel", "season", "staffel"})
+            skip = skip || (same_word(word, part) && i + 1 < words.size() &&
+                            number_word(words[i + 1]));
+        // L'Odyssée, d'Artagnan: the word after the elision.
+        if (word.size() > 2 && word[1] == '\'' &&
+            std::isalpha(static_cast<unsigned char>(word[0])) != 0)
+            word.remove_prefix(2);
+        if (!skip)
+            telling.push_back(word);
+    }
+    if (telling.empty())
+        telling = words;
+    std::string out;
+    for (std::size_t i = 0; i < telling.size() && i < 2; ++i)
+    {
+        std::size_t end = 0;
+        const std::uint32_t c = gfx::next_codepoint(telling[i], &end);
         if (c >= 'a' && c <= 'z')
             out.push_back(static_cast<char>(c - 'a' + 'A'));
         else
-            out.append(title.substr(begin, at - begin));
-        ++taken;
+            out.append(telling[i].substr(0, end));
+        if (rtl_letter(c))
+            break; // one letter reads as initials there
     }
     return out;
 }
@@ -252,15 +276,23 @@ void draw_art(gfx::DrawList &list, const UiContext &ui, const Rect &box, float r
         break;
     case ArtFit::contain:
     {
+        // The fill, dimmed so the picture leads; the plain fill colour without one.
+        const Color veil = view.fill.id != 0 ? tone::art_fill.with_alpha(0.5f) : tone::art_fill;
         if (view.fill.id != 0)
-        {
             list.image(view.fill.id, box, cover_uv(view.fill, box), tint, radius);
-            list.rounded_rect(box, radius, tone::art_fill.with_alpha(0.45f));
+        list.rounded_rect(box, radius, veil);
+        const Rect r = contained(view.texture, box, view.fallback ? tone::logo_scale : 1.0f);
+        if (view.fallback)
+        {
+            // A card of its own, lifted off the fill.
+            list.shadow({r.x, r.y + 6.0f, r.w, r.h}, 8.0f, 24.0f, tone::black.with_alpha(0.45f));
+            picture(r, {0, 0, 1, 1}, 8.0f);
         }
         else
-            list.rounded_rect(box, radius, tone::art_fill);
-        const Rect r = contained(view.texture, box, view.fallback ? tone::logo_scale : 1.0f);
-        picture(r, {0, 0, 1, 1}, view.fallback ? 8.0f : 0.0f);
+        {
+            picture(r, {0, 0, 1, 1}, 0.0f);
+            feather(list, r, box, veil);
+        }
         break;
     }
     case ArtFit::logo_plate:

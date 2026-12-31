@@ -63,7 +63,7 @@ Rect draw_tv_shell(gfx::DrawList &list, const Rect &r, float radius, const ArtCo
 using widgets::draw_antenna;
 
 // A picture's ArtService::state as a tile shows it: its fade from now on, idle out of focus.
-widgets::ArtView art_view(const Shared &shared, const ArtState &state, ArtRole role,
+widgets::ArtView art_view(const UiContext &ui, const ArtState &state, ArtRole role,
                           bool focused = true);
 // By address; none is missing at once.
 widgets::ArtView art_view(const Shared &shared, std::string_view url, ArtRole role,

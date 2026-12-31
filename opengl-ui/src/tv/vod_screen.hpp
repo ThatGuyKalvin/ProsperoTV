@@ -11,6 +11,7 @@
 #include "ui/glyphs.hpp"
 
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 namespace ptv
 {
@@ -142,10 +143,11 @@ class VodScreen
     // episode's is its own picture, then its series' poster; none: grp "".
     struct ArtRef
     {
-        std::string grp, own, fallback;
-        bool episode = false;
+        std::string grp;
+        bool episode = false, has_own = false;
     };
-    ArtRef art_ref(const Row &row) const;
+    // Worked out once per row per frame.
+    const ArtRef &art_ref(const Row &row) const;
     // The row's picture as its tile shows it, in every state (title: the words missing art
     // writes, as the face writes them).
     widgets::ArtView poster_art(const Row &row, std::string_view title, bool focused) const;
@@ -256,5 +258,14 @@ class VodScreen
     std::optional<unsigned> page_item_;     // the page's title, found by detail_item_id_
     mutable std::string version_source_;    // the source's name the items borrow
     widgets::Sheet versions_;
+    struct ArtRefs
+    {
+        float clock = -1.0f;
+        unsigned revision = 0;
+        int kind = -1;
+        std::string cover;
+        std::unordered_map<unsigned, ArtRef> rows;
+    };
+    mutable ArtRefs art_refs_;
 };
 } // namespace ptv

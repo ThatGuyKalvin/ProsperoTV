@@ -126,7 +126,8 @@ BrowseScreen::BrowseScreen(Shared &shared) : shared_(shared), channels_(shared.m
         const auto view =
             channel_tile(shared_, model.channel(model.visible(static_cast<unsigned>(index))),
                          focus, text, here ? &marquee_ : nullptr);
-        widgets::draw_tile(canvas.list, shared_, cell, widgets::TileShape::channel, view, focus);
+        widgets::draw_tile(canvas.list, shared_, cell, widgets::TileShape::channel, view, focus,
+                           grid_.bounds());
     };
 
     // The chosen list is the focused chip; no counts (UX: "No counts").

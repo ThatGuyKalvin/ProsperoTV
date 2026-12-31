@@ -265,7 +265,7 @@ void draw_glass(ui::Canvas &canvas, const ui::Theme &theme, const Rect &r, float
     list.bordered_rect(r, corner, kClear, 1.5f, theme.light.with_alpha(0.7f));
 }
 
-widgets::ArtView art_view(const Shared &shared, const ArtState &state, ArtRole role,
+widgets::ArtView art_view(const UiContext &ui, const ArtState &state, ArtRole role,
                           bool focused)
 {
     widgets::ArtView view;
@@ -277,7 +277,7 @@ widgets::ArtView art_view(const Shared &shared, const ArtState &state, ArtRole r
     view.texture = state.texture;
     view.fill = state.fill;
     view.facts = state.facts;
-    if (state.fade_from_us != 0 && !shared.reduce_motion)
+    if (state.fade_from_us != 0 && !ui.reduce_motion)
     {
         const std::uint64_t now = platform::monotonic_us();
         const float since =

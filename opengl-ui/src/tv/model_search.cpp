@@ -503,7 +503,8 @@ void Model::DiscoveryJob::run()
             return;
         }
         matches.push_back({{kind, std::string(item.id), std::move(title), std::move(detail), start,
-                            source.fingerprint, source.id, source.name, source.kind},
+                            source.fingerprint, source.id, source.name, source.kind,
+                            std::string(item.tvg_logo)},
                            item.Copy()});
     };
     for (const auto &source : sources)

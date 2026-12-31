@@ -4,6 +4,7 @@
 #include "core/save_file.hpp"
 #include "host_platform.hpp"
 #include "tv/art_service.hpp"
+#include "tv/draw.hpp"
 #include "tv/font_shape.hpp"
 #include "tv/theme.hpp"
 #include "tv/widgets/art_view.hpp"
@@ -197,24 +198,10 @@ class Tile : public ::testing::Test
         }
         return done();
     }
-    // What a screen does with a state (draw.cpp's art_view), at the host clock's now.
+    // What a screen does with a state: draw.cpp's art_view, at the host clock's now.
     static ArtView view_of(const ptv::ArtState &state, ArtRole role, bool reduce_motion = false)
     {
-        ArtView view;
-        view.role = role;
-        view.kind = state.kind == Kind::ok        ? ArtView::Kind::ok
-                    : state.kind == Kind::missing ? ArtView::Kind::missing
-                                                  : ArtView::Kind::waiting;
-        view.texture = state.texture;
-        view.fill = state.fill;
-        view.facts = state.facts;
-        if (state.fade_from_us != 0 && !reduce_motion)
-        {
-            const auto now = ptv::platform::monotonic_us();
-            view.opacity = std::min(1.0f, static_cast<float>(now - state.fade_from_us) /
-                                              (ptv::motion::art_fade * 1e6f));
-        }
-        return view;
+        return ptv::art_view(context(reduce_motion), state, role);
     }
 
     ptv::jobs::Scheduler jobs_{nullptr};
@@ -380,6 +367,18 @@ TEST_F(Tile, OddRatioUsesTheFill)
     EXPECT_NEAR(mark->rect.h, 78.0f, 0.01f);
     logo.facts.plate = ptv::ArtPlate::opaque;
     EXPECT_EQ(ptv::widgets::art_fit(logo, box), ArtFit::logo_opaque);
+    // Too small for its box: softened, and nothing scattered over it.
+    auto low = picture(5, 300, 450);
+    low.facts.low_res = true;
+    hui::gfx::DrawList soft;
+    ptv::widgets::draw_art(soft, context(), kPoster, 12, low);
+    const auto softened = read(soft);
+    EXPECT_EQ(softened.images.size(), 4u);
+    EXPECT_LE(softened.shapes, 1u); // the idle tint at most
+    // A wide picture's bare top and bottom melt into the fill.
+    hui::gfx::DrawList edges;
+    ptv::widgets::draw_art(edges, context(), kPoster, 12, picture(7, 320, 180));
+    EXPECT_GE(read(edges).shapes, 3u); // the fill colour and two soft edges
 }
 
 TEST_F(Tile, MissingShowsInitialsAndTitle)
@@ -400,9 +399,21 @@ TEST_F(Tile, MissingShowsInitialsAndTitle)
     EXPECT_EQ(ptv::widgets::art_fit(view, kPoster), ArtFit::missing);
 
     EXPECT_EQ(ptv::widgets::initials("Lantern Bay (2024)"), "LB");
-    EXPECT_EQ(ptv::widgets::initials("the little astronomer"), "TL");
+    EXPECT_EQ(ptv::widgets::initials("the little astronomer"), "LA");
     EXPECT_EQ(ptv::widgets::initials("Midnight"), "M");
     EXPECT_EQ(ptv::widgets::initials("Ölberg – Süd"), "ÖS");
+    // The words that tell titles apart: no "Part 2", numbers, articles or lead tags.
+    EXPECT_EQ(ptv::widgets::initials("Part 2: A Journey Through the Valley"), "JT");
+    EXPECT_EQ(ptv::widgets::initials("Copper Zone Sport 56"), "CZ");
+    EXPECT_EQ(ptv::widgets::initials("[US] Harbour News"), "HN");
+    EXPECT_EQ(ptv::widgets::initials("UK | Evening Report"), "ER");
+    EXPECT_EQ(ptv::widgets::initials("DE: Die Nacht"), "N");
+    EXPECT_EQ(ptv::widgets::initials("L'Odyssée bleue"), "OB");
+    EXPECT_EQ(ptv::widgets::initials("Rocky II"), "R");
+    EXPECT_EQ(ptv::widgets::initials("24"), "2"); // nothing else to go by
+    // Right to left: one letter.
+    EXPECT_EQ(ptv::widgets::initials("قناة الأخبار"), "ق");
+    EXPECT_EQ(ptv::widgets::initials("ערוץ החדשות"), "ע");
     view.title = "Lantern Bay";
     const auto ui = context();
     hui::gfx::DrawList poster;
@@ -416,23 +427,37 @@ TEST_F(Tile, MissingShowsInitialsAndTitle)
     hui::gfx::DrawList small;
     ptv::widgets::draw_art(small, ui, {0, 0, 60, 68}, 8, view);
     EXPECT_EQ(read(small).glyphs, 2u);
-    // Its colour is the title's, and never a source dot's.
-    EXPECT_EQ(ptv::widgets::missing_hue("Lantern Bay"), ptv::widgets::missing_hue("Lantern Bay"));
+    // Its ground is the title's, one of Dusk's warm ones, and never a source dot's hue.
+    EXPECT_EQ(ptv::widgets::missing_ground("Lantern Bay"),
+              ptv::widgets::missing_ground("Lantern Bay"));
+    EXPECT_NEAR(poster.instances()[0].color_top[0],
+                ptv::tone::missing_grounds[ptv::widgets::missing_ground("Lantern Bay")].top.r,
+                0.002f);
+    std::vector<bool> used(ptv::tone::missing_grounds.size());
     for (int i = 0; i < 400; ++i)
+        used[ptv::widgets::missing_ground("Title " + std::to_string(i))] = true;
+    EXPECT_TRUE(std::all_of(used.begin(), used.end(), [](bool b) { return b; }));
+    const auto hue = [](const hui::gfx::Color &c, float *saturation)
     {
-        const float hue = ptv::widgets::missing_hue("Title " + std::to_string(i));
-        for (const auto &dot : {ptv::tone::source_dots[0], ptv::tone::source_dots[2],
-                                ptv::tone::source_dots[3], ptv::tone::source_dots[5]})
+        const float high = std::max({c.r, c.g, c.b}), low = std::min({c.r, c.g, c.b});
+        const float range = high - low;
+        *saturation = range / (1.0f - std::abs(high + low - 1.0f));
+        float h = high == c.r   ? std::fmod((c.g - c.b) / range, 6.0f)
+                  : high == c.g ? (c.b - c.r) / range + 2.0f
+                                : (c.r - c.g) / range + 4.0f;
+        return h * 60.0f < 0.0f ? h * 60.0f + 360.0f : h * 60.0f;
+    };
+    for (const auto &ground : ptv::tone::missing_grounds)
+    {
+        float s = 0.0f;
+        const float h = hue(ground.top, &s);
+        EXPECT_TRUE(h <= 30.0f || h >= 280.0f) << h; // warm: Dusk's reds, coppers and plums
+        for (const auto &dot : ptv::tone::source_dots)
         {
-            // The dot's hue, as art_view.cpp reads it.
-            const float high = std::max({dot.r, dot.g, dot.b}), low = std::min({dot.r, dot.g, dot.b});
-            const float range = high - low;
-            float h = high == dot.r   ? std::fmod((dot.g - dot.b) / range, 6.0f)
-                      : high == dot.g ? (dot.b - dot.r) / range + 2.0f
-                                      : (dot.r - dot.g) / range + 4.0f;
-            h = h * 60.0f < 0.0f ? h * 60.0f + 360.0f : h * 60.0f;
-            const float d = std::abs(hue - h);
-            EXPECT_GE(std::min(d, 360.0f - d), 19.9f) << i;
+            float saturation = 0.0f;
+            const float d = std::abs(h - hue(dot, &saturation));
+            if (saturation > 0.3f)
+                EXPECT_GE(std::min(d, 360.0f - d), 20.0f) << h;
         }
     }
 }
@@ -475,20 +500,30 @@ TEST_F(Tile, EpisodeFallsBackToTheSeriesPoster)
 {
     const std::string still = "https://art.example.test/episode-still.png";
     const auto series = serve("series", 200, 300);
-    ptv::ArtWant want(still, ArtRole::poster, ArtPriority::focused);
-    want.grp = "episode:4:e4";
-    want.fallback = series;
+    // Its group: the same wherever the episode is sorted, a new one when an address changes.
+    const auto group = ptv::episode_group("e4", still, series);
+    EXPECT_EQ(group, ptv::episode_group("e4", still, series));
+    EXPECT_NE(group, ptv::episode_group("e4", "https://art.example.test/other.png", series));
+    // Without a picture of its own, the poster's own group, shared by every such episode.
+    EXPECT_EQ(ptv::episode_group("e6", "", series), series);
+    EXPECT_EQ(ptv::episode_group("e7", "", series), series);
+    EXPECT_EQ(ptv::episode_group("e6", still, ""), still);
+    const auto want = ptv::group_want(group, ArtRole::poster, ArtPriority::focused);
+    EXPECT_EQ(want.url, still);
+    EXPECT_EQ(want.fallback, series);
+    EXPECT_EQ(want.group(), group);
+    EXPECT_EQ(ptv::group_want(series, ArtRole::poster, ArtPriority::visible).url, series);
     ptv::ArtService art;
     resume(art);
     ASSERT_TRUE(soon(
         [&]
         {
             art.want_each({want});
-            const auto state = art.state(want.group(), ArtRole::poster);
+            const auto state = art.state(group, ArtRole::poster);
             EXPECT_NE(state.kind, Kind::missing);
             return state.kind == Kind::ok;
         }));
-    const auto state = art.state(want.group(), ArtRole::poster);
+    const auto state = art.state(group, ArtRole::poster);
     EXPECT_EQ(state.candidate, 1u); // the series' poster
     ASSERT_NE(state.backdrop.id, 0u);
     // As the episodes list fills it (vod_screen.cpp poster_art).
@@ -505,18 +540,57 @@ TEST_F(Tile, EpisodeFallsBackToTheSeriesPoster)
     EXPECT_TRUE(same(fill->rect, kPoster));
     EXPECT_LT(poster->rect.w, kPoster.w * 0.8f); // whole, over its fill
     EXPECT_EQ(drawn.glyphs, 7u);                 // the badge
-    // An episode with a picture of its own shows it as it is.
+    // A re-sort asks for the same groups in another order: nothing starts again.
+    const auto shared = ptv::group_want(ptv::episode_group("e6", "", series), ArtRole::poster,
+                                        ArtPriority::visible);
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        art.want_each({shared, want});
+        const auto again = art.state(group, ArtRole::poster);
+        EXPECT_EQ(again.kind, Kind::ok);
+        EXPECT_EQ(again.texture.id, state.texture.id);
+        EXPECT_EQ(again.fade_from_us, state.fade_from_us);
+    }
+    // Its still turns up later (its details came in): its own picture takes the stand-in's place.
     const auto own = serve("own", 320, 180);
-    ptv::ArtWant mine(own, ArtRole::poster, ArtPriority::focused);
-    mine.grp = "episode:5:e5";
-    mine.fallback = series;
+    const auto later = ptv::group_want(ptv::episode_group("e4", own, series), ArtRole::poster,
+                                       ArtPriority::focused);
     ASSERT_TRUE(soon(
         [&]
         {
-            art.want_each({mine});
-            return art.state(mine.group(), ArtRole::poster).kind == Kind::ok;
+            art.want_each({later});
+            return art.state(later.group(), ArtRole::poster).kind == Kind::ok;
         }));
-    EXPECT_EQ(art.state(mine.group(), ArtRole::poster).candidate, 0u);
+    const auto mine = art.state(later.group(), ArtRole::poster);
+    EXPECT_EQ(mine.candidate, 0u);
+    EXPECT_NE(mine.texture.id, state.texture.id);
+}
+
+TEST_F(Tile, OnScreenBeforeLookAhead)
+{
+    // Every job busy with the page ahead, each slow to answer.
+    std::vector<ptv::ArtWant> wants;
+    for (std::size_t i = 0; i < ptv::ArtService::kJobs; ++i)
+    {
+        const auto url = serve("ahead-" + std::to_string(i), 200, 300);
+        host::set_art_delay(url, 20000);
+        wants.push_back({url, ArtRole::poster, ArtPriority::prefetch});
+    }
+    ptv::ArtService art;
+    resume(art);
+    for (int frame = 0; frame < 3; ++frame)
+        art.want_each(wants);
+    // A tile scrolls into view: one of them makes way, and it is not kept waiting 20 s.
+    const auto seen = serve("seen", 200, 300);
+    wants.push_back({seen, ArtRole::poster, ArtPriority::visible});
+    ASSERT_TRUE(soon(
+        [&]
+        {
+            art.want_each(wants);
+            return art.state(seen, ArtRole::poster).kind == Kind::ok;
+        },
+        8));
+    EXPECT_EQ(art.state(wants[0].url, ArtRole::poster).kind, Kind::waiting);
 }
 
 TEST(Backdrop, MirrorsInRtl)
@@ -533,9 +607,16 @@ TEST(Backdrop, MirrorsInRtl)
         ADD_FAILURE() << "no scrim";
         return hui::gfx::Instance{};
     };
+    const auto image_uv = [](const hui::gfx::DrawList &list)
+    {
+        for (const auto &item : list.instances())
+            if (static_cast<int>(item.params[3]) == static_cast<int>(hui::gfx::Shape::image))
+                return std::vector<float>(item.extra, item.extra + 4);
+        ADD_FAILURE() << "no picture";
+        return std::vector<float>{};
+    };
     hui::gfx::DrawList ltr;
-    ptv::widgets::draw_backdrop(ltr, ptv::widgets::BackdropKind::details, page, ptv::tone::night,
-                                view);
+    ptv::widgets::draw_backdrop(ltr, page, ptv::tone::vod_panel, view);
     const auto left = read(ltr);
     ASSERT_EQ(left.images.size(), 1u);
     EXPECT_FLOAT_EQ(left.images[0].rect.x, 1920.0f - ptv::metric::backdrop_w);
@@ -546,30 +627,28 @@ TEST(Backdrop, MirrorsInRtl)
 
     hui::gfx::DrawList rtl;
     rtl.set_rtl_width(1920);
-    ptv::widgets::draw_backdrop(rtl, ptv::widgets::BackdropKind::details, page, ptv::tone::night,
-                                view);
+    ptv::widgets::draw_backdrop(rtl, page, ptv::tone::vod_panel, view);
     const auto right = read(rtl);
     ASSERT_EQ(right.images.size(), 1u);
     EXPECT_FLOAT_EQ(right.images[0].rect.x, 0.0f); // at the end side, which is the left
+    // The picture is moved, never flipped: the same part of it, the same way round.
+    EXPECT_EQ(image_uv(ltr), image_uv(rtl));
     const auto mirrored = scrim_of(rtl);
     // The scrim's solid side faces the page's start, now on the right.
     EXPECT_FLOAT_EQ(mirrored.rect[0], ptv::metric::backdrop_w * (1.0f - 0.58f));
     EXPECT_FLOAT_EQ(scrim.color_top[3], mirrored.color_bottom[3]);
     EXPECT_FLOAT_EQ(scrim.color_bottom[3], mirrored.color_top[3]);
     EXPECT_NE(scrim.color_top[3], scrim.color_bottom[3]);
+    // It is the page's own colour, so the picture melts into the page.
+    EXPECT_NEAR(scrim.color_top[0], ptv::tone::vod_panel.r, 0.002f);
 
-    // Home's hero: its own size, at hero_opacity.
-    hui::gfx::DrawList home;
-    ptv::widgets::draw_backdrop(home, ptv::widgets::BackdropKind::home, page, ptv::tone::night,
-                                view);
-    const auto hero = read(home);
-    ASSERT_EQ(hero.images.size(), 1u);
-    EXPECT_FLOAT_EQ(hero.images[0].rect.w, ptv::metric::hero_w);
-    EXPECT_FLOAT_EQ(hero.images[0].rect.h, ptv::metric::hero_h);
-    EXPECT_NEAR(hero.images[0].alpha, ptv::tone::hero_opacity, 0.001f);
+    // Half faded in: the scrim with it, never a dark box before the picture.
+    hui::gfx::DrawList half;
+    ptv::widgets::draw_backdrop(half, page, ptv::tone::vod_panel, {{11, 96, 144}, 0.5f});
+    const auto fading = scrim_of(half);
+    EXPECT_NEAR(fading.color_top[3], scrim.color_top[3] * 0.5f, 0.002f);
     // Nothing to show: nothing drawn.
     hui::gfx::DrawList empty;
-    ptv::widgets::draw_backdrop(empty, ptv::widgets::BackdropKind::details, page,
-                                ptv::tone::night, {});
+    ptv::widgets::draw_backdrop(empty, page, ptv::tone::vod_panel, {});
     EXPECT_TRUE(empty.instances().empty());
 }

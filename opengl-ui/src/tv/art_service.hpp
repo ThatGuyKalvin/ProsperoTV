@@ -51,6 +51,13 @@ struct ArtWant
     }
 };
 
+// An episode's group: its own picture, then the series poster. The same wherever the episode
+// is sorted, and a new group when either address changes. With no picture of its own, the
+// poster's group, shared by every such episode; with no poster, its own picture's.
+std::string episode_group(std::string_view id, std::string_view own, std::string_view fallback);
+// The want for a group from episode_group(), or for a plain address.
+ArtWant group_want(std::string_view group, ArtRole role, ArtPriority priority);
+
 // One address that may show a group's picture. L3 has one, the item's own (4k ranks more).
 struct ArtCandidate
 {
@@ -217,6 +224,8 @@ class ArtService
     // (not prefetch), never ones still to go back up.
     bool keep_room(std::size_t size, int rank, const std::string &except, bool apply);
     bool room_possible(int rank) const;
+    // A job ranked below `rank` stopped, to make way: false when there is none.
+    bool make_way(int rank);
     void release(Entry &entry);
     void drop_kept(Entry &entry);
     void let_go_all();

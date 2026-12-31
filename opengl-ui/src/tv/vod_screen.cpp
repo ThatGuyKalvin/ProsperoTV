@@ -36,6 +36,8 @@ constexpr float kPosterGap = 24.0f, kPosterGapX = metric::grid_gap, kGridTop = 2
                 kRingRoom = 12.0f;
 // The focused episode's poster beside the list, and a details page's.
 constexpr Rect kSidePoster{1350, 300, 320, 480}, kDetailPoster{140, 270, 320, 480};
+// An episode's still beside the list: 16:9.
+constexpr Rect kSideStill{1344, 300, 480, 270};
 // A series' episodes, one per row.
 constexpr float kEpisodeH = 75.0f, kEpisodePitch = 85.0f, kListTop = 288.0f;
 // The first is the default: the provider's newest additions, or a show's episodes in order.
@@ -90,7 +92,7 @@ VodScreen::VodScreen(Shared &shared) : shared_(shared)
         tile.art = poster_art(row, title, here);
         tile.art.face = &font;
         widgets::draw_tile(canvas.list, shared_, {cell.x, cell.y, kPosterW, cell.h},
-                           widgets::TileShape::poster, tile, here ? 1.0f : 0.0f);
+                           widgets::TileShape::poster, tile, here ? 1.0f : 0.0f, grid_.bounds());
     };
     list_.style.bounds = {kMargin, kListTop, 1110,
                           kRows * kEpisodePitch - (kEpisodePitch - kEpisodeH)};
@@ -124,29 +126,44 @@ bool VodScreen::Rows::row(std::size_t index, widgets::RowView *out)
     out->art = screen.art_ref(row).grp;
     return true;
 }
-VodScreen::ArtRef VodScreen::art_ref(const Row &row) const
+const VodScreen::ArtRef &VodScreen::art_ref(const Row &row) const
 {
-    if (!shows_a_title(row) || row.item >= shared_.model.vod().catalog().size())
-        return {};
-    const auto item = shared_.model.vod().catalog()[row.item];
-    const auto &details = shared_.model.vod().details(item.id);
-    ArtRef ref;
-    ref.own = details.poster.empty() ? std::string(item.tvg_logo) : details.poster;
-    if (shared_.model.view.vod_kind == static_cast<int>(VodKind::episodes))
+    static const ArtRef kNone;
+    const auto &model = shared_.model;
+    if (!shows_a_title(row) || row.item >= model.vod().catalog().size())
+        return kNone;
+    // Once per frame: anything the answer depends on starts again.
+    auto &cache = art_refs_;
+    if (cache.clock != shared_.clock || cache.revision != model.vod().revision() ||
+        cache.kind != model.view.vod_kind || cache.cover != model.view.vod_series_cover)
+    {
+        cache.clock = shared_.clock;
+        cache.revision = model.vod().revision();
+        cache.kind = model.view.vod_kind;
+        cache.cover = model.view.vod_series_cover;
+        cache.rows.clear();
+    }
+    const auto [at, added] = cache.rows.try_emplace(row.item);
+    if (!added)
+        return at->second;
+    ArtRef &ref = at->second;
+    const auto item = model.vod().catalog()[row.item];
+    const auto &details = model.vod().details(item.id);
+    const std::string_view own = details.poster.empty() ? item.tvg_logo : details.poster;
+    ref.has_own = !own.empty();
+    if (model.view.vod_kind == static_cast<int>(VodKind::episodes))
     {
         // Its own picture, then the series' poster: one group, so the tile never flickers.
         ref.episode = true;
-        ref.fallback = shared_.model.view.vod_series_cover;
-        if (!ref.own.empty() || !ref.fallback.empty())
-            ref.grp = "episode:" + std::to_string(row.item) + ":" + std::string(item.id);
+        ref.grp = episode_group(item.id, own, model.view.vod_series_cover);
     }
     else
-        ref.grp = ref.own;
+        ref.grp = std::string(own);
     return ref;
 }
 widgets::ArtView VodScreen::poster_art(const Row &row, std::string_view title, bool focused) const
 {
-    const ArtRef ref = art_ref(row);
+    const ArtRef &ref = art_ref(row);
     widgets::ArtView view;
     if (ref.grp.empty())
         view = art_view(shared_, std::string_view(), ArtRole::poster, focused);
@@ -156,7 +173,7 @@ widgets::ArtView VodScreen::poster_art(const Row &row, std::string_view title, b
         view = art_view(shared_, state, ArtRole::poster, focused);
         // The series' poster for an episode without its own: whole, over its fill, badged.
         if (ref.episode && view.kind == widgets::ArtView::Kind::ok &&
-            (ref.own.empty() || state.candidate > 0))
+            (!ref.has_own || state.candidate > 0))
             widgets::stand_in(view, state.fill, state.backdrop, tr("Episode"));
     }
     view.title = title;
@@ -1171,39 +1188,27 @@ std::vector<ArtWant> VodScreen::image_urls() const
 {
     // The focused title first, then the window's art in its order and priorities.
     std::vector<ArtWant> urls;
-    const auto add = [&](const ArtRef &ref, ArtPriority priority)
+    const auto add = [&](const std::string &group, ArtPriority priority)
     {
-        if (ref.grp.empty() ||
+        if (group.empty() ||
             std::any_of(urls.begin(), urls.end(),
-                        [&](const ArtWant &want) { return want.group() == ref.grp; }))
+                        [&](const ArtWant &want) { return want.group() == group; }))
             return;
-        urls.emplace_back(ref.own, ArtRole::poster, priority);
-        urls.back().grp = ref.grp;
-        urls.back().fallback = ref.fallback;
-    };
-    // An asked key back to its row: the grid's and the list's keys are art_ref()'s.
-    const auto ask = [&](const std::string &key, ArtPriority priority)
-    {
-        if (key.rfind("episode:", 0) == 0)
-        {
-            const auto item = std::strtoul(key.c_str() + 8, nullptr, 10);
-            add(art_ref(Row{Kind::item, {}, {}, static_cast<unsigned>(item)}), priority);
-        }
-        else
-            add({key, key, {}, false}, priority);
+        urls.push_back(group_want(group, ArtRole::poster, priority));
     };
     // A details page shows the version chosen on it, its poster with it.
     if (const auto chosen = details_open_ ? detail_choice_ : std::nullopt;
         chosen && *chosen < shared_.model.vod().catalog().size())
-        add(art_ref(Row{Kind::item, {}, {}, *chosen}), ArtPriority::focused);
+        add(art_ref(Row{Kind::item, {}, {}, *chosen}).grp, ArtPriority::focused);
     if (const auto *row = focused())
-        add(art_ref(*row), ArtPriority::focused);
+        add(art_ref(*row).grp, ArtPriority::focused);
+    // The grid's and the list's keys are art_ref()'s groups.
     if (columns() > 2)
         for (auto &want : grid_.art())
-            ask(want.url, want.priority);
+            add(want.url, want.priority);
     else if (columns() == 1)
         for (auto &want : list_.window.art())
-            ask(want.url, want.priority);
+            add(want.url, want.priority);
     return urls;
 }
 void VodScreen::draw_poster(ui::Canvas &canvas, const Row &row, const Rect &box, float ring) const
@@ -1337,7 +1342,10 @@ void VodScreen::draw(ui::Canvas &canvas) const
     {
         list_.draw(draw, fonts, ringed, shared_.focus_pop.value());
         if (const auto *row = focused(); row && shows_a_title(*row))
-            draw_poster(canvas, *row, kSidePoster, 0.0f); // the focus is on the row
+            draw_poster(canvas, *row,
+                        view.vod_kind == static_cast<int>(VodKind::episodes) ? kSideStill
+                                                                             : kSidePoster,
+                        0.0f); // the focus is on the row
     }
     if (rows_.empty())
         draw_inline(canvas);
@@ -1556,10 +1564,10 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
     list.rounded_rect(kPage, 24, tone::vod_panel);
     // The poster's backdrop at the page's end side, under a scrim of the page's colour.
     const Row page_row{Kind::item, {}, {}, *shown};
-    if (const auto ref = art_ref(page_row); !ref.grp.empty())
+    if (const auto &ref = art_ref(page_row); !ref.grp.empty())
     {
         const ArtState state = shared_.art.state(ref.grp, ArtRole::poster);
-        widgets::draw_backdrop(list, widgets::BackdropKind::details, kPage, tone::vod_panel,
+        widgets::draw_backdrop(list, kPage, tone::vod_panel,
                                {state.backdrop, art_view(shared_, state, ArtRole::poster).opacity},
                                24);
     }
@@ -1597,17 +1605,14 @@ void VodScreen::draw_details(ui::Canvas &canvas) const
     }
     list.push_clip({510, 270, 1240, 540});
     float y = 302 - detail_scroll_;
-    const auto line = model.vod().status_line();
-    const bool failed =
-        line.code == VodStatus::details_failed || line.code == VodStatus::details_full;
+    // No synopsis, or none to be had (a playlist's title): one quiet line either way.
+    const bool told = !details.plot.empty() || model.vod().details_loading(item.id);
     const std::string plot = !details.plot.empty() ? details.plot
-                             : model.vod().details_loading(item.id)
-                                 ? tr("Loading title details…")
-                             : failed ? std::string(tr("Couldn't get the details")) // in place
-                                      : tr("No synopsis supplied by the provider.");
+                             : told ? tr("Loading title details…")
+                                    : tr("No synopsis supplied by the provider.");
     const auto &plot_face = face_for(canvas.fonts, canvas.fonts.regular, plot);
-    y = ui::paragraph(list, plot_face, readable(plot_face, plot), 510, y, 27, 1210, 39, kWhite,
-                      200) +
+    y = ui::paragraph(list, plot_face, readable(plot_face, plot), 510, y, 27, 1210, 39,
+                      told ? kWhite : shared_.theme.text_muted, 200) +
         35;
     if (!details.cast.empty())
     {

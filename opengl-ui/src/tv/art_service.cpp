@@ -492,6 +492,12 @@ void ArtService::finish(const std::string &key, const Job &job, std::uint64_t no
         }
     if (!slot.ok || slot.art.pixels.rgba.empty())
         return;
+    // One outcome per plan tried, the last one the picture's.
+    if (slot.outcomes.empty() || slot.outcomes.size() > job.plans.size())
+    {
+        diag::log("art: %zu outcomes for %zu plans", slot.outcomes.size(), job.plans.size());
+        return;
+    }
     failures_.forget(slot.outcomes.back().attempts.back().url);
     // Which candidate it is: the plan that served it, among those asked for.
     unsigned candidate = 0;
@@ -507,6 +513,55 @@ void ArtService::finish(const std::string &key, const Job &job, std::uint64_t no
     ready_.push_back({key, std::move(slot.art), candidate});
     slot.art = {};
     slot.hold(0);
+}
+
+bool ArtService::make_way(int rank)
+{
+    auto lowest = flights_.end();
+    int worst = rank;
+    for (auto it = flights_.begin(); it != flights_.end(); ++it)
+    {
+        const auto wanted = wanted_.find(it->key);
+        const int its = wanted != wanted_.end() ? rank_of(wanted->second.priority) : kUnwanted;
+        if (!it->job->ended() && !it->job->let_go() && its > worst)
+        {
+            worst = its;
+            lowest = it;
+        }
+    }
+    if (lowest == flights_.end())
+        return false;
+    jobs().cancel(lowest->job);
+    jobs().dispose(std::move(lowest->job), true);
+    flights_.erase(lowest);
+    return true;
+}
+
+std::string episode_group(std::string_view id, std::string_view own, std::string_view fallback)
+{
+    if (own.empty() || fallback.empty())
+        return std::string(own.empty() ? fallback : own);
+    std::string group = "episode:";
+    group.append(id).append("\n").append(own).append("\n").append(fallback);
+    return group;
+}
+
+ArtWant group_want(std::string_view group, ArtRole role, ArtPriority priority)
+{
+    constexpr std::string_view kEpisode = "episode:";
+    if (group.starts_with(kEpisode))
+    {
+        const auto own = group.find('\n');
+        const auto fallback = own == std::string_view::npos ? own : group.find('\n', own + 1);
+        if (fallback != std::string_view::npos)
+        {
+            ArtWant want(std::string(group.substr(own + 1, fallback - own - 1)), role, priority);
+            want.grp = std::string(group);
+            want.fallback = std::string(group.substr(fallback + 1));
+            return want;
+        }
+    }
+    return ArtWant(std::string(group), role, priority);
 }
 
 // Full, with nothing ranked below `rank` to push out: a job now would only wait.
@@ -739,6 +794,9 @@ void ArtService::start(std::uint64_t now)
             continue;
         }
         missing_.erase(key);
+        // What is on screen first: a look-ahead job makes way (it is asked for again later).
+        if (flights_.size() >= kJobs && rank_of(wanted.priority) <= rank_of(ArtPriority::visible))
+            make_way(rank_of(wanted.priority));
         // Let-go jobs do not count against kJobs, so a new focus never waits behind them.
         if (platform::monotonic_us() < held_until_us_ || flights_.size() >= kJobs ||
             flights_.size() + scheduler.view().stopping(jobs::JobClass::art) >= kLiveJobs ||
