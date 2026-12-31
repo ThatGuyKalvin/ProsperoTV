@@ -21,12 +21,15 @@ enum class Verb : std::uint8_t
     watch,  // plays the reminder's channel
     choose, // opens the scheduled programs
     unlock, // asks for the parent PIN
+    remove, // removes `target` (a source), after asking
+    remove_folder, // deletes the favorite folder `folder`, after asking
 };
 
 struct DialogVerb
 {
     std::string label;
     Verb verb = Verb::back;
+    bool destructive = false; // drawn in the danger colour; never where the focus opens
 };
 
 // The viewer's own action failed and they must know, or a decision.
@@ -40,12 +43,16 @@ struct DialogView
     std::int64_t source = 0;       // a programme's source: shown only while it is in use
     std::int64_t ends_unix = 0;    // a programme's end: gone past it
     std::int64_t job = 0;          // a recording's: two recordings are two dialogs
+    std::int64_t target = 0;       // what Verb::remove removes
+    std::string folder;            // what Verb::remove_folder deletes
     bool unprompted = false;       // arrived by itself: the focus on Back, Cross held a moment
     std::uint32_t serial = 0;      // set as it is queued
 };
 
 // A failure with its title and its sentence, and Back.
 DialogView problem(std::string title, std::string body);
+// A decision: the verb that acts (destructive or not), then Cancel, where the focus opens.
+DialogView decision(std::string title, std::string body, DialogVerb act);
 
 inline constexpr std::size_t kMaxVerbs = 3;
 

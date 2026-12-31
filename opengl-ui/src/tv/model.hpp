@@ -759,6 +759,14 @@ class Model final : private jobs::Policy
             return {};
         return programme_jobs_.list();
     }
+    // Recordings asked for while the drive scan runs: not saved yet, cancelled the same way.
+    std::vector<ProgrammeJob> waiting_recordings() const
+    {
+        if (!parental_.valid() || parental_.kids_only() ||
+            (parental_.enabled() && !parental_.unlocked()))
+            return {};
+        return usb_schedules_;
+    }
     // worded in status_text.cpp; moves to the presenter in L3
     std::string programme_notice() const;
     std::string take_programme_notice();

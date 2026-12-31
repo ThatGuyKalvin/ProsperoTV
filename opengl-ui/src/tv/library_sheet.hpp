@@ -5,7 +5,7 @@
 #pragma once
 #include "tv/shared.hpp"
 #include "tv/text_input.hpp"
-#include "ui/components/list.hpp"
+#include "tv/widgets/sheet.hpp"
 
 namespace ptv
 {
@@ -16,21 +16,30 @@ class LibrarySheet
     void open(bool folders, std::string channel, ui::Feedback &feedback, bool allow_play = true);
     bool is_open() const
     {
-        return open_;
+        return sheet_.is_open();
+    }
+    // Tests: the items as drawn, and the focused one.
+    const widgets::Sheet &sheet() const
+    {
+        return sheet_;
     }
     void dismiss();
+    // The answer to the Delete folder dialog.
+    void remove_folder(const std::string &folder, ui::Feedback &feedback);
     void handle(const InputFrame &input, ui::Feedback &feedback);
     void update(float dt);
     void draw(ui::Canvas &canvas) const;
     void hints(widgets::HintBar &bar) const;
 
   private:
-    void sync();
+    // The items again; `level`: a new level (another title, the focus at `focus`).
+    void sync(bool level = false, int focus = 0);
     void handle_number_pad(const InputFrame &input, ui::Feedback &feedback);
-    void draw_number_pad(ui::Canvas &canvas) const;
+    void draw_number_pad(gfx::DrawList &list, const ui::Fonts &fonts, const Rect &body) const;
     void handle_channel_options(const InputFrame &input, ui::Feedback &feedback);
     void renamed_channel(const std::string *text);
     bool channel_options_ = false;
+    int opener_row_ = 0; // the categories' row Channel options opened from
     bool hidden_list_ = false;
     std::int64_t editing_source_ = 0;
     bool number_pad_ = false;
@@ -41,8 +50,7 @@ class LibrarySheet
     Shared &shared_;
     TextInput &text_;
     std::uint32_t asked_ = 0; // the keyboard request this sheet opened
-    ui::ListView list_;
-    bool open_ = false;
+    widgets::Sheet sheet_;
     bool folders_ = false;
     bool dirty_ = false;
     unsigned seen_revision_ = 0;

@@ -715,8 +715,19 @@ void SourcesScreen::run(Act act, std::int64_t id, ui::Feedback &feedback)
         return;
     }
     case Act::remove:
-        remove(id, feedback);
+    {
+        // A decision: asked, with Cancel where the focus opens; the answer comes to remove().
+        const auto *source = shared_.model.saved_source(id);
+        if (!removable_source(source) || !shared_.model.require_parent())
+            return;
+        widgets::DialogView ask = widgets::decision(
+            locale::fill(tr("Remove %s?"), {source_display_name(*source)}),
+            tr("Its lists and watch history are deleted from this console."),
+            {tr("Remove"), widgets::Verb::remove, true});
+        ask.target = id;
+        shared_.messages.block(std::move(ask));
         return;
+    }
     }
 }
 

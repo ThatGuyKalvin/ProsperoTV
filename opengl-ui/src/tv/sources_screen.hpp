@@ -29,6 +29,8 @@ class SourcesScreen
     void draw(ui::Canvas &canvas) const;
     int hints(ui::Hint *out, int capacity) const;
     std::int64_t focused_id() const;
+    // Remove's dialog was answered with Remove.
+    void remove(std::int64_t id, ui::Feedback &feedback);
     bool choosing_user_agent() const
     {
         return http_source_ != 0;
@@ -97,7 +99,6 @@ class SourcesScreen
     void close_menu();
     void handle_menu(const InputFrame &input, ui::Feedback &feedback);
     void run(Act act, std::int64_t id, ui::Feedback &feedback);
-    void remove(std::int64_t id, ui::Feedback &feedback);
 
     // The address sheet: one row per address, then Add, the provider's suggestion, Check.
     enum class HostAct : std::uint8_t

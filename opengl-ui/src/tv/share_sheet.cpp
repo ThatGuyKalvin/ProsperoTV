@@ -1,7 +1,6 @@
 // ProsperoTV - Credentials leave only after certificate verification and local consent.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/share_sheet.hpp"
-#include "tv/draw.hpp"
 #include "tv/i18n.hpp"
 #include "tv/locale_format.hpp"
 #include "tv/persisted_text.hpp"
@@ -20,6 +19,7 @@ void ShareSheet::dismiss()
     tls_.cancel();
     library_ = {};
     open_ = false;
+    panel_.dismiss();
 }
 void ShareSheet::open(std::string own_address)
 {
@@ -31,6 +31,7 @@ void ShareSheet::open(std::string own_address)
         own_address_.erase(0, 7);
     own_address_ = own_address_.substr(0, own_address_.find_first_of(":/"));
     open_ = true;
+    panel_.open();
     choice_ = 0;
     page_ = Page::choose;
     message_.clear();
@@ -78,6 +79,7 @@ void ShareSheet::handle(const InputFrame &input, ui::Feedback &feedback)
 {
     if (!open_)
         return;
+    panel_.handle(input);
     const auto &parental = shared_.model.parental();
     if (parental.enabled() && !parental.unlocked())
     {
@@ -195,8 +197,10 @@ void ShareSheet::draw(ui::Canvas &canvas) const
     const auto &fonts = canvas.fonts;
     const auto &theme = shared_.theme;
     list.push_clip({0, 0, kWidth, kHeight});
-    list.rounded_rect({0, 0, kWidth, kHeight}, 0, Color{0, 0, 0, 0.85f});
-    draw_glass(canvas, theme, {220, 110, 1480, 860}, 24);
+    widgets::PanelLook look;
+    look.scrim = 0.85f;
+    look.radius = 24.0f;
+    panel_.begin(canvas, theme, {220, 110, 1480, 860}, look);
     ui::text(list, fonts.semibold, tr("Share with another console"), 280, 184, 38, theme.text);
     float y = 245;
     const auto line = [&](std::string_view value, float size = 24)
@@ -263,12 +267,42 @@ void ShareSheet::draw(ui::Canvas &canvas) const
     }
     else if (page_ == Page::result)
         line(message_, 22);
+    widgets::Panel::end(list);
     list.pop_clip();
+}
+
+void ShareSheet::update(float dt)
+{
+    panel_.update(dt, shared_.settings.reduced_motion);
 }
 
 void ShareSheet::hints(widgets::HintBar &bar) const
 {
-    bar.add(ui::Button::cross, tr("Continue"));
-    bar.add(ui::Button::circle, tr("Cancel"));
+    // Cross names what it does on this page, and nothing while it does nothing.
+    const bool approval = page_ == Page::transfer && tls_.status().phase == SharePhase::approval;
+    switch (page_)
+    {
+    case Page::choose:
+        bar.add(ui::Button::cross, tr("Choose"));
+        break;
+    case Page::send_preview:
+        bar.add(ui::Button::cross, tr("Continue"));
+        break;
+    case Page::receive_preview:
+        bar.add(ui::Button::cross, tr("Import"));
+        break;
+    case Page::transfer:
+        if (approval)
+            bar.add(ui::Button::cross, tr("Approve"));
+        break;
+    case Page::result:
+        bar.add(ui::Button::cross, tr("Done"));
+        break;
+    case Page::address:
+    case Page::fingerprint:
+        break;
+    }
+    // Back ends a transfer: that is Cancel; elsewhere it only leaves.
+    bar.add(ui::Button::circle, page_ == Page::transfer ? tr("Cancel") : tr("Back"));
 }
 } // namespace ptv

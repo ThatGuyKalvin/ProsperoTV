@@ -19,6 +19,8 @@
 #include "tv/form_sheet.hpp"
 #include "tv/text_input.hpp"
 #include "tv/widgets/field_message.hpp"
+#include "tv/widgets/keyboard.hpp"
+#include "tv/widgets/sheet.hpp"
 #include "ui/components/dialog.hpp"
 #include "ui/components/form.hpp"
 #include "ui/components/tabs.hpp"
@@ -259,6 +261,14 @@ class App
     {
         return library_sheet_.is_open();
     }
+    const LibrarySheet &library_sheet() const
+    {
+        return library_sheet_;
+    }
+    const VodScreen &vod_screen() const
+    {
+        return vod_;
+    }
     // Who holds the ring: the screen, or a sheet with nothing over it.
     bool screen_focused() const
     {
@@ -350,6 +360,7 @@ class App
     SourcesScreen sources_;
     VodScreen vod_;
     HomeScreen home_;
+    widgets::Keyboard keyboard_; // the on-screen one; search shows it
     SearchSheet search_;
     LibrarySheet library_sheet_;
     GuideSheet guide_sheet_;
@@ -388,6 +399,7 @@ class App
     int pair_qr_size_ = 0;
     unsigned pair_seconds_ = 0;
     bool pairing_open_ = false, pair_requested_ = false, forget_requested_ = false;
+    widgets::Panel pairing_panel_;
     bool settings_changed_ = false;
     bool failure_seen_ = false;
     float page_age_ = 10.0f;      // seconds since the tab changed

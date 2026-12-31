@@ -66,7 +66,8 @@ std::string readable(const ui::FontRef &font, std::string_view decorated)
         }
         // Bidi isolates (locale::isolate) draw nothing but keep a value's order in RTL.
         const bool isolate = codepoint >= 0x2066 && codepoint <= 0x2069;
-        if (!isolate && !font.font->has_glyph(codepoint))
+        // No face loaded (a test without fonts) keeps every letter.
+        if (!isolate && font.font != nullptr && !font.font->has_glyph(codepoint))
             continue;
         if (space)
             kept.push_back(' ');
@@ -113,6 +114,19 @@ const ui::FontRef &face_for(const ui::Fonts &fonts, const ui::FontRef &usual, st
         }
     }
     return *best;
+}
+
+void provider_text(const ui::Fonts &fonts, widgets::MenuItem &item, bool detail)
+{
+    const auto pick = [&](std::string &text, const ui::FontRef *&face)
+    {
+        const ui::FontRef &best = face_for(fonts, fonts.regular, text);
+        text = readable(best, text);
+        face = best.font != nullptr && &best != &fonts.regular ? &best : nullptr;
+    };
+    pick(item.label, item.label_face);
+    if (detail)
+        pick(item.detail, item.detail_face);
 }
 
 std::string shown_name(const ui::Fonts &fonts, const iptv::ChannelView &channel,
