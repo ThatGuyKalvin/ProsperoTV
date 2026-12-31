@@ -83,6 +83,7 @@ profiles            store
 share_bundle        store
 vod_details         store   # VOD metadata beside each on-demand list
 source_store        store   # one source's lists, read by the page
+list_merge          store   # merges sources' pages by name; pure, and the model's page jobs use it
 live_list           store   # a source's saved channel list, as the jobs read it
 usb_playlist        store
 recording           store   # ProgrammeJobs and the Recorder
