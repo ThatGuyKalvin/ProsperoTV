@@ -33,6 +33,7 @@ void UiSession::reset()
 {
     focus.clear();
     art.clear();
+    messages.reset();
 }
 
 } // namespace ptv

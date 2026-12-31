@@ -18,6 +18,7 @@
 #include "tv/share_sheet.hpp"
 #include "tv/form_sheet.hpp"
 #include "tv/text_input.hpp"
+#include "tv/widgets/field_message.hpp"
 #include "ui/components/dialog.hpp"
 #include "ui/components/form.hpp"
 #include "ui/components/tabs.hpp"
@@ -98,7 +99,18 @@ class App
     {
         return std::exchange(forget_requested_, false);
     }
-    void remote_notice(const char *message);
+    // Messages from outside the App (the console's loop): a confirmation, or a failure the
+    // viewer must know about, already worded.
+    void confirm(ToastCode code)
+    {
+        shared_.messages.confirm(code);
+    }
+    void blocking_notice(std::string title, std::string body);
+    // A USB operation ended, across the menu's restart.
+    void storage_done(const StorageOutcome &outcome)
+    {
+        shared_.messages.storage_done(outcome);
+    }
     void set_profile_name(std::string name);
     StorageRequest take_storage_request()
     {
@@ -194,6 +206,29 @@ class App
     {
         return form_sheet_;
     }
+    const Messages &messages() const
+    {
+        return shared_.messages;
+    }
+    // Tests: Sources' rows as drawn, and whether a movie's page is open.
+    const std::vector<ui::ListItem> &sources_rows() const
+    {
+        return sources_.rows();
+    }
+    bool vod_details_open() const
+    {
+        return vod_.details_open();
+    }
+    // The width the corner has in the header, past R1.
+    float corner_width(const ui::Fonts &fonts) const;
+    // Whether every corner word fits there; otherwise it rests at the start of the hint row.
+    bool corner_in_header(const ui::Fonts &fonts) const;
+    // A blocking message is on screen (the dialog pattern).
+    bool message_open() const
+    {
+        return message_dialog_.is_open();
+    }
+
     bool guide_open() const
     {
         return guide_sheet_.is_open();
@@ -284,11 +319,11 @@ class App
     void follow_channel(float dt);
 
     void draw_header(ui::Canvas &canvas) const;
-    void draw_status(ui::Canvas &canvas) const;
+    void draw_corner(ui::Canvas &canvas, float hints_width) const;
     void draw_settings(ui::Canvas &canvas) const;
     void draw_pairing(ui::Canvas &canvas) const;
     void draw_about(ui::Canvas &canvas) const;
-    void draw_hints(ui::Canvas &canvas) const;
+    float draw_hints(ui::Canvas &canvas) const; // the hints' width
     void draw_intro(ui::Canvas &canvas) const;
     void step(const InputFrame &input, float dt, ui::Feedback &feedback);
     void open_storage(StorageAction action);
@@ -314,6 +349,16 @@ class App
     ui::Dialog storage_dialog_;
     // A source form resumed from its draft.
     FormSheet form_sheet_;
+    void sync_form_field();
+    // The front blocking message, one at a time, when nothing else is over the screen.
+    ui::Dialog message_dialog_;
+    void sync_messages(ui::Feedback &feedback);
+    void answer_message(const widgets::DialogView &view, widgets::Verb verb,
+                        ui::Feedback &feedback);
+    std::uint32_t toast_heard_ = 0;
+    std::uint32_t shown_dialog_ = 0;      // the serial of the message on screen
+    std::uint64_t dialog_opened_ms_ = 0;  // when it opened
+    static constexpr std::uint64_t kDialogHoldMs = 300;
     std::string usb_root_ = "/mnt";
     std::vector<std::string> usb_drives_;
     StorageAction storage_wanted_ = StorageAction::none;  // asked for; its scan runs
@@ -323,8 +368,6 @@ class App
     StorageRequest storage_request_;
     bool storage_busy_ = false, storage_waiting_ = false, storage_cancelled_ = false;
     UpdateSheet update_;
-    // What the app itself announces (a newer version): top right, for longer.
-    ui::ToastStack announcements_;
 
     std::uint32_t glass_texture_ = 0;
     std::string version_;

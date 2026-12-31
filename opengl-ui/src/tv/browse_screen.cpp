@@ -498,7 +498,7 @@ BrowseScreen::Result BrowseScreen::handle(const InputFrame &input, ui::Feedback 
         if (model.catalog_failed() && !model.refreshing() && input.is_pressed(Action::confirm))
         {
             feedback.play(audio::Cue::select);
-            model.refresh();
+            model.refresh(true);
         }
         return Result::none;
     }
@@ -598,17 +598,17 @@ BrowseScreen::Result BrowseScreen::handle(const InputFrame &input, ui::Feedback 
         {
         case Model::Starred::added:
             feedback.play(audio::Cue::favorite_on);
-            shared_.toasts.push(ui::StatusKind::success, tr("Added to Favorites"), name);
+            shared_.messages.confirm(ToastCode::added_favorite, name);
             break;
         case Model::Starred::removed:
             feedback.play(audio::Cue::favorite_off);
-            shared_.toasts.push(ui::StatusKind::info, tr("Removed from Favorites"), name);
+            shared_.messages.confirm(ToastCode::removed_favorite, name);
             break;
         case Model::Starred::failed:
             keep_place_ = false;
             feedback.play(audio::Cue::error);
-            shared_.toasts.push(ui::StatusKind::danger, tr("Favorites could not be saved"),
-                                tr("The console's storage refused the change."));
+            shared_.messages.block(tr("Favorites could not be saved"),
+                                    tr("The console's storage refused the change."));
             break;
         }
         star_.trigger();

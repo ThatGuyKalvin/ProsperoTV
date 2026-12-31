@@ -503,6 +503,13 @@ bool Model::source_form_allowed()
     return true;
 }
 
+bool Model::http_needs_phone(std::int64_t id) const
+{
+    const auto *source = saved_source(id);
+    return source && (source->user_agent.size() > kKeyboardTextUnits ||
+                      source->referrer.size() > kKeyboardTextUnits);
+}
+
 bool Model::edit_source_http(std::int64_t id)
 {
     if (!source_form_allowed())
@@ -510,8 +517,7 @@ bool Model::edit_source_http(std::int64_t id)
     const auto *source = saved_source(id);
     if (!source || source->kind == 0)
         return false;
-    if (source->user_agent.size() > kKeyboardTextUnits ||
-        source->referrer.size() > kKeyboardTextUnits)
+    if (http_needs_phone(id))
     {
         notify(Level::warning, NoticeCode::long_http_settings);
         return false;

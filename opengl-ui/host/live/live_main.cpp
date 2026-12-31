@@ -473,9 +473,7 @@ class Preview
                 return texture;
             },
             [](std::uint32_t texture) { glDeleteTextures(1, &texture); });
-        if (!notice_.empty())
-            app_->remote_notice(notice_.c_str());
-        notice_.clear();
+        app_->storage_done(std::exchange(storage_, {}));
         changed_ = true;
         return true;
     }
@@ -589,13 +587,14 @@ class Preview
         app_->update(input, dt, feedback_);
         timer_.mark(ptv::diag::FramePhase::update);
         if (app_->take_pair_phone_requested() || app_->take_forget_phones_requested())
-            app_->remote_notice("The phone remote is not part of the live preview");
+            app_->blocking_notice("Phone remote unavailable",
+                                  "The phone remote is not part of the live preview.");
         if (app_->take_settings_changed())
         {
             if (ptv::save_settings(options_.data, app_->settings()))
                 settings_ = app_->settings();
             else
-                app_->remote_notice(ptv::tr("Couldn't save the settings. Try again."));
+                app_->blocking_notice(ptv::tr("Couldn't save the settings"), ptv::tr("Try again."));
         }
         if (const auto request = app_->take_storage_request();
             request.action != ptv::StorageAction::none)
@@ -764,7 +763,14 @@ class Preview
         model_->sleep_timer = sleep_timer;
         model_->resume_last(false);
         settings_ = load_settings(options_.data);
-        notice_ = ok ? "Done (usb/usb0)" : error;
+        using ptv::StorageResult;
+        storage_.result = !ok ? StorageResult::failed
+                          : request.action == ptv::StorageAction::backup  ? StorageResult::backed_up
+                          : request.action == ptv::StorageAction::restore ? StorageResult::restored
+                          : request.action == ptv::StorageAction::share_import
+                              ? StorageResult::imported
+                              : StorageResult::report_saved;
+        storage_.error = ok ? std::string{} : error;
         return open_menu();
     }
 
@@ -778,7 +784,7 @@ class Preview
     std::unique_ptr<ptv::App> app_;
     std::unique_ptr<live::Player> player_;
     ptv::PlayRequest request_;
-    std::string notice_;
+    ptv::StorageOutcome storage_; // said by the next menu
     Controllers controllers_;
     hui::InputTracker tracker_;
     hui::ui::Feedback feedback_;

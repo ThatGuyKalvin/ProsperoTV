@@ -179,8 +179,8 @@ void LibrarySheet::named(const std::string *text)
     if (text == nullptr || text->empty())
         return;
     if (!shared_.model.create_folder(*text))
-        shared_.model.announce(Level::error, tr("Folder could not be created"),
-                               tr("Use a new name. Check that storage is available."), 4);
+        shared_.messages.block(tr("Folder could not be created"),
+                                tr("Use a new name. Check that storage is available."));
     dirty_ = true;
 }
 
@@ -247,7 +247,7 @@ void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
         // The folder goes; the channels in it stay favorites.
         if (model.remove_folder(value))
         {
-            model.announce(Level::busy, tr("Folder deleted"), value, 3);
+            shared_.messages.confirm(ToastCode::folder_deleted, value);
             feedback.play(audio::Cue::back);
         }
         else
@@ -259,7 +259,8 @@ void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
     if (!folders_ && input.is_pressed(Action::north) && !value.empty())
     {
         if (!model.parental().enabled())
-            model.announce(Level::warning, tr("Set a parent PIN in Settings first"), "", 3);
+            shared_.messages.block(tr("Set a parent PIN in Settings first"),
+                                   tr("Locking a category needs a parent PIN."));
         else if (!model.set_category_rule(value, (model.category_rule(value, false) + 1) % 3))
             feedback.play(audio::Cue::error);
         sync();
@@ -281,14 +282,17 @@ void LibrarySheet::handle(const InputFrame &input, ui::Feedback &feedback)
         {
             if (model.category_hidden(category_parent(value)))
             {
-                model.announce(Level::warning, tr("Show the parent category first"),
-                               std::string(category_parent(value)), 3);
+                shared_.messages.block(
+                    tr("Show the parent category first"),
+                    locale::fill(tr("%s is hidden. Show it, then this category."),
+                                 {locale::isolate(std::string(category_parent(value)))}));
                 return;
             }
             saved = model.hide_category(value, !model.category_hidden(value));
         }
         if (!saved)
-            model.announce(Level::error, tr("The change could not be saved"), "", 3);
+            shared_.messages.block(tr("The change could not be saved"),
+                                   tr("The console's storage refused the change."));
         sync();
     }
     else if (event == ui::Event::activated)
@@ -320,7 +324,8 @@ void LibrarySheet::renamed_channel(const std::string *text)
         return;
     auto &model = shared_.model;
     if (model.selected_source_id() != editing_source_ || !model.rename_channel(channel_, *text))
-        model.announce(Level::error, tr("The change could not be saved"), "", 3);
+        shared_.messages.block(tr("The change could not be saved"),
+                                   tr("The console's storage refused the change."));
     dirty_ = true;
 }
 
@@ -379,7 +384,8 @@ void LibrarySheet::handle_channel_options(const InputFrame &input, ui::Feedback 
     else if (at == 5)
         saved = model.reset_channel_order();
     if (!saved)
-        model.announce(Level::error, tr("The change could not be saved"), "", 3);
+        shared_.messages.block(tr("The change could not be saved"),
+                                   tr("The console's storage refused the change."));
     else
         feedback.play(audio::Cue::select);
     sync();
@@ -418,10 +424,9 @@ void LibrarySheet::handle_number_pad(const InputFrame &input, ui::Feedback &feed
         const int position = model.position_for_number(number_);
         if (position < 0)
         {
-            model.announce(Level::warning,
-                           position == -2 ? tr("Several channels use this number")
-                                          : tr("No channel with this number"),
-                           tr("Choose a narrower list if numbers repeat."), 4);
+            shared_.messages.block(position == -2 ? tr("Several channels use this number")
+                                                   : tr("No channel with this number"),
+                                    tr("Choose a narrower list if numbers repeat."));
             feedback.play(audio::Cue::error);
         }
         else if (model.play(model.visible(static_cast<unsigned>(position))))

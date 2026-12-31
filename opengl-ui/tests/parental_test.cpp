@@ -2,6 +2,7 @@
 // Copyright (C) 2026 BlackBearReloaded
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tv/model.hpp"
+#include "tv/messages.hpp"
 #include "tv/library.hpp"
 #include "tv/parental.hpp"
 #include "tv/preview.hpp"
@@ -159,8 +160,9 @@ TEST_F(ParentalTest, PinAndKidsPolicyCoverListsFavoritesDirectPlayPreviewGuideRe
     answer(keys, model, "836295");
     answer(keys, model, "123456");
     EXPECT_FALSE(model.parental().enabled());
-    EXPECT_FALSE(model.pin_prompt());
-    model.parental_action(ptv::Model::ParentalAction::set_pin);
+    // Not the same twice: the new PIN is asked again, the reason in the keyboard's title.
+    EXPECT_TRUE(model.pin_prompt());
+    EXPECT_EQ(host::keyboard_title(), "New parent PIN \xe2\x80\x94 The PINs don't match");
     answer(keys, model, "836295");
     EXPECT_EQ(host::keyboard_title(), "Confirm parent PIN");
     answer(keys, model, "836295");
@@ -385,6 +387,54 @@ TEST_F(ParentalTest, ViewingQuotaBlocksLivePreviewQueuedResumeAndPhoneWithoutHid
     current.start = now;
     current.end = now + 120;
     EXPECT_FALSE(model.play_programme(0, current));
+    model.close();
+}
+
+// 3i1: bedtime is no locked channel: the viewing limits' own dialog, Back only, before and
+// after the PIN.
+TEST_F(ParentalTest, BedtimeIsTheViewingLimitsDialogLockedOrUnlocked)
+{
+    const auto noon = local_clock(10, 12);
+    {
+        ptv::Parental pin;
+        ASSERT_TRUE(pin.load(file));
+        ASSERT_TRUE(pin.set_pin("836295"));
+        ASSERT_TRUE(pin.unlock("836295", noon));
+        ASSERT_TRUE(pin.set_limits(60, 1200, 360));
+        ASSERT_TRUE(pin.set_kids(true)); // the limits hold in kids mode
+    }
+    host::set_unix_time(local_clock(10, 21));
+    const auto playlist = dir + "/list.m3u";
+    std::ofstream(playlist) << "#EXTM3U\n#EXTINF:-1 group-title=\"Kids\",Channel 01\n"
+                               "https://test.invalid/a\n";
+    host::set_network(true, playlist);
+    host::add_playlist_source(dir);
+    ptv::Model model(dir);
+    ptv::TextInput keys(model);
+    ASSERT_TRUE(model.open());
+    settle(model);
+    ASSERT_EQ(model.channel_count(), 1u);
+    const std::string id(model.channel(0).id);
+    const auto said = [&]
+    {
+        ptv::MessageState state;
+        ptv::Messages messages(state);
+        EXPECT_FALSE(model.play_channel(id));
+        messages.unplayable(model.channel_locked(id), model.viewing_reason());
+        const auto shown = messages.blocking();
+        EXPECT_TRUE(shown);
+        if (!shown)
+            return;
+        EXPECT_EQ(shown->title, "Viewing is unavailable");
+        EXPECT_EQ(shown->body, "It is bedtime");
+        ASSERT_EQ(shown->verbs.size(), 1u);
+        EXPECT_EQ(shown->verbs[0].verb, ptv::widgets::Verb::back);
+    };
+    ASSERT_FALSE(model.parental().unlocked());
+    EXPECT_FALSE(model.channel_locked(id));
+    said();
+    unlock(keys, model);
+    said();
     model.close();
 }
 

@@ -458,8 +458,7 @@ void UpdateSheet::update(float dt, ui::Feedback &feedback)
         case UpdatePhase::cancelled:
             platform::update_finish();
             if (stage_ == Stage::cancelling)
-                shared_.toasts.push(ui::StatusKind::info, tr("Update canceled"),
-                                    tr("ProsperoTV is as it was."));
+                shared_.messages.confirm(ToastCode::update_canceled);
             close();
             break;
         default:

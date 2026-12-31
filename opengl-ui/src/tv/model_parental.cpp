@@ -14,6 +14,11 @@ bool Model::playback_allowed() const
     const std::lock_guard lock(viewing_mutex_);
     return parental_.viewing_allowed(platform::unix_time());
 }
+const char *Model::viewing_reason() const
+{
+    const std::lock_guard lock(viewing_mutex_);
+    return parental_.viewing_reason(platform::unix_time());
+}
 bool Model::viewing_tick(bool active)
 {
     const std::lock_guard lock(viewing_mutex_);
@@ -84,7 +89,7 @@ void Model::read_category_settings()
     hidden_categories_.clear();
     categories_unread_ = true;
     if (!std::exchange(categories_told_, true))
-        announce(Level::warning, NoticeCode::categories_locked, {}, 6);
+        notify(Level::warning, NoticeCode::categories_locked, {});
 }
 bool Model::content_allowed(const iptv::ChannelView &channel) const
 {
@@ -201,7 +206,7 @@ void Model::parental_action(ParentalAction action)
     }
     ask_pin();
 }
-void Model::ask_pin()
+void Model::ask_pin(std::optional<NoticeCode> problem)
 {
     auto request = text_request(TextField::parent_pin,
                                 pin_step_ == PinStep::create    ? "New parent PIN"
@@ -209,6 +214,8 @@ void Model::ask_pin()
                                                                 : "Parent PIN",
                                 "4 to 8 digits", {}, 8);
     request.password = true;
+    // The keyboard is the PIN's only field: a refused PIN is said in its title.
+    request.problem = problem;
     want_text(std::move(request));
 }
 void Model::answer_pin(const std::string &text)
@@ -219,8 +226,7 @@ void Model::answer_pin(const std::string &text)
     {
         if (!Parental::valid_pin(text))
         {
-            notify(Level::warning, NoticeCode::pin_length);
-            clear_pin();
+            ask_pin(NoticeCode::pin_length);
             return;
         }
         first_pin_ = text;
@@ -234,15 +240,25 @@ void Model::answer_pin(const std::string &text)
     if (!unlocking && !same)
     {
         clear_pin();
-        notify(Level::warning, NoticeCode::pin_mismatch);
+        pin_step_ = PinStep::create;
+        ask_pin(NoticeCode::pin_mismatch);
         return;
     }
-    const bool ok = unlocking ? parental_.unlock(text, platform::unix_time())
+    const auto now = platform::unix_time();
+    const bool ok = unlocking ? parental_.unlock(text, now)
                               : pin_step_ == PinStep::confirm && parental_.set_pin(text);
     clear_pin();
     parental_changed();
-    notify(ok ? Level::ready : Level::warning,
-           ok ? (unlocking ? NoticeCode::pin_unlocked : NoticeCode::pin_saved)
-              : NoticeCode::pin_refused);
+    if (ok)
+        notify(Level::ready, unlocking ? NoticeCode::pin_unlocked : NoticeCode::pin_saved);
+    else if (!unlocking)
+        notify(Level::error, NoticeCode::parental_not_saved);
+    else if (now < parental_.wait_until())
+        notify(Level::warning, NoticeCode::pin_attempts);
+    else
+    {
+        pin_step_ = PinStep::unlock;
+        ask_pin(NoticeCode::pin_refused);
+    }
 }
 } // namespace ptv

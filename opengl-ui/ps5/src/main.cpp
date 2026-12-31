@@ -351,7 +351,8 @@ struct StorageJob
 // True with a channel or a storage result; false if the menu could not open.
 bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *settings,
               const LastPlayback &last, ptv::PlayRequest *request, tv_dev::Script &script,
-              const std::string &notice, std::string *storage_result)
+              const std::pair<std::string, std::string> &notice, const ptv::StorageOutcome &storage_done,
+              ptv::StorageOutcome *storage_result)
 {
     bool queued = !request->urls.empty();
     ++g_menu_sessions;
@@ -466,8 +467,9 @@ bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *setting
             say("[TV] USB namespace root=%s drives=%zu", usb_root.empty() ? "/" : usb_root.c_str(),
                 ptv::usb_drives(usb_root).size());
         }
-        if (!notice.empty())
-            app.remote_notice(notice.c_str());
+        if (!notice.first.empty())
+            app.blocking_notice(notice.first, notice.second);
+        app.storage_done(storage_done); // a toast, or the failure's dialog
         if (TV_DEV_SCRIPTS != 0 && !tv::storage::elevated())
         {
             std::string unused;
@@ -636,13 +638,17 @@ bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *setting
             timer.mark(ptv::diag::FramePhase::update);
             if (app.take_pair_phone_requested())
                 if (!iptv_remote_begin_pairing())
-                    app.remote_notice(ptv::tr("Phone pairing is unavailable"));
+                    app.blocking_notice(ptv::tr("Phone pairing is unavailable"),
+                                        ptv::tr("Restart ProsperoTV, then try again."));
             if (!app.pairing_open())
                 iptv_remote_cancel_pairing();
             if (app.take_forget_phones_requested())
-                app.remote_notice(iptv_remote_forget_phones()
-                                      ? ptv::tr("Paired phones forgotten")
-                                      : ptv::tr("Couldn't forget the phones. Try again."));
+            {
+                if (iptv_remote_forget_phones())
+                    app.confirm(ptv::ToastCode::phones_forgotten);
+                else
+                    app.blocking_notice(ptv::tr("Couldn't forget the phones"), ptv::tr("Try again."));
+            }
             app.set_pairing_info(iptv_remote_url(), iptv_remote_pairing_code(),
                                  iptv_remote_pairing_seconds(), iptv_remote_paired_count());
             for (const audio::CueEvent &event : feedback.cues)
@@ -661,7 +667,7 @@ bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *setting
                     app.set_audio_normalization(settings->audio_normalization);
                     app.set_audio_surround(settings->audio_surround);
                     app.set_stats_line(settings->stats_line);
-                    app.remote_notice(ptv::tr("Couldn't save the settings. Try again."));
+                    app.blocking_notice(ptv::tr("Couldn't save the settings"), ptv::tr("Try again."));
                 }
                 else
                 {
@@ -847,16 +853,16 @@ bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *setting
                 storage.thread = nullptr;
                 say("[TV] storage operation=%d completed=%d",
                     static_cast<int>(storage.request.action), storage.ok ? 1 : 0);
-                // A key: a restore may change the language it is shown in.
-                *storage_result = storage.ok
-                                      ? storage.request.action == ptv::StorageAction::restore
-                                            ? "Backup restored"
-                                        : storage.request.action == ptv::StorageAction::backup
-                                            ? "Backup saved to USB"
-                                        : storage.request.action == ptv::StorageAction::share_import
-                                            ? "Sources and favorites imported"
-                                            : "Failure report saved to USB"
-                                      : storage.error;
+                // A code: a restore may change the language it is shown in.
+                using ptv::StorageResult;
+                const auto action = storage.request.action;
+                storage_result->result =
+                    !storage.ok                                      ? StorageResult::failed
+                    : action == ptv::StorageAction::restore          ? StorageResult::restored
+                    : action == ptv::StorageAction::backup           ? StorageResult::backed_up
+                    : action == ptv::StorageAction::share_import     ? StorageResult::imported
+                                                                     : StorageResult::report_saved;
+                storage_result->error = storage.ok ? std::string{} : storage.error;
                 timer.end(frames);
                 break;
             }
@@ -918,7 +924,7 @@ bool run_menu(ptv::Model &model, ptv::UiSession &session, ptv::Settings *setting
     display.close();
     log_heap("menu closed");
     say("[TV] menu closed");
-    return chosen || !storage_result->empty();
+    return chosen || storage_result->result != ptv::StorageResult::none;
 }
 
 struct PlaybackOutcome
@@ -1461,11 +1467,14 @@ int main()
     }
     tv::start_update_check();
     LastPlayback last;
-    std::string menu_notice =
-        recovered_crash
-            ? ptv::tr(crash_saved ? "The previous session crashed. Export its report from Settings."
-                                  : "The previous session crashed. Automatic playback was skipped.")
-            : "";
+    // A dialog for the next menu: its title and its sentence.
+    std::pair<std::string, std::string> menu_notice;
+    if (recovered_crash)
+        menu_notice = {ptv::tr("The last session ended unexpectedly"),
+                       ptv::tr(crash_saved
+                                   ? "The previous session crashed. Export its report from Settings."
+                                   : "The previous session crashed. Automatic playback was skipped.")};
+    ptv::StorageOutcome storage_done; // said by the next menu
     std::optional<ptv::PlayRequest> next_channel;
     std::optional<ptv::PlaybackResume> next_resume;
     std::optional<iptv_hls_quality_t> next_quality;
@@ -1488,15 +1497,16 @@ int main()
             request = std::move(*next_channel);
             next_channel.reset();
         }
-        std::string storage_result;
+        ptv::StorageOutcome storage_result;
         // A quality restart reuses its already resolved portal URL and credentials.
         // Other portal switches still use the cancellable create_link screen.
         if ((!switching || (!resume && !request.portal_command.empty())) &&
             !run_menu(model, ui_session, &settings, last, &request, script, menu_notice,
-                      &storage_result))
+                      storage_done, &storage_result))
             sys::park();
-        menu_notice.clear();
-        if (!storage_result.empty())
+        menu_notice = {};
+        storage_done = {};
+        if (storage_result.result != ptv::StorageResult::none)
         {
             const auto sleep_timer = model.sleep_timer;
             owned_model.reset();
@@ -1520,7 +1530,7 @@ int main()
             iptv_native_set_audio_surround(settings.audio_surround);
             iptv_native_agc_set_overlay_always(settings.stats_line ? 1 : 0);
             iptv_remote_set_volume(static_cast<unsigned>(settings.volume));
-            menu_notice = ptv::tr(storage_result.c_str());
+            storage_done = std::move(storage_result);
             last = {};
             continue;
         }
@@ -1528,7 +1538,9 @@ int main()
         if (!model.viewing_tick(true))
         {
             const auto *reason = model.parental().viewing_reason(ptv::platform::unix_time());
-            menu_notice = reason ? ptv::tr(reason) : ptv::tr("Viewing is unavailable");
+            menu_notice = {ptv::tr("Viewing is unavailable"),
+                           reason ? ptv::tr(reason)
+                                  : ptv::tr("Check the viewing limits in Settings.")};
             (void)model.viewing_tick(false);
             continue;
         }
@@ -1733,7 +1745,9 @@ int main()
         if (viewing_blocked)
         {
             const auto *reason = model.parental().viewing_reason(ptv::platform::unix_time());
-            menu_notice = reason ? ptv::tr(reason) : ptv::tr("Viewing is unavailable");
+            menu_notice = {ptv::tr("Viewing is unavailable"),
+                           reason ? ptv::tr(reason)
+                                  : ptv::tr("Check the viewing limits in Settings.")};
         }
         iptv_remote_set_browse_handler(nullptr, nullptr);
         iptv_player_set_controls(nullptr, nullptr);

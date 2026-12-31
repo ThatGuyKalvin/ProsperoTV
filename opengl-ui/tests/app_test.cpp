@@ -7,9 +7,11 @@
 #include "host_preview.hpp"
 #include "large_list.hpp"
 #include "tv/widgets/focus.hpp"
+#include "tv/widgets/corner.hpp"
 #include "tv/app.hpp"
 #include "tv/i18n.hpp"
 #include "tv/library.hpp"
+#include "tv/locale_format.hpp"
 #include "tv/draw.hpp"
 #include "tv/diag.hpp"
 #include "tv/guide_sheet.hpp"
@@ -1931,7 +1933,9 @@ TEST_F(AppTest, ParentPinMasksInputLocksRestoreAndRequiresUnlockToLeaveKidsMode)
     storage_scanned();
     EXPECT_FALSE(app_->storage_open());
     EXPECT_EQ(app_->take_storage_request().action, ptv::StorageAction::none);
-    settings_row("Unlock parental controls");
+    // The PIN is asked for in a dialog with Unlock (focused) and Back.
+    idle();
+    ASSERT_TRUE(app_->message_open());
     press(Action::confirm);
     host::set_keyboard_text("483920");
     idle();
@@ -1942,7 +1946,8 @@ TEST_F(AppTest, ParentPinMasksInputLocksRestoreAndRequiresUnlockToLeaveKidsMode)
     EXPECT_FALSE(model_->parental().unlocked());
     press(Action::confirm);
     EXPECT_TRUE(model_->parental().kids_only());
-    settings_row("Unlock parental controls");
+    idle();
+    ASSERT_TRUE(app_->message_open());
     press(Action::confirm);
     host::cancel_keyboard();
     idle();
@@ -1967,11 +1972,11 @@ TEST_F(AppTest, UsbRestoreRequiresConfirmationAndCanChooseAnotherDrive)
     EXPECT_FALSE(app_->storage_busy());
     press(Action::confirm);
     storage_scanned();
-    move(Direction::right);
+    move(Direction::left);
     press(Action::confirm); // Next drive, then the question opens on Cancel again.
     ASSERT_TRUE(app_->storage_open());
-    move(Direction::right);
-    move(Direction::right);
+    move(Direction::left);
+    move(Direction::left);
     press(Action::confirm);
     auto request = app_->take_storage_request();
     EXPECT_EQ(request.action, ptv::StorageAction::restore);
@@ -1998,7 +2003,7 @@ TEST_F(AppTest, BackGivesUpAStorageThatWaitsForTheJobs)
     press(Action::confirm);
     storage_scanned();
     ASSERT_TRUE(app_->storage_open());
-    move(Direction::right);
+    move(Direction::left); // a backup replaces the last one: it starts on Cancel
     press(Action::confirm);
     ASSERT_EQ(app_->take_storage_request().action, ptv::StorageAction::backup);
     ASSERT_TRUE(app_->storage_busy());
@@ -2105,6 +2110,11 @@ TEST_F(AppTest, UsbActionsLeaveSettingsUsableWhenNoDriveIsAttached)
     EXPECT_FALSE(app_->storage_open());
     EXPECT_FALSE(app_->storage_busy());
     EXPECT_EQ(app_->take_storage_request().action, ptv::StorageAction::none);
+    // Connect a drive: a dialog, and one Back leaves it.
+    idle();
+    ASSERT_TRUE(app_->message_open());
+    press(Action::back);
+    EXPECT_FALSE(app_->message_open());
     press(Action::page_prev);
     EXPECT_EQ(app_->tab(), 4);
 }
@@ -2197,30 +2207,25 @@ TEST_F(AppTest, SourceHttpSettingsSayWhyTheyAreRefused)
     for (int tab = 0; tab < 3; ++tab)
         press(Action::page_next);
     ASSERT_EQ(app_->tab(), 4);
-    g_traced.clear();
-    ptv::diag::set_forced(true);
-    ptv::diag::set_sink([](const char *line) { g_traced.emplace_back(line); });
     host::set_network(true, playlist_, 3000);
     press(Action::menu, 2);
     ASSERT_TRUE(model_->refreshing());
-    source_menu(4);
-    EXPECT_EQ(app_->tab(), 4);
-    EXPECT_TRUE(traced("An update is running"));
-    press(Action::back);
-    // Edit and XMLTV guide say so too and keep the menu open.
-    for (const int row : {0, 3})
+    // HTTP settings, Edit and XMLTV guide refuse in place: a cue, the reason in the panel, and
+    // the menu stays open.
+    for (const int row : {4, 0, 3})
     {
-        g_traced.clear();
+        const int before = cues_;
         source_menu(row);
-        EXPECT_TRUE(traced("An update is running")) << row;
+        EXPECT_GT(cues_, before) << row;
+        EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.regular,
+                          "Wait for it to finish, then edit the source."))
+            << row;
         EXPECT_EQ(host::keyboard_requests(), 0) << row;
         press(Action::page_next); // The open menu owns L1/R1.
         EXPECT_EQ(app_->tab(), 4) << row;
         press(Action::back);
     }
     ASSERT_TRUE(model_->refreshing());
-    ptv::diag::set_sink(nullptr);
-    ptv::diag::set_forced(false);
     for (int i = 0; i < 1000 && model_->refreshing(); ++i)
     {
         idle(1);
@@ -3097,9 +3102,204 @@ TEST_F(AppTest, AVersionTheAppCannotInstallIsOnlyAnnounced)
     host::offer_update(offer);
     idle(30);
     EXPECT_EQ(app_->update_sheet().stage(), Stage::closed);
-    EXPECT_FALSE(frame_.overlay.empty()); // the notice at the top right
+    // Said on About, with a dot on its tab: no toast, nothing that floats.
+    EXPECT_TRUE(frame_.overlay.empty());
+    EXPECT_EQ(app_->messages().update_version(), offer.version);
+    EXPECT_TRUE(app_->messages().update_unseen());
     press(Action::page_next);
     EXPECT_EQ(app_->tab(), 2);
+    for (int i = 0; i < 5; ++i)
+        press(Action::page_next);
+    ASSERT_EQ(app_->tab(), 6);
+    idle();
+    EXPECT_FALSE(app_->messages().update_unseen());
+    EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.semibold,
+                      ptv::locale::fill(ptv::tr("ProsperoTV %s is available"), {offer.version})));
+}
+
+// 3i1's clock: the corner and the toasts read platform::monotonic_us, which a test sets.
+void advance_ms(std::uint64_t ms)
+{
+    host::set_monotonic_us(ptv::platform::monotonic_us() + ms * 1000u);
+}
+
+// 3i1: a toast follows the viewer's own action and nothing else; a failure is the corner's.
+TEST_F(AppTest, ToastsAreOnlyConfirmationsOfOwnActions)
+{
+    host::set_monotonic_us(10'000'000);
+    const auto settle = [&]
+    {
+        for (int i = 0; i < 600 && model_->refreshing(); ++i)
+        {
+            idle(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        idle(1);
+    };
+    // A refresh nobody asked for fails: no toast, no dialog; the corner after a second.
+    host::set_network(false, playlist_);
+    model_->refresh();
+    settle();
+    EXPECT_FALSE(app_->messages().toast());
+    EXPECT_FALSE(app_->message_open());
+    advance_ms(1100);
+    idle(2);
+    ASSERT_NE(app_->messages().corner(), ptv::Corner::none);
+    ASSERT_NE(app_->messages().corner(), ptv::Corner::refreshing);
+    EXPECT_TRUE(
+        drawn(frame_.scene, font_set().fonts.semibold, app_->messages().corner_view()->text));
+    // Sources carries it on the source's row: opening it clears the corner.
+    while (app_->tab() != 4)
+        press(Action::page_next, 2);
+    advance_ms(1100);
+    idle(2);
+    EXPECT_EQ(app_->messages().corner(), ptv::Corner::none);
+    EXPECT_NE(model_->source_row_state(model_->selected_source_id()).kind,
+              ptv::Model::SourceRowState::Kind::none);
+    // The same refresh, asked for with Options: its success is a toast, with no count.
+    while (app_->tab() != 1)
+        press(Action::page_prev, 2);
+    host::set_network(true, playlist_);
+    press(Action::menu, 1);
+    settle();
+    idle(2);
+    const auto toast = app_->messages().toast();
+    ASSERT_TRUE(toast);
+    EXPECT_EQ(toast->text, "Lists updated");
+    EXPECT_TRUE(drawn(frame_.overlay, font_set().fonts.semibold, "Lists updated"));
+    EXPECT_EQ(model_->source_row_state(model_->selected_source_id()).kind,
+              ptv::Model::SourceRowState::Kind::none);
+    advance_ms(ptv::Messages::kToastMs);
+    idle(1);
+    EXPECT_FALSE(app_->messages().toast());
+}
+
+// 3i1: the corner is the header's: over a movie's page too, never over the player.
+TEST_F(AppTest, TheCornerShowsOnPagesAndNotInThePlayer)
+{
+    host::set_monotonic_us(10'000'000);
+    use_playlist("#EXTM3U\n"
+                 "#EXTINF:-1 group-title=\"News\",Channel 01\n"
+                 "https://streams.example.invalid/c01/index.m3u8\n"
+                 "#EXTINF:-1 group-title=\"Films\",Film 01\n"
+                 "https://streams.example.invalid/movie/u/p/1.mp4\n");
+    host::set_network(false, playlist_);
+    model_->refresh();
+    for (int i = 0; i < 600 && model_->refreshing(); ++i)
+    {
+        idle(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    advance_ms(1100);
+    idle(2);
+    const auto view = app_->messages().corner_view();
+    ASSERT_TRUE(view);
+    // A movie's page: the app opened again on the movies, the corner kept by the session.
+    app_.reset();
+    model_->view.tab = 2;
+    model_->view.vod_kind = static_cast<int>(ptv::VodKind::movies);
+    model_->view.vod_all = true;
+    make_app();
+    idle(2);
+    press(Action::west, 2);
+    EXPECT_TRUE(app_->vod_details_open());
+    EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.semibold, view->text));
+    press(Action::back, 2);
+    // Multiview is a player: nothing over it.
+    while (app_->tab() != 1)
+        press(Action::page_prev, 2);
+    press(Action::l3, 2);
+    EXPECT_FALSE(drawn(frame_.scene, font_set().fonts.semibold, view->text));
+}
+
+// 3i1: in every language the corner is drawn whole: in the header past R1 when it fits there,
+// otherwise at the start of the hint row.
+TEST_F(AppTest, TheCornerFitsTheHeaderInEveryLanguage)
+{
+    host::set_monotonic_us(10'000'000);
+    host::set_network(true, playlist_, 60'000);
+    model_->refresh(true);
+    idle(2);
+    ASSERT_TRUE(model_->refreshing());
+    advance_ms(1100);
+    idle(2);
+    ASSERT_EQ(app_->messages().corner(), ptv::Corner::refreshing);
+    const auto &fonts = font_set().fonts;
+    for (unsigned language = 1; language <= 9; ++language)
+    {
+        ptv::set_console_language(language);
+        make_app();
+        idle(2);
+        const auto view = app_->messages().corner_view();
+        ASSERT_TRUE(view) << language;
+        EXPECT_TRUE(drawn(frame_.scene, fonts.semibold, view->text))
+            << language << ": " << view->text;
+        // The place is the language's, whichever word shows.
+        bool all_fit = true;
+        for (const auto &words : ptv::Messages::corner_words())
+            all_fit = all_fit && ptv::widgets::corner_fits(fonts, {words, true},
+                                                           app_->corner_width(fonts));
+        EXPECT_EQ(app_->corner_in_header(fonts), all_fit) << language;
+        if (language == 1) // English has the room in the header
+            EXPECT_TRUE(app_->corner_in_header(fonts));
+    }
+    ptv::set_console_language(1);
+}
+
+// 3i1: the favorite star's own action says its toast, naming the channel.
+TEST_F(AppTest, AFavoriteSaysItsToast)
+{
+    press(Action::west, 2);
+    ASSERT_TRUE(app_->messages().toast());
+    EXPECT_EQ(app_->messages().toast()->text, "Added to Favorites");
+    EXPECT_FALSE(app_->messages().toast()->object.empty());
+    press(Action::west, 2);
+    EXPECT_EQ(app_->messages().toast()->text, "Removed from Favorites");
+}
+
+// 3i1: while a refresh runs, what it holds back says so and refuses with a sound and why.
+TEST_F(AppTest, AnUpdateHoldsSourcesActionsInPlace)
+{
+    while (app_->tab() != 4)
+        press(Action::page_next, 2);
+    host::set_network(true, playlist_, 5000); // long enough to look
+    model_->refresh(true);
+    idle(2);
+    ASSERT_TRUE(model_->refreshing());
+    press(Action::down, 2); // into the list: the first source
+    const auto &rows = app_->sources_rows();
+    ASSERT_FALSE(rows.empty());
+    EXPECT_EQ(rows[0].subtitle, "Updating\xe2\x80\xa6");
+    EXPECT_TRUE(rows[0].disabled);
+    const int before = cues_;
+    press(Action::confirm, 1);
+    EXPECT_GT(cues_, before); // never silent
+    EXPECT_TRUE(drawn(frame_.scene, font_set().fonts.regular,
+                      "Wait for it to finish, then choose a source."));
+}
+
+// 3i1: the viewer's Update, stopped by playback, is asked for again on return.
+TEST_F(AppTest, AnAskedUpdateStoppedByPlaybackRunsAgain)
+{
+    host::set_network(true, playlist_, 5000);
+    model_->refresh(true);
+    idle(1);
+    ASSERT_TRUE(model_->refreshing());
+    app_.reset();
+    model_->close();
+    host::set_network(true, playlist_);
+    ASSERT_TRUE(model_->open());
+    EXPECT_TRUE(model_->refreshing());
+    for (int i = 0; i < 600 && model_->refreshing(); ++i)
+    {
+        model_->poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    bool own = false;
+    for (const auto &notice : model_->take_notices())
+        own = own || (notice.code == ptv::NoticeCode::list_updated && notice.own);
+    EXPECT_TRUE(own);
+    make_app();
 }
 
 TEST(ShownNames, AreWrittenInTheScriptsTheFontsHold)
@@ -3440,7 +3640,8 @@ TEST_F(AppTest, SurroundOutputIsOptInPersistsAndRequiresParent)
     move(Direction::left);
     EXPECT_TRUE(app_->settings().audio_surround);
     EXPECT_FALSE(app_->take_settings_changed());
-    settings_row("Unlock parental controls");
+    idle();
+    ASSERT_TRUE(app_->message_open()); // Parent PIN required: Unlock
     press(Action::confirm);
     host::set_keyboard_text("483920");
     idle();
@@ -4919,6 +5120,11 @@ TEST_F(FormFlow, ARefusedHeaderKeepsTheSavedOnes)
     ASSERT_TRUE(sheet.is_open());
     EXPECT_EQ(sheet.title(), "Custom HTTP header");
     EXPECT_EQ(sheet.error(), "Write it as Name: value");
+    // 3i1: it is the step's field message, drawn under the field.
+    const auto message = app_->messages().field(ptv::FieldId::form_step);
+    ASSERT_TRUE(message);
+    EXPECT_EQ(message->text, "Write it as Name: value");
+    EXPECT_TRUE(drawn(frame_.overlay, font_set().fonts.regular, "Write it as Name: value"));
     press(Action::confirm);
     answer("Header: Write it as Name: value", "X-Other: 1");
     answer("Custom HTTP header", "");

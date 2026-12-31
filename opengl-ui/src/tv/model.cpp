@@ -145,6 +145,16 @@ Line fetch_problem(iptv::http::Status network, const iptv::http::FetchResult &fe
     }
 }
 
+// The problem as the interface says it: a code goes to the log only.
+Line without_code(const Line &problem)
+{
+    if (problem.code == ModelStatus::problem_http)
+        return say(ModelStatus::problem_refused);
+    if (problem.code == ModelStatus::problem_unreachable)
+        return say(ModelStatus::problem_no_answer);
+    return problem;
+}
+
 } // namespace
 
 Model::Model(std::string data_dir, std::string cache_dir)
@@ -296,33 +306,19 @@ void Model::set_source_text(Line title, Line detail)
     source_detail_ = std::move(detail);
 }
 
-void Model::notify(Level level, std::string title, std::string body)
+void Model::notify(Level level, NoticeCode code, std::vector<std::string> args,
+                   std::vector<Line> lines)
 {
     // The interface shows a few at a time; a burst keeps its newest.
     if (notices_.size() >= 8)
         notices_.erase(notices_.begin());
-    notices_.push_back({level, NoticeCode::text, {}, std::move(title), std::move(body), 0.0f});
-}
-
-void Model::notify(Level level, NoticeCode code, std::vector<std::string> args,
-                   std::vector<Line> lines)
-{
-    notify(level, std::string{});
-    notices_.back().code = code;
-    notices_.back().args = std::move(args);
-    notices_.back().lines = std::move(lines);
-}
-
-void Model::announce(Level level, std::string title, std::string body, float seconds)
-{
-    notify(level, std::move(title), std::move(body));
-    notices_.back().seconds = seconds;
-}
-
-void Model::announce(Level level, NoticeCode code, std::vector<std::string> args, float seconds)
-{
-    notify(level, code, std::move(args));
-    notices_.back().seconds = seconds;
+    Notice notice;
+    notice.level = level;
+    notice.code = code;
+    notice.args = std::move(args);
+    notice.lines = std::move(lines);
+    notice.source = selected_source_id_;
+    notices_.push_back(std::move(notice));
 }
 
 // ---- one menu session ------------------------------------------------------
@@ -335,6 +331,7 @@ bool Model::open()
     (void)settle_closing(); // what the last close() cut and has ended since, before the reads
     jobs_.open();
     refresh_again_ = false;
+    const bool requeue = std::exchange(refresh_requeue_, false);
     play_requested_ = false;
     play_request_ = {};
     catalog_failed_ = false;
@@ -415,8 +412,9 @@ bool Model::open()
         set_status(ModelStatus::loading, Level::busy);
         set_source_text(say(ModelStatus::downloading_list), say(ModelStatus::first_download));
     }
-    if (!fresh)
-        refresh();
+    // The viewer's own Update, stopped by playback, is asked for again.
+    if (!fresh || requeue)
+        refresh(requeue);
     return true;
 }
 
@@ -443,6 +441,7 @@ void Model::close()
     if (!closing_)
         saved_closing_ = {};
     closing_ = true;
+    refresh_requeue_ = refresh_asked_ && (refresh_job_ || refresh_again_);
     if (auto refresh = stop_refresh())
         closing_refreshes_.push_back(std::move(refresh));
     release_workers();
@@ -961,7 +960,7 @@ void Model::observe_history()
     {
         // A long write: one frame says so first (poll() does it next).
         observe_due_ = true;
-        announce(Level::busy, NoticeCode::saving_channel_list, {}, 2);
+        notify(Level::busy, NoticeCode::saving_channel_list, {});
         if (!channel_history_.empty()) // by the old catalog's positions
             jobs_.dispose(
                 std::make_shared<const std::vector<ChannelHistory>>(std::move(channel_history_)));
@@ -1550,6 +1549,14 @@ bool Model::play_channel(std::string_view channel_id)
     return index < catalog_.size() && play(static_cast<unsigned>(index));
 }
 
+bool Model::channel_locked(std::string_view channel_id) const
+{
+    const auto index = catalog_.Find(channel_id);
+    if (index >= catalog_.size() || parental_.unlocked())
+        return false;
+    return !content_allowed(this->channel(static_cast<unsigned>(index)));
+}
+
 std::optional<unsigned> Model::previous_channel(std::string_view current) const
 {
     for (const auto &id : user_.recent_channel_ids)
@@ -2003,8 +2010,9 @@ void Model::answer_form(const std::string &text)
 
 // ---- the download ---------------------------------------------------------------------
 
-void Model::refresh()
+void Model::refresh(bool asked)
 {
+    refresh_asked_ = refresh_asked_ || asked;
     stop_probe();
     cancel_source_check(ModelStatus::check_stopped_refresh);
     cancel_home_play();
@@ -2024,6 +2032,7 @@ void Model::refresh()
     put_away(std::exchange(refresh_job_, {})); // queued: asked for afresh, with what is chosen now
     if (!is_set_up(active_source_))
     {
+        refresh_asked_ = false;
         if (active_source_ == iptv::SourceKind::Xtream ||
             active_source_ == iptv::SourceKind::Portal)
             edit_source(active_source_, false);
@@ -2053,6 +2062,7 @@ void Model::drop_queued_refresh()
     if (!refresh_job_ || !refresh_job_->queued())
         return;
     put_away(std::exchange(refresh_job_, {}));
+    refresh_asked_ = false;
     health_[static_cast<unsigned>(active_source_)] =
         refresh_before_ == SourceHealth::refreshing ? SourceHealth::saved : refresh_before_;
     ++revision_;
@@ -2086,6 +2096,7 @@ void Model::prepare_refresh(RefreshJob &job)
 // Its save, if it began, ends early and leaves the old file.
 std::shared_ptr<Model::RefreshJob> Model::stop_refresh()
 {
+    refresh_asked_ = false;
     if (!refresh_job_)
         return {};
     jobs_.interrupt_one(refresh_job_);
@@ -2487,9 +2498,15 @@ void Model::consume_refresh()
         return;
     auto held = std::exchange(refresh_job_, {});
     auto &job = *held;
+    const bool asked = std::exchange(refresh_asked_, false);
     if (!job.ran())
     {
+        ++refresh_finished_;
+        refresh_failed_ = true;
+        refresh_offline_ = false;
         refresh_again_ = false; // asked while it failed to start: the text below asks again
+        row_state_source_ = job.saved_source_id;
+        row_state_ = {SourceRowState::Kind::refresh, catalog_loaded_ ? saved_unix_ : 0};
         health_[static_cast<unsigned>(active_source_)] =
             refresh_before_ == SourceHealth::refreshing ? SourceHealth::error : refresh_before_;
         set_status(ModelStatus::update_failed, Level::error);
@@ -2573,19 +2590,42 @@ void Model::consume_refresh()
             say(job.saved ? ModelStatus::up_to_date : ModelStatus::downloaded_not_saved),
             job.saved ? say(ModelStatus::detail_saved, {count}, {source_name(job.kind)})
                       : say(ModelStatus::detail_not_saved, {count}));
+        // Not saved, it is no confirmation: the row says so, and Messages takes it as a note.
         notify(job.saved ? Level::ready : Level::warning, NoticeCode::list_updated, {},
                {say(ModelStatus::channel_count, {count})});
+        notices_.back().own = asked;
+        notices_.back().source = job.saved_source_id;
+        refresh_offline_ = false;
+        ++refresh_finished_;
+        refresh_failed_ = false;
+        row_state_source_ = job.saved_source_id;
+        row_state_ = {job.saved ? SourceRowState::Kind::none : SourceRowState::Kind::not_saved, 0};
         if (job.report.catalog_full)
             notify(Level::warning, NoticeCode::too_many_channels, {},
                    {say(ModelStatus::showing_first, {std::to_string(channel_count())})});
     }
     else
     {
-        const Line problem =
-            job.kind == iptv::SourceKind::Portal && !job.account_message.empty()
-                ? say(ModelStatus::verbatim, {job.account_message})
-                : fetch_problem(job.network, job.fetched, account, job.account_status,
-                                job.account_message, job.report.skipped);
+        ++refresh_finished_;
+        refresh_failed_ = true;
+        refresh_offline_ = job.network != iptv::http::Status::ok;
+        const bool portal_refused =
+            job.kind == iptv::SourceKind::Portal && !job.account_message.empty();
+        const Line coded = portal_refused
+                               ? say(ModelStatus::verbatim, {job.account_message})
+                               : fetch_problem(job.network, job.fetched, account,
+                                               job.account_status, job.account_message,
+                                               job.report.skipped);
+        diag::event("channel list update problem: code=%d detail=%s", static_cast<int>(coded.code),
+                    coded.code == ModelStatus::verbatim || coded.args.empty() ? "-"
+                                                                              : coded.args[0].c_str());
+        const Line problem = without_code(coded);
+        const bool sign_in = !refresh_offline_ &&
+                             (portal_refused ||
+                              (account && job.account_status != iptv::XtreamStatus::ok));
+        row_state_source_ = job.saved_source_id;
+        row_state_ = {sign_in ? SourceRowState::Kind::sign_in : SourceRowState::Kind::refresh,
+                      catalog_loaded_ ? saved_unix_ : 0};
         if (catalog_loaded_)
         {
             health_[source] = SourceHealth::stale;

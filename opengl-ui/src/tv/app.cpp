@@ -11,7 +11,9 @@
 #include "tv/workers.hpp"
 #include "tv/status_text.hpp"
 #include "tv/title_text.hpp"
+#include "tv/widgets/corner.hpp"
 #include "tv/widgets/focus.hpp"
+#include "tv/widgets/toast.hpp"
 #include "ui/components/overlay.hpp"
 #include "qrcodegen.h"
 
@@ -127,21 +129,6 @@ constexpr const char *kActionNames[] = {"Up",       "Down",     "Left", "Right",
                                         "Options",  "Touchpad", "L3",   "R3"};
 constexpr const char *kDirectionNames[] = {"none", "up", "down", "left", "right"};
 
-ui::StatusKind toast_kind(Level level)
-{
-    switch (level)
-    {
-    case Level::warning:
-        return ui::StatusKind::warning;
-    case Level::error:
-        return ui::StatusKind::danger;
-    case Level::busy:
-        return ui::StatusKind::info;
-    case Level::ready:
-        break;
-    }
-    return ui::StatusKind::success;
-}
 
 const char *source_label(iptv::SourceKind source)
 {
@@ -175,28 +162,6 @@ App::App(Model &model, UiSession &session, const ui::Fonts &fonts, std::uint32_t
 {
     shared_.session.attach();
     const ui::Theme &theme = shared_.theme;
-
-    shared_.toasts.style.theme = theme;
-    shared_.toasts.style.frosted = true;
-    // Bottom left, on the line of the hints (which end at the right): the one
-    // place no screen keeps anything a notice would hide.
-    shared_.toasts.style.anchor = ui::ToastAnchor::bottom_left;
-    shared_.toasts.style.width = 470.0f;
-    shared_.toasts.style.margin = 0.0f;
-    shared_.toasts.style.max_visible = 1;
-    shared_.toasts.style.duration = 3.0f;
-    shared_.toasts.set_bounds({kMargin, 0.0f, kWidth - 2.0f * kMargin, 1052.0f});
-
-    // Announcements float at the top right, over the status chip, and stay
-    // long enough to be read from the sofa.
-    announcements_.style.theme = theme;
-    announcements_.style.frosted = true;
-    announcements_.style.anchor = ui::ToastAnchor::top_right;
-    announcements_.style.width = 520.0f;
-    announcements_.style.margin = 0.0f;
-    announcements_.style.max_visible = 1;
-    announcements_.style.duration = 10.0f;
-    announcements_.set_bounds({kMargin, 34.0f, kWidth - 2.0f * kMargin, 600.0f});
 
     tabs_.style.theme = theme;
     tabs_.style.kind = ui::TabKind::underline;
@@ -340,6 +305,8 @@ App::App(Model &model, UiSession &session, const ui::Fonts &fonts, std::uint32_t
     failure_.style.scrim_color = tone::night;
     storage_dialog_.style = failure_.style;
     storage_dialog_.style.body_lines = 8;
+    message_dialog_.style = failure_.style;
+    toast_heard_ = shared_.messages.toast_serial(); // one from before playback has been heard
 
     lean_.snap(tone::ember);
     lean_dark_.snap(tone::wine);
@@ -387,17 +354,18 @@ void App::set_profile_name(std::string name)
     form_.set_value_text(kRowProfile, name.empty() ? tr("Current console user") : std::move(name));
 }
 
-void App::remote_notice(const char *message)
+void App::blocking_notice(std::string title, std::string body)
 {
-    diag::event("notice \"%s\"", message != nullptr ? message : "");
-    shared_.toasts.push(ui::StatusKind::info, message);
+    diag::event("notice \"%s\" | %s (dialog)", title.c_str(), body.c_str());
+    if (!title.empty())
+        shared_.messages.block(std::move(title), std::move(body));
 }
 
 void App::phone_connected()
 {
     diag::event("phone connected (pairing screen %s)", pairing_open_ ? "open" : "closed");
     if (std::exchange(pairing_open_, false))
-        remote_notice(tr("Phone connected"));
+        shared_.messages.confirm(ToastCode::phone_connected);
 }
 
 // The drives are scanned on a job; the question opens once it is taken in (step).
@@ -415,7 +383,7 @@ void App::storage_found(StorageAction action, ui::Feedback &feedback)
     usb_drives_ = shared_.model.usb_drives();
     if (usb_drives_.empty())
     {
-        remote_notice(tr("Connect a readable USB drive, then try again."));
+        blocking_notice(tr("No USB drive"), tr("Connect a readable USB drive, then try again."));
         return;
     }
     storage_action_ = action;
@@ -439,13 +407,15 @@ void App::storage_question(ui::Feedback &feedback)
             ? tr("Saves ProsperoTV-failure.txt. Account details and stream addresses are excluded.")
             : tr("Saves ProsperoTV-backup.sqlite3, replacing any previous backup on this drive. It "
                  "contains your provider passwords: keep the drive private.");
-    content.buttons = {{tr("Cancel")}};
+    // The verb first and Cancel last, as every dialog; what replaces a file starts on Cancel.
+    content.buttons = {{restore  ? tr("Restore")
+                        : report ? tr("Export")
+                                 : tr("Back up"),
+                        ui::ButtonKind::primary, !report}};
     if (usb_drives_.size() > 1)
         content.buttons.push_back({tr("Next drive")});
-    content.buttons.push_back({restore  ? tr("Restore")
-                               : report ? tr("Export")
-                                        : tr("Back up"),
-                               ui::ButtonKind::primary, restore});
+    content.buttons.push_back({tr("Cancel")});
+    content.default_button = report ? 0 : static_cast<int>(content.buttons.size()) - 1;
     storage_dialog_.open(std::move(content), feedback);
 }
 
@@ -622,7 +592,7 @@ void App::handle_tabs(const InputFrame &input, ui::Feedback &feedback)
     {
         shared_.model.clear_narrowing();
         feedback.play(audio::Cue::back);
-        shared_.toasts.push(ui::StatusKind::info, tr("Search cleared"));
+        shared_.messages.confirm(ToastCode::search_cleared);
         return;
     }
     if (input.nav != Direction::none || input.is_pressed(Action::confirm))
@@ -692,17 +662,88 @@ void App::refresh(ui::Feedback &feedback)
         return;
     }
     Model &model = shared_.model;
+    // Running already: nothing to say, the corner shows Refreshing.
     if (model.refreshing())
     {
         feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
-        shared_.toasts.push(ui::StatusKind::info, tr("The channel list is already being updated"));
         return;
     }
     feedback.play(audio::Cue::select);
-    model.refresh();
-    if (model.refreshing())
-        shared_.toasts.push(ui::StatusKind::info, tr("Updating the channel list"),
-                            tr("You can keep browsing while it downloads."));
+    model.refresh(true);
+}
+
+// A refused step's reason is its field's message, on the form sheet and in the keyboard's title.
+void App::sync_form_field()
+{
+    std::optional<widgets::FieldMessage> refused;
+    if (const auto why = shared_.model.form().error())
+    {
+        Notice notice;
+        notice.level = Level::error;
+        notice.code = *why;
+        refused = widgets::FieldMessage{notice_text(notice).title};
+    }
+    shared_.messages.set_field(FieldId::form_step, refused);
+}
+
+void App::sync_messages(ui::Feedback &feedback)
+{
+    Messages &messages = shared_.messages;
+    const Model &model = shared_.model;
+    if (model.parental().unlocked())
+        messages.drop_unlock(); // nothing left to unlock
+    messages.expire(static_cast<std::int64_t>(platform::unix_time()), model.selected_source_id());
+    const auto shown = messages.blocking();
+    if (!shown)
+    {
+        message_dialog_.dismiss();
+        shown_dialog_ = 0;
+        return;
+    }
+    // The one on screen went (expired, or unlocked elsewhere): the next takes its place.
+    if (message_dialog_.is_open() && shown->serial != shown_dialog_)
+        message_dialog_.dismiss();
+    if (message_dialog_.is_open())
+        return;
+    // One layer at a time: a dialog waits for the keyboard, a form's step and every sheet; an
+    // Unlock may come over the USB and sharing sheets, which ask for the PIN themselves.
+    const bool unlock =
+        std::any_of(shown->verbs.begin(), shown->verbs.end(),
+                    [](const widgets::DialogVerb &verb) { return verb.verb == widgets::Verb::unlock; });
+    const bool sheet = storage_dialog_.is_open() || share_sheet_.is_open();
+    if (text_.text_pending() || model.pin_prompt() || form_sheet_.is_open() ||
+        failure_.is_open() || update_.is_open() || (sheet && !unlock) || storage_busy_ ||
+        storage_wanted_ != StorageAction::none || pairing_open_ || intro_ >= 0.0f)
+        return;
+    message_dialog_.open(widgets::dialog_content(*shown), feedback);
+    shown_dialog_ = shown->serial;
+    dialog_opened_ms_ = platform::monotonic_us() / 1000u;
+}
+
+void App::answer_message(const widgets::DialogView &view, widgets::Verb verb,
+                         ui::Feedback &feedback)
+{
+    Model &model = shared_.model;
+    switch (verb)
+    {
+    case widgets::Verb::back:
+        break;
+    case widgets::Verb::watch:
+        if (!model.play_channel(view.channel))
+        {
+            feedback.play(audio::Cue::error);
+            shared_.messages.unplayable(model.channel_locked(view.channel),
+                                        model.viewing_reason());
+        }
+        break;
+    case widgets::Verb::choose:
+        search_.dismiss();
+        guide_sheet_.open_jobs(feedback);
+        break;
+    case widgets::Verb::unlock:
+        model.parental_action(Model::ParentalAction::unlock);
+        break;
+    }
 }
 
 void App::open_failure(ui::Feedback &feedback)
@@ -877,7 +918,7 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
         {
             model.clear_narrowing();
             feedback.play(audio::Cue::back);
-            shared_.toasts.push(ui::StatusKind::info, tr("Search cleared"));
+            shared_.messages.confirm(ToastCode::search_cleared);
         }
         else if (browsing() && browse_.back(feedback))
         {
@@ -902,7 +943,8 @@ void App::handle_screen(const InputFrame &input, ui::Feedback &feedback)
         {
             const auto channel = browse_.focused();
             if (!channel || !multiview_.choose(std::string(channel->id)))
-                shared_.toasts.push(ui::StatusKind::warning, tr("Channel unavailable or locked"));
+                shared_.messages.unplayable(channel && model.channel_locked(channel->id),
+                                            model.viewing_reason());
             break;
         }
         case BrowseScreen::Result::search:
@@ -1192,19 +1234,25 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     }
     // A form the Model opened this frame has this frame's press too.
     const bool typing = was_typing || text_.text_pending() || model.text_asked();
+    Messages &messages = shared_.messages;
     for (const Notice &notice : model.take_notices())
     {
-        auto text = notice_text(notice);
-        diag::event("notice level=%d \"%s\" | %s", static_cast<int>(notice.level),
-                    text.title.c_str(), text.body.c_str());
-        // A notice with a time of its own is an announcement.
-        ui::ToastStack &stack = notice.seconds > 0.0f ? announcements_ : shared_.toasts;
-        stack.push(toast_kind(notice.level), std::move(text.title), std::move(text.body),
-                   notice.seconds);
+        const Pattern pattern = messages.route(notice);
+        diag::event("notice level=%d \"%s\" | %s (%s)", static_cast<int>(notice.level),
+                    notice.title.c_str(), notice.body.c_str(), pattern_name(pattern));
+    }
+    messages.update(model.sources_health(), platform::monotonic_us() / 1000u);
+    if (tabs_.active() == kSources)
+        messages.sources_opened();
+    if (tabs_.active() == kAbout)
+        messages.about_opened();
+    if (messages.toast_serial() != toast_heard_)
+    {
+        toast_heard_ = messages.toast_serial();
+        feedback.play(audio::Cue::notify);
     }
 
-    // A newer version: offered when the app can install it itself, otherwise
-    // only said.
+    // A newer version: offered when the app can install it itself, otherwise said on About.
     platform::UpdateOffer offer;
     if (platform::update_take(&offer))
     {
@@ -1219,11 +1267,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
             update_.open(std::move(offer), feedback);
         }
         else
-        {
-            announcements_.push(ui::StatusKind::info,
-                                locale::fill(tr("ProsperoTV %s is available"), {offer.version}),
-                                tr("Get it from prosperostore.net."), 10.0f);
-        }
+            messages.offer_update(offer.version);
     }
 
     // A channel that would not open is the first thing said when the menu
@@ -1235,7 +1279,9 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
         open_failure(feedback);
     }
 
+    sync_form_field();
     form_sheet_.sync(typing, feedback);
+    sync_messages(feedback);
 
     // ---- input goes to whatever is on top ----
     if (input.pressed != 0 || input.nav != Direction::none)
@@ -1246,6 +1292,32 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     }
     else if (form_sheet_.is_open())
         form_sheet_.handle(input, feedback); // Back keeps the draft; Cancel throws it away
+    else if (message_dialog_.is_open())
+    {
+        // A dialog that came by itself takes no Cross in its first moment: a press meant for
+        // the screen under it.
+        const auto front = messages.blocking();
+        const bool early = front && front->unprompted &&
+                           platform::monotonic_us() / 1000u - dialog_opened_ms_ < kDialogHoldMs;
+        const ui::Event event =
+            early && input.is_pressed(Action::confirm) ? ui::Event::none
+                                                       : message_dialog_.handle(input, feedback);
+        widgets::follow_focus(message_dialog_);
+        if (event == ui::Event::activated || event == ui::Event::cancelled)
+        {
+            const auto shown = messages.blocking();
+            const int choice = message_dialog_.choice();
+            message_dialog_.dismiss();
+            // Changed under the press (gone, or shown again otherwise): the press means nothing.
+            const bool same = shown && shown->serial == shown_dialog_;
+            if (same)
+                messages.answered();
+            if (same && event == ui::Event::activated && choice >= 0 &&
+                static_cast<std::size_t>(choice) < shown->verbs.size())
+                answer_message(*shown, shown->verbs[static_cast<std::size_t>(choice)].verb,
+                               feedback);
+        }
+    }
     else if (share_sheet_.is_open())
     {
         share_sheet_.handle(input, feedback);
@@ -1262,7 +1334,9 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     else if (storage_dialog_.is_open())
     {
         const auto event = storage_dialog_.handle(input, feedback);
-        if (event == ui::Event::activated && storage_dialog_.choice() > 0)
+        widgets::follow_focus(storage_dialog_);
+        const int cancel = usb_drives_.size() > 1 ? 2 : 1;
+        if (event == ui::Event::activated && storage_dialog_.choice() != cancel)
         {
             if (usb_drives_.size() > 1 && storage_dialog_.choice() == 1)
             {
@@ -1296,6 +1370,7 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     else if (failure_.is_open())
     {
         const ui::Event event = failure_.handle(input, feedback);
+        widgets::follow_focus(failure_);
         if (event == ui::Event::activated || event == ui::Event::cancelled)
         {
             const bool retry = event == ui::Event::activated && failure_.choice() == 0 &&
@@ -1351,8 +1426,6 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     tabs_.style.reduced_motion = reduced;
     form_.style.reduced_motion = reduced;
     failure_.style.reduced_motion = reduced;
-    shared_.toasts.style.reduced_motion = reduced;
-    announcements_.style.reduced_motion = reduced;
 
     const auto &parental = model.parental();
     form_.set_choice(kRowSleep, static_cast<int>(model.sleep_timer.choice()));
@@ -1413,13 +1486,14 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     tabs_.set_focused(tabs_focused_ && !search_focused_ && !search_.is_open() &&
                       !library_sheet_.is_open() && !guide_sheet_.is_open() && !failure_.is_open() &&
                       !update_.is_open() && !storage_dialog_.is_open() && !share_sheet_.is_open() &&
-                      !form_sheet_.is_open() && !pairing_open_);
+                      !form_sheet_.is_open() && !message_dialog_.is_open() && !pairing_open_);
     tabs_.update(settle);
     search_focus_.target = search_focused_ ? 1.0f : 0.0f;
     search_focus_.update(dt, 18.0f);
     // One ring: the screen's only while nothing above it has the focus.
     shared_.sheet_focused = !failure_.is_open() && !update_.is_open() &&
                             !storage_dialog_.is_open() && !form_sheet_.is_open() &&
+                            !message_dialog_.is_open() &&
                             !share_sheet_.is_open() && !storage_busy_ && !pairing_open_;
     shared_.screen_focused = shared_.sheet_focused && !tabs_focused_ && !search_focused_ &&
                              !search_.is_open() && !library_sheet_.is_open() &&
@@ -1462,71 +1536,53 @@ void App::step(const InputFrame &physical, float dt, ui::Feedback &feedback)
     failure_.update(dt);
     storage_dialog_.style.reduced_motion = reduced;
     storage_dialog_.update(dt);
+    message_dialog_.style.reduced_motion = reduced;
+    message_dialog_.update(dt);
     update_.update(dt, feedback);
-    shared_.toasts.update(dt, feedback);
-    announcements_.update(dt, feedback);
 
     if (!shared_.settings.sounds)
         feedback.cues.clear();
 }
 
-void App::draw_status(ui::Canvas &canvas) const
+float App::corner_width(const ui::Fonts &fonts) const
 {
-    gfx::DrawList &list = canvas.list;
-    const ui::Fonts &fonts = canvas.fonts;
-    const ui::Theme &theme = shared_.theme;
-    const Model &model = shared_.model;
+    // In the header row at its end, past the R1 glyph: clear of the tabs and of every page.
+    const Rect last = tabs_.tab_rect(fonts, kTabCount - 1);
+    const float start = last.x + last.w + 20.0f + ui::button_width(ui::Button::r1, 34.0f) + 16.0f;
+    return kWidth - kMargin - start;
+}
 
-    std::string text;
-    Color dot = tone::good;
-    switch (model.level())
+bool App::corner_in_header(const ui::Fonts &fonts) const
+{
+    // Chosen by the longest word, so the place holds for the language and layout whatever it says.
+    const float width = corner_width(fonts);
+    for (const auto &words : Messages::corner_words())
+        if (!widgets::corner_fits(fonts, {words, true}, width))
+            return false;
+    return true;
+}
+
+void App::draw_corner(ui::Canvas &canvas, float hints_width) const
+{
+    const auto view = shared_.messages.corner_view();
+    if (!view)
+        return;
+    const float header = corner_width(canvas.fonts);
+    if (corner_in_header(canvas.fonts))
     {
-    case Level::busy:
-        text = model.has_catalog() ? tr("Updating") : tr("Downloading");
-        // A large list takes a while: say how far it is, in thousands.
-        if (const unsigned so_far = model.refresh_progress() / 1000u * 1000u; so_far != 0)
-            text += "  " + locale::isolate(locale::number(so_far));
-        dot = tone::wait;
-        break;
-    case Level::warning:
-        text = model.status();
-        dot = tone::wait;
-        break;
-    case Level::error:
-        text = model.status();
-        dot = tone::bad;
-        break;
-    case Level::ready:
-    {
-        // Everything the source holds: its channels, films and shows together.
-        const auto &counts = model.counts();
-        text = locale::count("%s title", "%s titles",
-                             counts.channels + std::uint64_t(counts.movies.value_or(0)) +
-                                 counts.shows.value_or(0));
-        break;
+        widgets::draw_corner(canvas.list, canvas.fonts, *view, kWidth - kMargin, kHeaderY,
+                             shared_.clock, shared_.settings.reduced_motion, header);
+        return;
     }
-    }
-    const bool busy = model.refreshing();
-    const bool reduced = shared_.settings.reduced_motion;
-    const float width = fonts.semibold.measure(text, 19.0f) + 54.0f;
-    const Rect chip{kWidth - kMargin - width, (kHeaderY + 60.0f) - 20.0f, width, 40.0f};
-    list.rounded_rect(chip, 20.0f, kWhite.with_alpha(0.09f));
-    list.bordered_rect(chip, 20.0f, kClear, 1.5f, kWhite.with_alpha(0.16f));
-    if (busy)
-    {
-        // An arc turns where the dot would be.
-        list.ring(chip.x + 21.0f, (kHeaderY + 60.0f), 9.0f, 3.0f, kWhite.with_alpha(0.14f));
-        list.arc(chip.x + 21.0f, (kHeaderY + 60.0f), 9.0f, 3.0f,
-                 reduced ? 0.0f : shared_.clock * 4.6f, 2.2f, tone::wait);
-    }
-    else
-    {
-        list.glow({chip.x + 16.0f, (kHeaderY + 60.0f) - 5.0f, 10.0f, 10.0f}, 5.0f, 8.0f,
-                  dot.with_alpha(0.5f));
-        list.circle(chip.x + 21.0f, (kHeaderY + 60.0f), 5.0f, dot);
-    }
-    ui::text(list, fonts.semibold, text, chip.x + 36.0f, baseline_for((kHeaderY + 60.0f), 19.0f),
-             19.0f, theme.text);
+    // Long tabs leave the header too short: the start of the hint row, clear of the hints; with
+    // no room there either it is not drawn (Sources' rows still say it).
+    const float width = std::min(widgets::kCornerMaxWidth,
+                                 kWidth - 2.0f * kMargin - hints_width - 48.0f);
+    if (!widgets::corner_fits(canvas.fonts, *view, width))
+        return;
+    const float w = widgets::corner_rect(canvas.fonts, *view, 0.0f, kHintsY, width).w;
+    widgets::draw_corner(canvas.list, canvas.fonts, *view, kMargin + w, kHintsY, shared_.clock,
+                         shared_.settings.reduced_motion, width);
 }
 
 void App::draw_header(ui::Canvas &canvas) const
@@ -1549,7 +1605,9 @@ void App::draw_header(ui::Canvas &canvas) const
     const float l1 = ui::button_width(ui::Button::l1, 34.0f);
     ui::draw_button(list, fonts, glyphs, ui::Button::l1, lens.x - l1 - 16.0f, kHeaderY, 34.0f);
     ui::draw_button(list, fonts, glyphs, ui::Button::r1, last.x + last.w + 20.0f, kHeaderY, 34.0f);
-    draw_status(canvas);
+    // A newer version waits on About: a dot on its tab until About is opened.
+    if (shared_.messages.update_unseen())
+        list.circle(last.x + last.w - 2.0f, kHeaderY - 18.0f, 6.0f, tone::accent);
 }
 
 void App::draw_settings(ui::Canvas &canvas) const
@@ -1617,6 +1675,14 @@ void App::draw_about(ui::Canvas &canvas) const
     ui::text(list, fonts.semibold, tr("CREDITS AND HOW IT WORKS"), kMargin, 162.0f, 18.0f,
              tone::accent, gfx::Align::left, 4.0f);
     paint.heading(tr("About"), kMargin - 3.0f, 224.0f, 60.0f);
+    // A version the app cannot install itself: said here, in place of a toast.
+    if (const std::string &newer = shared_.messages.update_version(); !newer.empty())
+    {
+        ui::text(list, fonts.semibold, locale::fill(tr("ProsperoTV %s is available"), {newer}),
+                 kWidth - kMargin, 190.0f, 28.0f, theme.text, gfx::Align::right);
+        ui::text(list, fonts.regular, tr("Get it from prosperostore.net."), kWidth - kMargin,
+                 226.0f, 24.0f, theme.text_muted, gfx::Align::right);
+    }
     list.pop_opacity();
 
     // A panel is written from the top down: each piece leaves `y` where the
@@ -1810,10 +1876,10 @@ void App::draw_tuning(Frame &frame, const std::string &channel_id, float t,
     apply_appearance(frame, shared_.settings);
 }
 
-void App::draw_hints(ui::Canvas &canvas) const
+float App::draw_hints(ui::Canvas &canvas) const
 {
     if (form_sheet_.is_open())
-        return; // the sheet has its own
+        return 0.0f; // the sheet has its own
     ui::Hint hints[9];
     int count = 0;
     if (search_focused_)
@@ -1872,20 +1938,22 @@ void App::draw_hints(ui::Canvas &canvas) const
     layout.text_size = 23.0f;
     layout.cy = kHintsY;
     layout.item_gap = 34.0f;
+    float width = 0.0f;
     if (shared_.settings.larger_text && count > 4)
     {
         canvas.list.rounded_rect({0, 962, kWidth, 118}, 0, tone::night);
         const int first_row = (count + 1) / 2;
         layout.cy = 982;
-        ui::draw_hints(canvas.list, canvas.fonts, ui::GlyphStyle::dark(), hints, first_row,
-                       kWidth - kMargin, true, layout);
+        width = ui::draw_hints(canvas.list, canvas.fonts, ui::GlyphStyle::dark(), hints,
+                               first_row, kWidth - kMargin, true, layout);
         layout.cy = kHintsY;
-        ui::draw_hints(canvas.list, canvas.fonts, ui::GlyphStyle::dark(), hints + first_row,
-                       count - first_row, kWidth - kMargin, true, layout);
+        width = std::max(width, ui::draw_hints(canvas.list, canvas.fonts,
+                                               ui::GlyphStyle::dark(), hints + first_row,
+                                               count - first_row, kWidth - kMargin, true, layout));
     }
     else
-        ui::draw_hints(canvas.list, canvas.fonts, ui::GlyphStyle::dark(), hints, count,
-                       kWidth - kMargin, true, layout);
+        width = ui::draw_hints(canvas.list, canvas.fonts, ui::GlyphStyle::dark(), hints, count,
+                               kWidth - kMargin, true, layout);
     if (!remote_hint_.empty())
         ui::text(canvas.list, canvas.fonts.regular, remote_hint_, kMargin, 1062.0f, 20.0f,
                  shared_.theme.text_muted);
@@ -1894,12 +1962,13 @@ void App::draw_hints(ui::Canvas &canvas) const
     if (diag::enabled())
     {
         const char *kSign = tr("Diagnostic log on");
-        const float width = canvas.fonts.semibold.measure(kSign, 20.0f);
+        const float sign = canvas.fonts.semibold.measure(kSign, 20.0f);
         const float right = kWidth - kMargin;
-        canvas.list.circle(right - width - 16.0f, 1055.0f, 5.0f, tone::ember);
+        canvas.list.circle(right - sign - 16.0f, 1055.0f, 5.0f, tone::ember);
         ui::text(canvas.list, canvas.fonts.semibold, kSign, right, 1062.0f, 20.0f,
                  tone::accent_text, gfx::Align::right);
     }
+    return width;
 }
 
 void App::draw(Frame &frame, bool themed) const
@@ -1917,6 +1986,7 @@ void App::draw(Frame &frame, bool themed) const
 
     // The screens: nothing here frosts anything, so no blurred copy is needed.
     ui::Canvas canvas{frame.scene, shared_.fonts, 0, shared_.clock};
+    float hints_width = 0.0f;
     if (multiview_.is_open())
         multiview_.draw(canvas);
     else
@@ -1944,13 +2014,14 @@ void App::draw(Frame &frame, bool themed) const
             draw_about(canvas);
             break;
         }
-        draw_hints(canvas);
+        hints_width = draw_hints(canvas);
     }
+    // Over every screen, detail pages too; the player (multiview) has none.
+    if (!multiview_.is_open())
+        draw_corner(canvas, hints_width);
 
     // What floats: glass over the screens.
     ui::Canvas over{frame.overlay, shared_.fonts, glass_texture_, shared_.clock};
-    shared_.toasts.draw(over);
-    announcements_.draw(over);
     search_.draw(over);
     library_sheet_.draw(over);
     guide_sheet_.draw(over);
@@ -1960,6 +2031,7 @@ void App::draw(Frame &frame, bool themed) const
     storage_dialog_.draw(over);
     form_sheet_.draw(over);
     share_sheet_.draw(over);
+    message_dialog_.draw(over); // an Unlock may come over the sharing sheet
     if (storage_wanted_ != StorageAction::none)
     {
         over.list.rounded_rect({0, 0, kWidth, kHeight}, 0, tone::night.with_alpha(0.94f));
@@ -1987,6 +2059,9 @@ void App::draw(Frame &frame, bool themed) const
     }
     if (pairing_open_)
         draw_pairing(over);
+    // Last: a toast is never behind a sheet.
+    if (const auto toast = shared_.messages.toast())
+        widgets::draw_toast(over.list, over.fonts, *toast, shared_.settings.reduced_motion);
     frame.glass = !frame.overlay.empty();
     if (intro_ >= 0.0f)
         draw_intro(over);

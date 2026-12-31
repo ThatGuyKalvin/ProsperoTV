@@ -166,6 +166,8 @@ enum class ModelStatus : std::uint8_t
     problem_redirect,
     problem_stopped,
     problem_unreachable, // the native error
+    problem_refused,     // problem_http as the interface says it: the code is logged
+    problem_no_answer,   // problem_unreachable as the interface says it
     // A channel that would not play.
     failure_channel,
     failure_offline,

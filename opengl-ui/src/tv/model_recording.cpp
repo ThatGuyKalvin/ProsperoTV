@@ -18,7 +18,7 @@ bool Model::schedule_programme(unsigned index, const Programme &p, bool record)
     if (!parental_.valid() || parental_.kids_only() ||
         (parental_.enabled() && !parental_.unlocked()))
     {
-        announce(Level::warning, NoticeCode::schedule_locked, {}, 5);
+        notify(Level::warning, NoticeCode::schedule_locked, {});
         return false;
     }
     const auto now = static_cast<std::int64_t>(platform::unix_time());
@@ -35,7 +35,7 @@ bool Model::schedule_programme(unsigned index, const Programme &p, bool record)
     if (record && waiting != usb_schedules_.end())
     {
         usb_schedules_.erase(waiting);
-        announce(Level::ready, NoticeCode::programme_job_removed, {}, 3);
+        notify(Level::ready, NoticeCode::programme_job_removed, {});
         return true;
     }
     for (const auto &job : programme_jobs_.list())
@@ -68,18 +68,17 @@ bool Model::save_programme(ProgrammeJob &job)
     {
         if (usb_drives_.empty())
         {
-            announce(Level::error, NoticeCode::no_usb_drive, {}, 5);
+            notify(Level::error, NoticeCode::no_usb_drive, {});
             return false;
         }
         job.drive = usb_drives_.front();
     }
     if (!programme_jobs_.save(job))
     {
-        announce(Level::error, NoticeCode::schedule_not_saved, {}, 5);
+        notify(Level::error, NoticeCode::schedule_not_saved, {});
         return false;
     }
-    announce(Level::ready, record ? NoticeCode::recording_scheduled : NoticeCode::reminder_set, {},
-             5);
+    notify(Level::ready, record ? NoticeCode::recording_scheduled : NoticeCode::reminder_set, {});
     next_job_check_ = 0;
     poll_programme_jobs();
     return true;
@@ -90,11 +89,11 @@ void Model::cancel_programme_job(std::int64_t id)
     {
         recorder_.cancel();
         programme_jobs_.finish(id, 4, saved::kStopping);
-        announce(Level::ready, NoticeCode::recording_stopping, {}, 3);
+        notify(Level::ready, NoticeCode::recording_stopping, {});
         return;
     }
     if (programme_jobs_.remove(id))
-        announce(Level::ready, NoticeCode::programme_job_removed, {}, 3);
+        notify(Level::ready, NoticeCode::programme_job_removed, {});
 }
 void Model::toggle_recording(std::string_view channel)
 {
@@ -168,8 +167,11 @@ void Model::poll_programme_jobs()
     next_job_check_ = now + 1;
     const auto notice = [&](bool ok, NoticeCode code, std::vector<std::string> args = {})
     {
-        programme_notice_ = Notice{ok ? Level::ready : Level::error, code, args, {}, {}, 8};
-        announce(programme_notice_->level, code, std::move(args), 8);
+        programme_notice_ = Notice{};
+        programme_notice_->level = ok ? Level::ready : Level::error;
+        programme_notice_->code = code;
+        programme_notice_->args = args;
+        notify(programme_notice_->level, code, std::move(args));
     };
     if (!parental_.valid() || parental_.kids_only() ||
         (parental_.enabled() && !parental_.unlocked()))
@@ -195,8 +197,8 @@ void Model::poll_programme_jobs()
         const auto message = recorder_.result();
         const bool ok = recorder_.succeeded();
         programme_jobs_.finish(recording_job_, ok ? 2 : 3, message);
-        recording_job_ = 0;
         notice(ok, ok ? NoticeCode::recording_saved : NoticeCode::recording_failed, {message});
+        notices_.back().job = std::exchange(recording_job_, 0);
     }
     // The drives as found by a scan asked for at most kUsbEarly seconds before the programme.
     const auto drives_known = [&](const ProgrammeJob &job)
@@ -239,7 +241,14 @@ void Model::poll_programme_jobs()
         if (!job.recording)
         {
             if (programme_jobs_.finish(job.id, 2, saved::kReminderShown))
+            {
                 notice(true, NoticeCode::programme_starting, {job.title});
+                // Watch is offered for a channel of the source in use, until the programme ends.
+                notices_.back().source = job.source;
+                notices_.back().ends_unix = job.end;
+                if (job.source == selected_source_id_)
+                    notices_.back().channel = job.channel;
+            }
             continue;
         }
         if (recorder_.active())
@@ -375,6 +384,7 @@ void Model::poll_programme_jobs()
         {
             programme_jobs_.finish(job.id, 3, saved::kNotStarted);
             notice(false, NoticeCode::recording_not_started, {job.title});
+            notices_.back().job = job.id;
         }
     }
     if (lookup_ && lookup_->ended()) // its programme is no longer due
