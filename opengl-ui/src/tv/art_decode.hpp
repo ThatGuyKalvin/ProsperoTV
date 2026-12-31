@@ -73,13 +73,13 @@ struct DecodedArt
 struct DecodeStats
 {
     int source_width = 0, source_height = 0;
-    int eighths = 0;                          // JPEG: the M of M/8; 0 when not decoded
+    int eighths = 0;                           // JPEG: the M of M/8; 0 when not decoded
     int decoded_width = 0, decoded_height = 0; // libjpeg's output, or the PNG
     bool multi_scan = false;
     std::size_t coefficient_bytes = 0; // multi-scan: what libjpeg would hold
     int rows = 0;                      // rows decoded
     std::size_t row_bytes = 0;         // JPEG: the scanline buffer
-    std::size_t buffer_bytes = 0; // the most our own buffers held at once
+    std::size_t buffer_bytes = 0;      // the most our own buffers held at once
 };
 
 struct DecodeControl
@@ -99,4 +99,8 @@ FetchClass decode_to_box(std::span<const std::uint8_t> bytes, ArtBox box, ImageP
 // decode_to_box into the role's box, with its facts, fill and backdrop.
 FetchClass decode_art(std::span<const std::uint8_t> bytes, ArtRole role, DecodedArt *out,
                       DecodeStats *stats = nullptr, const DecodeControl &control = {});
+// What decode_art adds, for pixels already decoded into the role's box (kept on disk): the
+// facts, fill and backdrop. False when they do not fit that box.
+bool derive_art(ImagePixels pixels, ArtRole role, int source_width, int source_height,
+                DecodedArt *out);
 } // namespace ptv

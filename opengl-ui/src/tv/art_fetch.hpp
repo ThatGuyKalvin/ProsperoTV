@@ -134,6 +134,9 @@ class NegativeCache
     {
         record(url, fetch.cls, now, source, fetch.answered);
     }
+    // A failure read back from the disk: blocks until `until`, as it was.
+    void remember(std::string_view url, FetchClass cls, std::uint64_t until, unsigned failures,
+                  std::uint64_t source = 0);
     // The class that still blocks `url` at `now`.
     std::optional<FetchClass> blocked(std::string_view url, std::uint64_t now);
     const Entry *find(std::string_view url) const;

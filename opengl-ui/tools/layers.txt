@@ -100,6 +100,7 @@ share_bundle        store
 vod_details         store   # VOD metadata beside each on-demand list
 usb_playlist        store
 recording           store   # ProgrammeJobs and the Recorder
+art_store           store   # the art kept on disk behind ArtDiskPort
 
 catalog_index       domain
 channel_text        domain
@@ -116,7 +117,7 @@ guide               domain  # whole file: programmes, with their SQLite file for
 art_url             domain  # which address to fetch for a picture's role
 art_decode          domain  # a picture decoded to its role's box, within fixed memory
 art_pixels          domain  # ImagePixels
-art_port            domain  # the disk behind the art jobs; 3n implements it
+art_port            domain  # the disk behind the art jobs; ArtStore implements it
 
 platform            infra
 workers             infra   # jobs, CacheGate

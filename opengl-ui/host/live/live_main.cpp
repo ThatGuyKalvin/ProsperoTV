@@ -17,6 +17,7 @@
 #include "host_platform.hpp"
 #include "host_preview.hpp"
 #include "tv/app.hpp"
+#include "tv/art_store.hpp"
 #include "tv/diag.hpp"
 #include "tv/i18n.hpp"
 #include "tv/platform.hpp"
@@ -409,6 +410,7 @@ class Preview
           encoder_(server, screen.width(), screen.height()),
           model_(std::make_unique<ptv::Model>(options.data)), settings_(load_settings(options.data))
     {
+        session_.art.set_port(std::make_shared<ptv::ArtStore>(options.data));
         pace();
     }
 

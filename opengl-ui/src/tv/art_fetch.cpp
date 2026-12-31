@@ -285,6 +285,16 @@ void NegativeCache::record(std::string_view url, FetchClass cls, std::uint64_t n
     entry.source = source;
     entry.until = now + wait_s(cls, outage ? 1 : entry.failures);
 }
+void NegativeCache::remember(std::string_view url, FetchClass cls, std::uint64_t until,
+                             unsigned failures, std::uint64_t source)
+{
+    if (cls == FetchClass::ok || cls == FetchClass::cancelled)
+        return;
+    record(url, cls, 0, source);
+    auto &entry = entries_.find(std::string(url))->second.entry;
+    entry.until = until;
+    entry.failures = failures;
+}
 std::optional<FetchClass> NegativeCache::blocked(std::string_view url, std::uint64_t now)
 {
     const auto found = entries_.find(std::string(url));

@@ -75,6 +75,7 @@ struct ArtService::Slot
     }
     const std::uint64_t generation;
     std::vector<ArtOutcome> outcomes; // one a candidate tried
+    std::vector<ArtFailure> known;    // failures read from the disk
     DecodedArt art;
     bool ok = false;
 
@@ -86,9 +87,10 @@ struct ArtService::Slot
 struct ArtService::Job final : jobs::Job
 {
     Job(ArtRole role, std::vector<Plan> plans, std::shared_ptr<Slot> slot,
-        std::shared_ptr<ArtFetcher> fetcher, std::shared_ptr<ArtDiskPort> port)
+        std::shared_ptr<ArtFetcher> fetcher, std::shared_ptr<ArtDiskPort> port, Fails fails)
         : jobs::Job(jobs::JobClass::art), role(role), plans(std::move(plans)),
-          slot(std::move(slot)), fetcher(std::move(fetcher)), port(std::move(port))
+          slot(std::move(slot)), fetcher(std::move(fetcher)), port(std::move(port)),
+          fails(std::move(fails))
     {
     }
     const ArtRole role;
@@ -96,6 +98,7 @@ struct ArtService::Job final : jobs::Job
     const std::shared_ptr<Slot> slot;
     const std::shared_ptr<ArtFetcher> fetcher;
     const std::shared_ptr<ArtDiskPort> port;
+    Fails fails; // earlier jobs' failures, for the disk; given back if this one never runs
 
     bool decode(std::vector<std::uint8_t> &bytes, ArtOutcome &out, bool keep)
     {
@@ -103,12 +106,22 @@ struct ArtService::Job final : jobs::Job
         if (out.attempts.back().fetch.cls != FetchClass::ok || !checkpoint("decode"))
             return false;
         DecodedArt art;
+        // DecodeControl's caps must be the same for every role, or art_fail needs the role (and
+        // a schema version bump).
         out.decodes.back() =
             decode_art(bytes, role, &art, nullptr, {[this] { return cancelled(); }});
         const bool ok = out.decodes.back() == FetchClass::ok;
-        if (ok && keep)
-            port->put(out.attempts.back().url, {ArtBlob::Kind::compressed, std::move(bytes)},
+        if (ok && keep && bytes.size() <= kArtCompressedMax)
+            port->put(out.attempts.back().url, role, {ArtBlob::Kind::compressed, std::move(bytes)},
                       *this);
+        else if (ok && keep)
+        {
+            // A large original: its pixels at the role's box, lent and taken back.
+            ArtBlob blob{ArtBlob::Kind::rgba, std::move(art.pixels.rgba), art.pixels.width,
+                         art.pixels.height,   art.facts.source_width,     art.facts.source_height};
+            port->put(out.attempts.back().url, role, blob, *this);
+            art.pixels.rgba = std::move(blob.bytes);
+        }
         bytes = {};
         if (ok)
             slot->art = std::move(art);
@@ -116,30 +129,57 @@ struct ArtService::Job final : jobs::Job
     }
     bool from_port(const std::string &key, ArtOutcome &out)
     {
-        auto blob = port->get(key, *this);
+        auto blob = port->get(key, role, *this);
         if (!blob)
             return false;
         out.attempts = {{key, {FetchClass::ok, 200, true, true}}};
         if (blob->kind == ArtBlob::Kind::compressed)
             return decode(blob->bytes, out, false);
-        const auto size = std::size_t(blob->width) * std::size_t(blob->height) * 4;
-        if (blob->width <= 0 || blob->height <= 0 || blob->bytes.size() != size)
+        // Pixels made for this role: the facts, fill and backdrop as a decode makes them.
+        DecodedArt art;
+        if (!checkpoint("decode") ||
+            !derive_art({blob->width, blob->height, std::move(blob->bytes)}, role,
+                        blob->source_width, blob->source_height, &art))
             return false;
         out.decodes = {FetchClass::ok};
-        slot->art = {};
-        slot->art.pixels = {blob->width, blob->height, std::move(blob->bytes)};
-        slot->art.facts.cover = blob->cover;
+        slot->art = std::move(art);
+        return true;
+    }
+    // A failure the disk still holds for `key`.
+    bool known_failed(const std::string &key, std::optional<FetchClass> *cls)
+    {
+        auto failed = port->failed(key, *this);
+        if (!failed)
+            return false;
+        *cls = failed->cls;
+        slot->known.push_back({key, *failed});
         return true;
     }
     bool attempt(const Plan &plan, ArtOutcome &out)
     {
-        if (from_port(plan.skip_rewrite ? plan.url : plan.fetch_url, out))
-            return true;
+        bool skip_rewrite = plan.skip_rewrite;
+        std::optional<FetchClass> known;
+        if (!skip_rewrite && plan.fetch_url != plan.url)
+        {
+            if (from_port(plan.fetch_url, out))
+                return true;
+            // A rewrite known to be missing: the original's own entry (3k's 404 rule).
+            if (known_failed(plan.fetch_url, &known) && *known != FetchClass::not_found)
+                return false;
+            skip_rewrite = known.has_value();
+        }
+        if (skip_rewrite || plan.fetch_url == plan.url)
+        {
+            if (from_port(plan.url, out))
+                return true;
+            if (known_failed(plan.url, &known))
+                return false;
+        }
         if (!checkpoint("network.transfer"))
             return false;
         std::vector<std::uint8_t> bytes;
         out = {};
-        out.attempts = fetch_art(*fetcher, plan.url, plan.fetch_url, plan.skip_rewrite, &bytes,
+        out.attempts = fetch_art(*fetcher, plan.url, plan.fetch_url, skip_rewrite, &bytes,
                                  kArtJpegCap, &request());
         if (decode(bytes, out, true))
             return true;
@@ -168,15 +208,19 @@ struct ArtService::Job final : jobs::Job
             if (attempt(plan, slot->outcomes.back()))
             {
                 slot->ok = true;
-                slot->hold(bytes_of(slot->art));
-                return;
+                break;
             }
         }
-        slot->hold(0);
+        slot->hold(slot->ok ? bytes_of(slot->art) : 0);
+        // Earlier jobs' failures, in one write: the picture is ready when this ends.
+        if (!fails.empty())
+            port->fail_many(fails, *this);
+        fails = {};
     }
     void release_results() override
     {
         slot->outcomes = {};
+        slot->known = {};
         slot->art = {};
         slot->ok = false;
         slot->hold(0);
@@ -387,6 +431,18 @@ void ArtService::collect(std::uint64_t now)
 
 void ArtService::finish(const std::string &key, Slot &slot, std::uint64_t now)
 {
+    for (const auto &[url, fail] : slot.known)
+        failures_.remember(url, fail.cls, fail.until, fail.count, fail.source);
+    // A failure kept on disk goes with the next job.
+    const auto persist = [&](const std::string &url)
+    {
+        const auto *entry = failures_.find(url);
+        if (!entry || !NegativeCache::persists(entry->cls))
+            return;
+        if (pending_fails_.size() >= kPendingFails)
+            pending_fails_.erase(pending_fails_.begin());
+        pending_fails_.push_back({url, {entry->cls, entry->until, entry->failures, entry->source}});
+    };
     for (const auto &outcome : slot.outcomes)
         for (std::size_t i = 0; i < outcome.attempts.size(); ++i)
         {
@@ -395,11 +451,11 @@ void ArtService::finish(const std::string &key, Slot &slot, std::uint64_t now)
                 i < outcome.decodes.size() ? outcome.decodes[i] : FetchClass::cancelled;
             if (attempt.fetch.cls != FetchClass::ok)
                 failures_.record(attempt.url, attempt.fetch, now);
-            else if (decoded == FetchClass::cancelled)
-                continue; // let go before its decode: nothing is known
+            else if (decoded == FetchClass::cancelled || decoded == FetchClass::ok)
+                continue; // shown, or let go before its decode: nothing is known
             else if (decoded == FetchClass::too_large)
                 failures_.record(attempt.url, FetchClass::too_large, now);
-            else if (decoded != FetchClass::ok)
+            else
             {
                 // With no Content-Length a cut-short body looks the same: once, transient.
                 const auto *before = failures_.find(attempt.url);
@@ -409,6 +465,7 @@ void ArtService::finish(const std::string &key, Slot &slot, std::uint64_t now)
                                                               : FetchClass::transient,
                                  now);
             }
+            persist(attempt.url);
         }
     if (!slot.ok || slot.art.pixels.rgba.empty())
         return;
@@ -651,7 +708,7 @@ void ArtService::start(std::uint64_t now)
         auto job = std::make_shared<Job>(
             wanted.role, std::move(plans),
             std::make_shared<Slot>(generation_, in_flight_, scheduler.reserve_counter()), fetcher_,
-            port_);
+            port_, std::exchange(pending_fails_, {}));
         scheduler.submit(job);
         scheduler.admit_now(job);
         if (!job->running() && !job->ended())
@@ -660,7 +717,10 @@ void ArtService::start(std::uint64_t now)
             held_until_us_ = platform::monotonic_us() + 1000000;
         }
         if (job->ended() && !job->ran())
+        {
+            pending_fails_ = std::move(job->fails); // for the next one
             scheduler.dispose(std::move(job), true);
+        }
         else
             flights_.push_back({key, std::move(job)});
     }

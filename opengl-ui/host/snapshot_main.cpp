@@ -18,6 +18,7 @@
 #include "host_platform.hpp"
 #include "host_preview.hpp"
 #include "tv/app.hpp"
+#include "tv/art_store.hpp"
 #include "tv/i18n.hpp"
 #include "tv/workers.hpp"
 #include "walk_clock.hpp"
@@ -459,6 +460,8 @@ int main(int argc, char **argv)
         std::remove((data_dir + "/" + name).c_str());
     std::remove((data_dir + "/prosperotv-library.sqlite3").c_str());
     std::remove((data_dir + "/prosperotv-catalog.sqlite3.guide.sqlite3").c_str());
+    for (const char *suffix : {"", "-journal", ".bad"})
+        std::remove((data_dir + "/" + ptv::ArtStore::kFile + suffix).c_str());
     g_roadmap_playlist = output + "/roadmap.m3u";
     g_roadmap_guide = output + "/roadmap.xml";
     g_roadmap_logo = output + "/test-logo.png";
@@ -541,6 +544,7 @@ int main(int argc, char **argv)
     }
     ptv::Model model(data_dir);
     ptv::UiSession session;
+    session.art.set_port(std::make_shared<ptv::ArtStore>(data_dir));
     g_model = &model;
     model.open();
     auto appearance = ptv::load_settings(data_dir);

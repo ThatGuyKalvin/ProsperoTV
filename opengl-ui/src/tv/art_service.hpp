@@ -19,6 +19,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace ptv
@@ -166,6 +167,7 @@ class ArtService
     struct Job;
     struct Slot;
     struct Plan;
+    using Fails = std::vector<ArtFailure>;
 
   private:
     struct Entry
@@ -229,6 +231,9 @@ class ArtService
     std::vector<Flight> flights_;
     std::vector<Ready> ready_;
     NegativeCache failures_;
+    // Failures to keep on disk, written by the next job; the newest kPendingFails.
+    static constexpr std::size_t kPendingFails = 256;
+    Fails pending_fails_;
     std::size_t texture_bytes_ = 0, kept_bytes_ = 0;
     std::uint64_t tick_ = 0, generation_ = 0, held_until_us_ = 0;
 };

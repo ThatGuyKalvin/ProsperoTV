@@ -117,6 +117,12 @@ catalog and performs filtering there.
 Favorites, recent channels, custom-source configuration, source selection,
 and playback receipts use separate versioned files under `/download0`.
 
+Artwork is kept per profile in `cache/prosperotv-art.sqlite3`: the pictures
+(at most 150 MB, least recently used out first), the addresses that failed,
+and the chosen picture of each group. Only art jobs open it, never the
+interface thread. It is a cache: it can be deleted at any time, and a backup
+never includes it.
+
 ## Network and playlist path
 
 The HTTP layer supports HTTP(S), bounded redirects, deadlines, streaming
