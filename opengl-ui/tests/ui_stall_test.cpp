@@ -5080,6 +5080,8 @@ TEST_F(UiRetired, NoDownloadIsLetInWhileAListTakenInIsFreed)
     ASSERT_TRUE(poll_until(model, [&] { return host::held(parsed); }));
     ASSERT_TRUE(films.downloading());
     model.vod().select(ptv::VodKind::series, {}, true);
+    // The saved shows are read on a job first: the download is asked for once they are in.
+    ASSERT_TRUE(poll_until(model, [&] { return !model.vod().loading(); }));
     polls(model);
     EXPECT_TRUE(model.vod().requested()); // waits for the network
     const auto shows = asked("get_series");
